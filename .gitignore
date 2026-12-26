@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Packaged binaries (distribute via GitHub Releases instead of Git)
+release/
+
+# Local runtime data, databases, and private CA certs
+*.db
+*.db-shm
+*.db-wal
+*.crt
+*.key
+*.pem
+master_cn_*.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,1843 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  X,
+  Save,
+  Trash2,
+  Copy,
+  Users,
+  Sparkles,
+  AlertTriangle,
+  RotateCcw,
+  Crown,
+  ImagePlus,
+  MapPin,
+  GripHorizontal,
+  CalendarHeart,
+  Search,
+  BookOpen,
+} from "lucide-react";
+import {
+  CeHolding,
+  CustomTeam,
+  CustomTeamSlot,
+  EnrichedServant,
+  EventBondPreset,
+  GrandBondCeMode,
+  InGameDeck,
+  MasterEquip,
+  MasterQuest,
+} from "../types";
+import {
+  applyCeSelectionToSlots,
+  evaluateTeamBond,
+  formatPercent,
+  getClassDisplayLabel,
+  normalizeServantId,
+  normalizeTeamOwnCesToInventory,
+  reconcileOwnSlotsAfterSupportChange,
+} from "../utils/bondCalc";
+import { CePickerModal } from "./CePickerModal";
+import { QuestPickerModal } from "./QuestPickerModal";
+import { LoadMoreBar } from "./LoadMoreBar";
+import { useAppDrag } from "../utils/dragContext";
+import { npCardStyle, npTargetShort } from "./ServantCard";
+import { resolveFgoImageUrl } from "../utils/imageUrl";
+
+interface TeamDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
+  slots: CustomTeamSlot[];
+  onChangeSlots: (slots: CustomTeamSlot[]) => void;
+  baseBond: number;
+  onChangeBaseBond: (v: number) => void;
+  onFlushBaseBond?: () => void;
+  selectedQuestLabel: string;
+  selectedQuestId?: number | null;
+  selectedQuestCategory?: string;
+  eventQuestScope?: "event_free" | "event_main_or_raid";
+  onSelectQuest: (
+    bond: number,
+    label: string,
+    questId: number | null,
+    questCategory: string
+  ) => void;
+  onChangeEventQuestScope?: (scope: "event_free" | "event_main_or_raid") => void;
+  onSwitchToEventSimulation?: (scope?: "event_free" | "event_main_or_raid") => void;
+  activityBonus: number;
+  onChangeActivityBonus: (v: number) => void;
+  selectedEventId: number | null;
+  onChangeSelectedEventId: (id: number | null) => void;
+  eventBonuses: EventBondPreset[];
+  costMax: number;
+  servantMap: Map<number, EnrichedServant>;
+  equips: MasterEquip[];
+  ceHoldings?: CeHolding[];
+  quests: MasterQuest[];
+  clearedQuestIds: Set<number>;
+  favoriteCeIds: number[];
+  traitNames: Record<string, string>;
+  formatTraitLabel: (t: string) => string;
+  customTeams: CustomTeam[];
+  inGameDecks: InGameDeck[];
+  onSaveCustomTeam: (name: string, note: string) => Promise<void>;
+  onLoadCustomTeam: (team: CustomTeam) => void;
+  onDeleteCustomTeam: (id: string) => Promise<void>;
+  onCopyInGameDeckToDraft: (deck: InGameDeck) => void;
+  onOpenServantDetail?: (svtId: number) => void;
+  embedded?: boolean;
+}
+
+export const TeamDrawer: React.FC<TeamDrawerProps> = ({
+  isOpen,
+  onClose,
+  slots,
+  onChangeSlots,
+  baseBond,
+  onChangeBaseBond,
+  onFlushBaseBond,
+  selectedQuestLabel,
+  selectedQuestId = null,
+  selectedQuestCategory = "",
+  eventQuestScope = "event_free",
+  onSelectQuest,
+  onChangeEventQuestScope,
+  onSwitchToEventSimulation,
+  activityBonus,
+  onChangeActivityBonus,
+  selectedEventId,
+  onChangeSelectedEventId,
+  eventBonuses,
+  costMax,
+  servantMap,
+  equips,
+  ceHoldings,
+  quests,
+  clearedQuestIds,
+  favoriteCeIds,
+  traitNames,
+  formatTraitLabel,
+  customTeams,
+  inGameDecks,
+  onSaveCustomTeam,
+  onLoadCustomTeam,
+  onDeleteCustomTeam,
+  onCopyInGameDeckToDraft,
+  onOpenServantDetail,
+  embedded = false,
+}) => {
+  const { activeDrag, hoverTarget, beginPointerDrag, registerHandlers } =
+    useAppDrag();
+
+  const [presetTab, setPresetTab] = useState<"custom" | "ingame">("custom");
+  const [showPresets, setShowPresets] = useState(false);
+  const [teamName, setTeamName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [questPickerOpen, setQuestPickerOpen] = useState(false);
+  const [eventPickerOpen, setEventPickerOpen] = useState(false);
+  const [eventSearch, setEventSearch] = useState("");
+  const [eventLimit, setEventLimit] = useState(60);
+
+  useEffect(() => {
+    setEventLimit(60);
+  }, [eventSearch, eventPickerOpen]);
+
+  const [cePicker, setCePicker] = useState<{
+    pos: number;
+    which: "ce1" | "ce2";
+  } | null>(null);
+
+  const [slotMenu, setSlotMenu] = useState<{
+    x: number;
+    y: number;
+    pos: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const close = () => setSlotMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, []);
+
+  const ceMap = useMemo(() => {
+    const m = new Map<number, MasterEquip>();
+    for (const c of equips) m.set(c.id, c);
+    return m;
+  }, [equips]);
+
+  const ceHoldingMap = useMemo(() => {
+    const m = new Map<number, CeHolding>();
+    for (const h of ceHoldings ?? []) m.set(h.ceId, h);
+    return m;
+  }, [ceHoldings]);
+
+  const otherOwnSlotLabelsForPicker = useMemo(() => {
+    const map = new Map<number, string[]>();
+    if (!cePicker) return map;
+    for (const s of slots) {
+      if (s.isSupport) continue;
+      const lbl = s.position < 3 ? `前${s.position + 1}` : `后${s.position + 1}`;
+      if (s.ceId && !(s.position === cePicker.pos && cePicker.which === "ce1")) {
+        const arr = map.get(s.ceId) ?? [];
+        arr.push(lbl);
+        map.set(s.ceId, arr);
+      }
+      if (
+        s.isGrand &&
+        s.secondCeId &&
+        !(s.position === cePicker.pos && cePicker.which === "ce2")
+      ) {
+        const arr = map.get(s.secondCeId) ?? [];
+        arr.push(`${lbl}·冠2`);
+        map.set(s.secondCeId, arr);
+      }
+    }
+    return map;
+  }, [slots, cePicker]);
+
+  const selectedEvent = useMemo(() => {
+    if (!selectedEventId) return null;
+    return eventBonuses.find((e) => e.eventId === selectedEventId) ?? null;
+  }, [selectedEventId, eventBonuses]);
+
+  const filteredEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    if (!q) return eventBonuses;
+    return eventBonuses.filter((e) => e.name.toLowerCase().includes(q));
+  }, [eventBonuses, eventSearch]);
+
+  // Register custom pointer-event drag drop handlers
+  useEffect(() => {
+    registerHandlers({
+      onDropCeToTeam: (ceId, targetPos, targetWhich) => {
+        const next = applyCeSelectionToSlots(
+          slots,
+          targetPos,
+          targetWhich,
+          ceId,
+          ceMap,
+          ceHoldingMap
+        );
+        onChangeSlots(next);
+      },
+      onSwapTeamSlots: (fromPos, toPos) => {
+        const next = [...slots];
+        const a = next[fromPos];
+        const b = next[toPos];
+        if (!a || !b) return;
+        next[fromPos] = { ...b, position: fromPos };
+        next[toPos] = { ...a, position: toPos };
+        onChangeSlots(next);
+      },
+      onSwapTeamCe: (fromPos, fromWhich, toPos, toWhich) => {
+        const src = slots[fromPos];
+        const dst = slots[toPos];
+        if (!src || !dst) return;
+        // Strict safety guard: Support CE cannot move to or from own servants
+        if (src.isSupport || dst.isSupport) return;
+        const srcCe = fromWhich === "ce1" ? src.ceId : src.secondCeId;
+        const srcMlb = fromWhich === "ce1" ? src.ceMlb : src.secondCeMlb;
+        const dstCe = toWhich === "ce1" ? dst.ceId : dst.secondCeId;
+        const dstMlb = toWhich === "ce1" ? dst.ceMlb : dst.secondCeMlb;
+        const next = slots.map((s) => ({ ...s }));
+        if (fromPos === toPos) {
+          // Swapping CE1 <-> CE2 on same Grand servant
+          next[fromPos].ceId = fromWhich === "ce1" ? dstCe : srcCe;
+          next[fromPos].ceMlb = fromWhich === "ce1" ? dstMlb : srcMlb;
+          next[fromPos].secondCeId = fromWhich === "ce1" ? srcCe : dstCe;
+          next[fromPos].secondCeMlb = fromWhich === "ce1" ? srcMlb : dstMlb;
+        } else {
+          if (fromWhich === "ce1") {
+            next[fromPos].ceId = dstCe;
+            next[fromPos].ceMlb = dstMlb;
+          } else {
+            next[fromPos].secondCeId = dstCe;
+            next[fromPos].secondCeMlb = dstMlb;
+          }
+          if (toWhich === "ce1") {
+            next[toPos].ceId = srcCe;
+            next[toPos].ceMlb = srcMlb;
+          } else {
+            next[toPos].secondCeId = srcCe;
+            next[toPos].secondCeMlb = srcMlb;
+          }
+        }
+        onChangeSlots(next);
+      },
+    });
+  }, [registerHandlers, slots, onChangeSlots, ceMap, ceHoldingMap]);
+
+  const isConfirmedNonEventQuest = Boolean(
+    selectedQuestId &&
+      selectedQuestId > 0 &&
+      selectedQuestCategory &&
+      selectedQuestCategory !== "event"
+  );
+
+  const evalResult = useMemo(
+    () =>
+      evaluateTeamBond(
+        slots,
+        baseBond,
+        activityBonus,
+        servantMap,
+        ceMap,
+        selectedEvent,
+        {
+          ceHoldingMap,
+          questContext: {
+            questId: selectedQuestId,
+            questCategory: selectedQuestCategory,
+            eventQuestScope,
+          },
+        }
+      ),
+    [
+      slots,
+      baseBond,
+      activityBonus,
+      servantMap,
+      ceMap,
+      selectedEvent,
+      ceHoldingMap,
+      selectedQuestId,
+      selectedQuestCategory,
+      eventQuestScope,
+    ]
+  );
+
+  if (!isOpen) return null;
+
+  const updateSlot = (pos: number, patch: Partial<CustomTeamSlot>) => {
+    let next = slots.map((s) => {
+      if (s.position === pos) {
+        return { ...s, ...patch };
+      }
+      if (patch.isSupport === true && s.isSupport) {
+        return { ...s, isSupport: false };
+      }
+      return s;
+    });
+    // Reconcile own-slot CEs cleanly when support slot changes:
+    // keep existing occupied own servants' CEs first, never let empty former-support slot evict real CEs (R04)
+    if (patch.isSupport !== undefined) {
+      next = reconcileOwnSlotsAfterSupportChange(
+        slots,
+        next,
+        ceMap,
+        ceHoldingMap
+      );
+    }
+    onChangeSlots(next);
+  };
+
+  const clearTeam = () => {
+    onChangeSlots(
+      Array.from({ length: 6 }, (_, i) => ({
+        position: i,
+        svtId: null,
+        ceId: null,
+        secondCeId: null,
+        isGrand: false,
+        grandBondCeMode: "none",
+        isSupport: i === 2,
+        personalBonus: 0,
+        auraBonus: 0,
+      }))
+    );
+  };
+
+  const handleSave = async () => {
+    const name = teamName.trim() || `编队方案 ${customTeams.length + 1}`;
+    setSaving(true);
+    try {
+      await onSaveCustomTeam(name, "");
+      setTeamName("");
+      setShowPresets(true);
+      setPresetTab("custom");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const costOver = evalResult.costUsed > costMax;
+
+  const renderCeButton = (
+    pos: number,
+    which: "ce1" | "ce2",
+    ceId: number | null,
+    ceMlb: boolean | null | undefined,
+    isSupport: boolean,
+    placeholder: string
+  ) => {
+    const ce = ceId ? ceMap.get(ceId) : undefined;
+    const isDropTarget =
+      hoverTarget?.kind === "team-ce" &&
+      hoverTarget.pos === pos &&
+      hoverTarget.which === which;
+    const isForbidden = isDropTarget && hoverTarget.forbidden;
+    const isAccepting = isDropTarget && !hoverTarget.forbidden;
+    const canDragCeOut = !isSupport && Boolean(ce);
+
+    const isGrandFreeCe = which === "ce2" && !isSupport;
+    const ceEval = evalResult.slots[pos]?.ceEvaluations?.[which] ?? null;
+    const effectiveMlb = ceEval ? ceEval.isMlb : ceMlb !== false;
+    const isAssumedMlb = ceEval
+      ? ceEval.isAssumedMlb
+      : ceMlb === null || ceMlb === undefined;
+    const isSimulatedMlb = Boolean(ceEval?.simulatedMlb);
+    const isDuplicateIgnored = Boolean(ceEval?.duplicateIgnored);
+    const hasMlbDiff = Boolean(
+      ce &&
+        ce.isBondCe &&
+        ((ce.baseBonusValue !== undefined &&
+          Math.abs(ce.bonusValue - ce.baseBonusValue) > 1e-6) ||
+          (ce.baseSupportBonus !== undefined &&
+            Math.abs(ce.supportBonus - ce.baseSupportBonus) > 1e-6))
+    );
+
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        data-drop-kind="team-ce"
+        data-drop-pos={pos}
+        data-drop-which={which}
+        data-drop-support={String(isSupport)}
+        onClick={() => setCePicker({ pos, which })}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setCePicker({ pos, which });
+          }
+        }}
+        onPointerDown={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          if (!canDragCeOut || !ce) return;
+          e.stopPropagation();
+          beginPointerDrag(
+            {
+              kind: "team-ce",
+              fromPos: pos,
+              fromWhich: which,
+              ceId: ce.id,
+              name: ce.name,
+              face: resolveFgoImageUrl(ce.face),
+            },
+            e
+          );
+        }}
+        title={
+          ce
+            ? `${ce.name} (${isGrandFreeCe ? "0C · 冠位第2礼装免Cost" : `C${ce.cost}`})\n${ce.detail}\n${
+                isSupport
+                  ? "（助战礼装：可点击更换或从礼装页拖入，不可与自有从者礼装互换）"
+                  : "（点击更换｜按住可拖到其他自有从者互换礼装｜点右侧 × 单独卸下）"
+              }`
+            : `${placeholder}（点击选择或从礼装页直接拖入）`
+        }
+        className={`w-full rounded-lg px-1.5 py-1 flex items-center gap-1.5 text-left transition-colors duration-150 border ${
+          canDragCeOut ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+        }`}
+        style={{
+          background: isForbidden
+            ? "var(--status-danger-bg)"
+            : isAccepting
+            ? "var(--accent-gold-bg)"
+            : "var(--bg-control)",
+          borderColor: isForbidden
+            ? "var(--status-danger)"
+            : isAccepting
+            ? "var(--accent-gold-border)"
+            : "var(--border-subtle)",
+          borderStyle: isDropTarget ? "dashed" : "solid",
+        }}
+      >
+        {ce ? (
+          <>
+            <img
+              src={resolveFgoImageUrl(ce.face)}
+              alt={ce.name}
+              draggable={false}
+              className="w-6 h-6 rounded border object-cover shrink-0"
+              style={{ borderColor: "var(--rarity-5)" }}
+            />
+            <div className="min-w-0 flex-1">
+              <div
+                className="text-[10px] font-medium truncate leading-tight"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {ce.name}
+              </div>
+              <div
+                className="text-[9px] leading-tight flex items-center gap-1 min-w-0"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span className="truncate min-w-0">
+                  {isGrandFreeCe ? (
+                    <span style={{ color: "var(--status-safe)" }}>0C免</span>
+                  ) : (
+                    <>C{ce.cost}</>
+                  )}
+                  {ceEval?.effectiveBonusText ? (
+                    <span
+                      className="ml-1 font-medium"
+                      style={{ color: "var(--status-bond)" }}
+                    >
+                      {ceEval.effectiveBonusText}
+                    </span>
+                  ) : ceEval?.inactiveReason ? (
+                    <span
+                      className="ml-1 font-medium"
+                      style={{ color: "var(--status-danger)" }}
+                    >
+                      [{ceEval.inactiveReason}]
+                    </span>
+                  ) : null}
+                </span>
+                {hasMlbDiff && !isDuplicateIgnored && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const nextMlb = !effectiveMlb;
+                      if (which === "ce1") updateSlot(pos, { ceMlb: nextMlb });
+                      else updateSlot(pos, { secondCeMlb: nextMlb });
+                    }}
+                    title={
+                      isSimulatedMlb
+                        ? "超出仓库满破库存，当前按假设满破模拟计算；点击可切回未满破"
+                        : isAssumedMlb
+                        ? "旧方案未记录突破状态，默认按满破计算；点击切换满破/未满破"
+                        : "点击切换此礼装为满破或未满破"
+                    }
+                    className="shrink-0 px-1 rounded border text-[8px] font-semibold cursor-pointer"
+                    style={
+                      !effectiveMlb
+                        ? {
+                            background: "var(--status-warn-bg)",
+                            borderColor: "var(--status-warn)",
+                            color: "var(--status-warn)",
+                          }
+                        : isSimulatedMlb
+                        ? {
+                            background: "var(--status-np-bg)",
+                            borderColor: "var(--status-np)",
+                            color: "var(--status-np)",
+                          }
+                        : isAssumedMlb
+                        ? {
+                            background: "var(--bg-card)",
+                            borderColor: "var(--border-strong)",
+                            color: "var(--text-muted)",
+                          }
+                        : {
+                            background: "var(--accent-gold-bg)",
+                            borderColor: "var(--accent-gold-border)",
+                            color: "var(--accent-gold)",
+                          }
+                    }
+                  >
+                    {!effectiveMlb
+                      ? "未满破"
+                      : isSimulatedMlb
+                      ? "模拟满破"
+                      : isAssumedMlb
+                      ? "默认满破"
+                      : "满破"}
+                  </button>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (which === "ce1") updateSlot(pos, { ceId: null, ceMlb: undefined });
+                else updateSlot(pos, { secondCeId: null, secondCeMlb: undefined });
+              }}
+              title="单独卸下此礼装"
+              className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
+              style={{ color: "var(--text-muted)" }}
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </>
+        ) : (
+          <div
+            className="flex items-center gap-1 text-[10px] py-0.5"
+            style={{
+              color: isForbidden
+                ? "var(--status-danger)"
+                : isAccepting
+                ? "var(--accent-gold)"
+                : "var(--text-muted)",
+            }}
+          >
+            <ImagePlus className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">
+              {isForbidden
+                ? "助战礼装不可互换"
+                : isAccepting
+                ? "松手装备礼装"
+                : placeholder}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <div
+        className={
+          embedded
+            ? "shrink-0 z-20 border-b backdrop-blur-md shadow-lg max-h-[56vh] overflow-y-auto"
+            : "sticky top-[54px] z-20 border-b backdrop-blur-md shadow-xl max-h-[56vh] overflow-y-auto"
+        }
+        style={{
+          background: "var(--bg-panel)",
+          borderColor: "var(--accent-gold-border)",
+        }}
+      >
+        {/* Summary & Controls Bar */}
+        <div className="px-4 py-2 border-b chaldea-divider flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="flex items-center gap-1.5 font-semibold text-xs"
+              style={{ color: "var(--accent-gold)" }}
+            >
+              <Users className="w-4 h-4" />
+              冻结配队栏
+            </div>
+
+            {/* Quest Picker + Base Bond */}
+            <div className="flex items-center gap-1 text-xs">
+              <button
+                onClick={() => setQuestPickerOpen(true)}
+                title={selectedQuestLabel || "从国服关卡表选择基础羁绊"}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-medium transition-colors duration-150"
+                style={{
+                  background: "var(--accent-gold-bg)",
+                  borderColor: "var(--accent-gold-border)",
+                  color: "var(--accent-gold)",
+                }}
+              >
+                <MapPin className="w-3 h-3" />
+                {selectedQuestLabel ? (
+                  <span className="max-w-[115px] truncate">
+                    {selectedQuestLabel}
+                  </span>
+                ) : (
+                  "选关卡"
+                )}
+              </button>
+              <input
+                type="number"
+                min={0}
+                step={100}
+                value={baseBond}
+                onChange={(e) => {
+                  onChangeBaseBond(Math.max(0, Number(e.target.value) || 0));
+                }}
+                onBlur={() => onFlushBaseBond?.()}
+                title="关卡基础羁绊值（可手动修改或点左侧选关卡）"
+                className="w-18 rounded-lg chaldea-input px-1.5 py-0.5 font-semibold text-xs"
+                style={{ color: "var(--accent-gold)" }}
+              />
+            </div>
+
+            {/* Event Servant Bond Bonus Auto-Import Picker */}
+            <div className="flex items-center gap-1 text-xs">
+              <button
+                onClick={() => setEventPickerOpen(true)}
+                title={
+                  selectedEvent
+                    ? `当前已套用活动从者羁绊加成：${selectedEvent.name}（${selectedEvent.bonuses.length} 名特攻加成从者）`
+                    : "选择当期国服活动，自动套用活动从者个人/全队羁绊加成"
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-medium transition-colors duration-150"
+                style={
+                  selectedEvent
+                    ? {
+                        background: "var(--status-bond-bg)",
+                        borderColor: "var(--status-bond)",
+                        color: "var(--status-bond)",
+                      }
+                    : {
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }
+                }
+              >
+                <CalendarHeart className="w-3 h-3" />
+                {selectedEvent ? (
+                  <span className="max-w-[110px] truncate">
+                    {selectedEvent.name}
+                  </span>
+                ) : (
+                  "当期活动加成"
+                )}
+              </button>
+              {selectedEvent && isConfirmedNonEventQuest && (
+                <button
+                  type="button"
+                  onClick={() => onSwitchToEventSimulation?.("event_free")}
+                  title="当前所选为常驻关卡，活动限定礼装与加成不会计入；点击切为活动本模拟（保留当前基础羁绊值）"
+                  className="px-1.5 py-0.5 rounded-md border text-[10px] font-medium cursor-pointer"
+                  style={{
+                    background: "var(--status-warn-bg)",
+                    borderColor: "var(--status-warn)",
+                    color: "var(--status-warn)",
+                  }}
+                >
+                  常驻本·切活动模拟
+                </button>
+              )}
+              {selectedEvent && !isConfirmedNonEventQuest && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeEventQuestScope?.(
+                      eventQuestScope === "event_main_or_raid"
+                        ? "event_free"
+                        : "event_main_or_raid"
+                    )
+                  }
+                  title="切换活动关卡场景：部分活动礼装（如越过大洪水/空荡庭园）仅限活动主线与团体战生效"
+                  className="px-1.5 py-0.5 rounded-md border text-[10px] font-medium cursor-pointer"
+                  style={
+                    eventQuestScope === "event_main_or_raid"
+                      ? {
+                          background: "var(--status-safe-bg)",
+                          borderColor: "var(--status-safe)",
+                          color: "var(--status-safe)",
+                        }
+                      : {
+                          background: "var(--bg-control)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }
+                  }
+                >
+                  {eventQuestScope === "event_main_or_raid"
+                    ? "主线/团体战"
+                    : "活动自由本"}
+                </button>
+              )}
+              {selectedEvent && (
+                <button
+                  onClick={() => onChangeSelectedEventId(null)}
+                  title="清除当期活动从者加成"
+                  className="p-0.5 rounded hover:bg-[var(--bg-subtle)]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            {(evalResult.hasDuplicateCeConflict || evalResult.hasSimulatedMlb) && (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeSlots(
+                    normalizeTeamOwnCesToInventory(slots, ceMap, ceHoldingMap)
+                  )
+                }
+                title="检测到超出持有/唯一上限的重复礼装或模拟满破；点击一键按实际仓库库存修正"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-semibold cursor-pointer"
+                style={{
+                  background: "var(--status-warn-bg)",
+                  borderColor: "var(--status-warn)",
+                  color: "var(--status-warn)",
+                }}
+              >
+                <AlertTriangle className="w-3 h-3" />
+                {evalResult.hasDuplicateCeConflict ? "重复礼装未计入" : "含模拟满破"} · 按库存修正
+              </button>
+            )}
+
+            <div className="flex items-center gap-1 text-xs">
+              <span style={{ color: "var(--text-secondary)" }}>全局%</span>
+              <input
+                type="number"
+                min={0}
+                step={10}
+                value={Math.round(activityBonus * 100)}
+                onChange={(e) =>
+                  onChangeActivityBonus(
+                    Math.max(0, (Number(e.target.value) || 0) / 100)
+                  )
+                }
+                title="全队通用额外羁绊加成%（如全局活动加成/灵脉等）"
+                className="w-12 rounded-lg chaldea-input px-1.5 py-0.5 text-xs"
+              />
+            </div>
+
+            <div
+              className="px-2 py-0.5 rounded-lg text-xs font-medium border"
+              style={
+                costOver
+                  ? {
+                      background: "var(--status-danger-bg)",
+                      borderColor: "var(--status-danger)",
+                      color: "var(--status-danger)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }
+              }
+            >
+              Cost {evalResult.costUsed}/{costMax}
+            </div>
+
+            <div
+              className="px-2 py-0.5 rounded-lg text-xs font-semibold border"
+              style={{
+                background: "var(--accent-gold-bg)",
+                borderColor: "var(--accent-gold-border)",
+                color: "var(--accent-gold)",
+              }}
+            >
+              总羁绊 {evalResult.totalBondPoints.toLocaleString()}
+              {evalResult.avgOwnBondPoints > 0 && (
+                <span className="ml-1 opacity-85">
+                  (均 {evalResult.avgOwnBondPoints.toLocaleString()})
+                </span>
+              )}
+              {evalResult.maxBond15Count > 0 && (
+                <span className="ml-1 opacity-85">
+                  · 15绊×{evalResult.maxBond15Count}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={teamName}
+              onChange={(e) => setTeamName(e.target.value)}
+              placeholder="方案名..."
+              className="w-28 rounded-lg chaldea-input px-2 py-1 text-xs"
+            />
+            <button
+              disabled={saving}
+              onClick={handleSave}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold text-xs disabled:opacity-50"
+              style={{
+                background: "var(--accent-gold)",
+                color: "var(--accent-gold-ink)",
+              }}
+            >
+              <Save className="w-3 h-3" />
+              保存
+            </button>
+            <button
+              onClick={() => setShowPresets(!showPresets)}
+              className="px-2.5 py-1 rounded-lg text-xs border transition-colors duration-150"
+              style={
+                showPresets
+                  ? {
+                      background: "var(--accent-gold-bg)",
+                      borderColor: "var(--accent-gold-border)",
+                      color: "var(--accent-gold)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }
+              }
+            >
+              方案 ({customTeams.length}/{inGameDecks.length})
+            </button>
+            <button
+              onClick={clearTeam}
+              title="清空当前编队"
+              className="p-1 rounded-lg hover:bg-[var(--bg-subtle)]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onClose}
+              className="p-1 rounded-lg hover:bg-[var(--bg-subtle)]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* 6 Team Slots with Custom Pointer Drag-to-Swap */}
+        <div className="p-2.5 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+          {slots.map((slot, idx) => {
+            const normSvtId = normalizeServantId(slot.svtId);
+            const svt = normSvtId ? servantMap.get(normSvtId) : undefined;
+            const ev = evalResult.slots[idx];
+            const isFront = idx < 3;
+            const willOverflow =
+              svt &&
+              !slot.isSupport &&
+              svt.bondCategory === "active" &&
+              ev.bondPoints > 0 &&
+              svt.needCurrentCap < ev.bondPoints;
+            const canUseBondCe = !svt || svt.bondRank >= 10;
+
+            const isSlotDropHover =
+              hoverTarget?.kind === "team-slot" &&
+              hoverTarget.pos === idx &&
+              activeDrag?.kind === "team-slot" &&
+              activeDrag.fromPos !== idx;
+
+            const isBeingDragged =
+              activeDrag?.kind === "team-slot" && activeDrag.fromPos === idx;
+
+            return (
+              <div
+                key={idx}
+                data-drop-kind="team-slot"
+                data-drop-pos={idx}
+                data-drop-support={String(slot.isSupport)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setSlotMenu({ x: e.clientX, y: e.clientY, pos: idx });
+                }}
+                style={{
+                  background: isSlotDropHover
+                    ? "var(--accent-gold-bg)"
+                    : slot.isGrand
+                    ? "var(--accent-gold-bg)"
+                    : slot.isSupport
+                    ? "var(--accent-cyan-bg)"
+                    : "var(--bg-card)",
+                  borderColor: isSlotDropHover
+                    ? "var(--accent-gold-border)"
+                    : slot.isGrand
+                    ? "var(--accent-gold-border)"
+                    : slot.isSupport
+                    ? "var(--accent-cyan-border)"
+                    : "var(--border-subtle)",
+                  borderStyle: isSlotDropHover ? "dashed" : "solid",
+                  opacity: isBeingDragged ? 0.55 : 1,
+                }}
+                className="rounded-xl border p-2 flex flex-col gap-1.5 text-xs select-none transition-[border-color,background-color,opacity] duration-150"
+              >
+                {/* Draggable Slot Header */}
+                <div
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    beginPointerDrag(
+                      {
+                        kind: "team-slot",
+                        fromPos: idx,
+                        label: svt
+                          ? svt.master.name
+                          : slot.isSupport
+                          ? "助战位"
+                          : isFront
+                          ? `前排 ${idx + 1}`
+                          : `后排 ${idx + 1}`,
+                        face: svt ? resolveFgoImageUrl(svt.master.face) : undefined,
+                      },
+                      e
+                    );
+                  }}
+                  title="按住拖动可与任意槽位互换位置（助战位整体联动）"
+                  className="flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing"
+                >
+                  <span
+                    className="text-[10px] font-semibold flex items-center gap-1"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <GripHorizontal className="w-3 h-3 opacity-55" />
+                    {isFront ? `前${idx + 1}` : `后${idx + 1}`}
+                    {slot.isGrand && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1 rounded"
+                        style={{
+                          background: "var(--accent-gold-bg)",
+                          color: "var(--accent-gold)",
+                        }}
+                      >
+                        <Crown className="w-2.5 h-2.5" />
+                        冠位
+                      </span>
+                    )}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() =>
+                        updateSlot(idx, {
+                          isGrand: !slot.isGrand,
+                          secondCeId: !slot.isGrand ? slot.secondCeId : null,
+                          grandBondCeMode: !slot.isGrand
+                            ? slot.grandBondCeMode
+                            : "none",
+                        })
+                      }
+                      title="切换冠位模式（2张自选礼装 + 专属10绊礼装）"
+                      className="p-0.5 rounded border"
+                      style={
+                        slot.isGrand
+                          ? {
+                              background: "var(--accent-gold-bg)",
+                              borderColor: "var(--accent-gold-border)",
+                              color: "var(--accent-gold)",
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-muted)",
+                            }
+                      }
+                    >
+                      <Crown className="w-3 h-3" />
+                    </button>
+                    <button
+                      onClick={() =>
+                        updateSlot(idx, { isSupport: !slot.isSupport })
+                      }
+                      className="px-1 py-0.5 rounded text-[9px] border"
+                      style={
+                        slot.isSupport
+                          ? {
+                              background: "var(--accent-cyan-bg)",
+                              borderColor: "var(--accent-cyan-border)",
+                              color: "var(--accent-cyan)",
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      {slot.isSupport ? "助战" : "设助"}
+                    </button>
+                    {(slot.svtId || slot.ceId || slot.secondCeId) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSlot(idx, {
+                            svtId: null,
+                            ceId: null,
+                            secondCeId: null,
+                            grandBondCeMode: "none",
+                            personalBonus: 0,
+                            auraBonus: 0,
+                          })
+                        }
+                        title="清空整槽（从者与礼装）"
+                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Servant Area (also draggable to swap slots!) */}
+                <div
+                  onPointerDown={(e) => {
+                    beginPointerDrag(
+                      {
+                        kind: "team-slot",
+                        fromPos: idx,
+                        label: svt
+                          ? svt.master.name
+                          : slot.isSupport
+                          ? "助战位"
+                          : isFront
+                          ? `前排 ${idx + 1}`
+                          : `后排 ${idx + 1}`,
+                        face: svt ? resolveFgoImageUrl(svt.master.face) : undefined,
+                      },
+                      e
+                    );
+                  }}
+                  title="按住可拖动此从者换位"
+                  className="cursor-grab active:cursor-grabbing"
+                >
+                  {svt ? (
+                    <div className="flex items-center gap-1.5">
+                      <img
+                        src={resolveFgoImageUrl(svt.master.face)}
+                        alt={svt.master.name}
+                        draggable={false}
+                        className="w-8 h-8 rounded border object-cover shrink-0"
+                        style={{ borderColor: "var(--rarity-5)" }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <div
+                            className="font-medium truncate text-[11px]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            {svt.master.name}
+                          </div>
+                          {svt.bestOwned && (
+                            <span
+                              className="shrink-0 px-1 py-0 rounded text-[9px] font-bold leading-tight"
+                              style={{
+                                background:
+                                  svt.bestOwned.npLv >= 5
+                                    ? "var(--accent-gold-bg)"
+                                    : "var(--accent-cyan-bg)",
+                                color:
+                                  svt.bestOwned.npLv >= 5
+                                    ? "var(--accent-gold)"
+                                    : "var(--accent-cyan)",
+                              }}
+                            >
+                              宝{svt.bestOwned.npLv}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="text-[9px] truncate flex items-center gap-1"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <span>
+                            {getClassDisplayLabel(svt.master.className)} · C
+                            {svt.master.cost} · 绊{svt.bondRank}/{svt.bondCap}
+                          </span>
+                          {svt.master.npForms?.[0] && (
+                            <span
+                              style={{
+                                color: npCardStyle(svt.master.npForms[0].card)
+                                  .text,
+                              }}
+                              className="font-semibold"
+                            >
+                              {npCardStyle(svt.master.npForms[0].card).short}
+                              {npTargetShort(svt.master.npForms[0].targetType)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateSlot(idx, {
+                            svtId: null,
+                            personalBonus: 0,
+                            auraBonus: 0,
+                            grandBondCeMode: "none",
+                          });
+                        }}
+                        title="单独卸下此从者（保留礼装）"
+                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : ev.unknownServant ? (
+                    <div
+                      className="h-8 rounded-lg border flex items-center justify-between gap-1 text-[10px] px-1.5"
+                      style={{
+                        background: "var(--status-danger-bg)",
+                        borderColor: "var(--status-danger)",
+                        color: "var(--status-danger)",
+                      }}
+                      title="无法识别的从者 ID（可能是图鉴尚未同步或历史废弃形态），不计入 Cost 与羁绊收益"
+                    >
+                      <div className="flex items-center gap-1 min-w-0">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span className="truncate">未知 #{slot.svtId}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateSlot(idx, {
+                            svtId: null,
+                            personalBonus: 0,
+                            auraBonus: 0,
+                            grandBondCeMode: "none",
+                          });
+                        }}
+                        title="单独卸下此从者（保留礼装）"
+                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] shrink-0 cursor-pointer transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      className="h-8 rounded-lg border border-dashed flex items-center justify-center text-[10px]"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      {slot.isSupport ? "助战位（可拖换位）" : "点下方从者加入"}
+                    </div>
+                  )}
+                </div>
+
+                {renderCeButton(
+                  idx,
+                  "ce1",
+                  slot.ceId,
+                  slot.ceMlb,
+                  slot.isSupport,
+                  "选择/拖入礼装 1"
+                )}
+
+                {slot.isGrand && (
+                  <div className="space-y-1 pt-0.5 border-t chaldea-divider">
+                    {renderCeButton(
+                      idx,
+                      "ce2",
+                      slot.secondCeId,
+                      slot.secondCeMlb,
+                      slot.isSupport,
+                      "冠位礼装 2 (0C)"
+                    )}
+                    <div
+                      className="rounded-lg p-1 space-y-1 border"
+                      style={{
+                        background: "var(--bg-control)",
+                        borderColor: "var(--accent-gold-border)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between text-[9px]">
+                        <span
+                          className="truncate max-w-[95px] font-medium"
+                          style={{ color: "var(--accent-gold)" }}
+                          title={
+                            svt?.master.bondEquipDetail ||
+                            "满10绊专属羁绊礼装 (0 Cost)"
+                          }
+                        >
+                          {svt?.master.bondEquipName
+                            ? `绊礼装: ${svt.master.bondEquipName}`
+                            : "专属10绊礼装(0C)"}
+                        </span>
+                        {!canUseBondCe && (
+                          <span style={{ color: "var(--status-danger)" }}>
+                            未满10绊
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-0.5 text-[9px]">
+                        {(
+                          [
+                            ["none", "不带"],
+                            ["original", "原效果"],
+                            ["np50", "50%NP"],
+                          ] as [GrandBondCeMode, string][]
+                        ).map(([mode, lbl]) => (
+                          <button
+                            key={mode}
+                            onClick={() =>
+                              updateSlot(idx, { grandBondCeMode: mode })
+                            }
+                            className="py-0.5 rounded border transition-colors duration-150"
+                            style={
+                              slot.grandBondCeMode === mode
+                                ? mode === "np50"
+                                  ? {
+                                      background: "var(--accent-cyan-bg)",
+                                      borderColor: "var(--accent-cyan-border)",
+                                      color: "var(--accent-cyan)",
+                                      fontWeight: 600,
+                                    }
+                                  : {
+                                      background: "var(--accent-gold-bg)",
+                                      borderColor: "var(--accent-gold-border)",
+                                      color: "var(--accent-gold)",
+                                      fontWeight: 600,
+                                    }
+                                : {
+                                    background: "transparent",
+                                    borderColor: "var(--border-subtle)",
+                                    color: "var(--text-muted)",
+                                  }
+                            }
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {!slot.isSupport && svt && (
+                  <div className="pt-1 border-t chaldea-divider space-y-0.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span
+                        className="inline-flex items-center"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        个人
+                        <input
+                          type="number"
+                          min={0}
+                          step={10}
+                          title="手动个人羁绊加成%（自动叠加当期活动加成）"
+                          value={Math.round((slot.personalBonus || 0) * 100)}
+                          onChange={(e) =>
+                            updateSlot(idx, {
+                              personalBonus: Math.max(
+                                0,
+                                (Number(e.target.value) || 0) / 100
+                              ),
+                            })
+                          }
+                          className="w-8 mx-0.5 rounded chaldea-input px-0.5 text-[9px] text-right"
+                        />
+                        %
+                      </span>
+                      <span
+                        className="font-bold tabular-nums"
+                        style={{ color: "var(--accent-gold)" }}
+                      >
+                        +{ev.bondPoints.toLocaleString()}
+                      </span>
+                    </div>
+                    {ev.eventAutoPersonalBonus > 0 && (
+                      <div
+                        className="text-[9px] font-medium truncate"
+                        style={{ color: "var(--status-bond)" }}
+                      >
+                        活动自动 +{formatPercent(ev.eventAutoPersonalBonus)}
+                      </div>
+                    )}
+                    {ev.matchedTraitCeNames.length > 0 && (
+                      <div
+                        className="text-[9px] truncate"
+                        style={{ color: "var(--status-safe)" }}
+                        title={ev.matchedTraitCeNames.join(" / ")}
+                      >
+                        <Sparkles className="w-2.5 h-2.5 inline mr-0.5" />
+                        特性 +{formatPercent(ev.traitCeBonus)}
+                      </div>
+                    )}
+                    {ev.conditionalStageHints.length > 0 && (
+                      <div
+                        className="text-[9px] truncate font-medium"
+                        style={{ color: "var(--status-warn)" }}
+                        title={`该从者需切换至【${ev.conditionalStageHints.join(" / ")}】形态才可触发 +${formatPercent(ev.traitCeBonus)} 特性羁绊`}
+                      >
+                        ⚠ 需切:{ev.conditionalStageHints.join("/")}
+                      </div>
+                    )}
+                    {willOverflow && (
+                      <div
+                        className="text-[9px] flex items-center gap-0.5 font-medium"
+                        style={{ color: "var(--status-warn)" }}
+                      >
+                        <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                        溢出 {(ev.bondPoints - svt.needCurrentCap).toLocaleString()}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {slot.isSupport && (
+                  <div
+                    className="text-[9px]"
+                    style={{ color: "var(--accent-cyan)" }}
+                  >
+                    {idx < 3 ? "前排助战：全队+4%" : "后排助战"}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Presets Panel */}
+        {showPresets && (
+          <div
+            className="px-4 py-2.5 border-t chaldea-divider space-y-2 max-h-48 overflow-y-auto"
+            style={{ background: "var(--bg-control)" }}
+          >
+            <div className="flex items-center gap-2 text-xs">
+              <button
+                onClick={() => setPresetTab("custom")}
+                className="px-2.5 py-1 rounded-lg font-medium border"
+                style={
+                  presetTab === "custom"
+                    ? {
+                        background: "var(--accent-gold-bg)",
+                        borderColor: "var(--accent-gold-border)",
+                        color: "var(--accent-gold)",
+                      }
+                    : {
+                        borderColor: "transparent",
+                        color: "var(--text-secondary)",
+                      }
+                }
+              >
+                我的手动方案 ({customTeams.length})
+              </button>
+              <button
+                onClick={() => setPresetTab("ingame")}
+                className="px-2.5 py-1 rounded-lg font-medium border"
+                style={
+                  presetTab === "ingame"
+                    ? {
+                        background: "var(--accent-cyan-bg)",
+                        borderColor: "var(--accent-cyan-border)",
+                        color: "var(--accent-cyan)",
+                      }
+                    : {
+                        borderColor: "transparent",
+                        color: "var(--text-secondary)",
+                      }
+                }
+              >
+                游戏现有编队 userDeck（只读，{inGameDecks.length}）
+              </button>
+            </div>
+
+            {presetTab === "custom" ? (
+              customTeams.length === 0 ? (
+                <div
+                  className="text-xs py-1"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  暂无手动方案，输入方案名点「保存」即可。
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  {customTeams.map((t) => (
+                    <div
+                      key={t.id}
+                      className="rounded-xl chaldea-card p-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div
+                          className="font-medium truncate"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {t.name}
+                        </div>
+                        <div
+                          className="text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          基础 {t.baseBond} · {t.updatedAt}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => onLoadCustomTeam(t)}
+                          className="px-2 py-0.5 rounded-md font-medium"
+                          style={{
+                            background: "var(--accent-gold-bg)",
+                            color: "var(--accent-gold)",
+                          }}
+                        >
+                          载入
+                        </button>
+                        <button
+                          onClick={() => onDeleteCustomTeam(t.id)}
+                          className="p-1 rounded-md hover:bg-[var(--status-danger-bg)]"
+                          style={{ color: "var(--status-danger)" }}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                {inGameDecks.map((d) => {
+                  const names = d.slots
+                    .map((s) =>
+                      s.isSupport
+                        ? "[助战]"
+                        : s.svtId
+                        ? servantMap.get(s.svtId)?.master.name ?? `#${s.svtId}`
+                        : ""
+                    )
+                    .filter(Boolean);
+                  return (
+                    <div
+                      key={d.deckNo}
+                      className="rounded-xl chaldea-card p-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div
+                          className="font-medium truncate"
+                          style={{ color: "var(--accent-cyan)" }}
+                        >
+                          #{d.deckNo} {d.name}
+                        </div>
+                        <div
+                          className="text-[10px] truncate"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {names.length > 0 ? names.join(" / ") : "空编队"}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => onCopyInGameDeckToDraft(d)}
+                        className="flex items-center gap-1 px-2 py-0.5 rounded-md shrink-0 font-medium"
+                        style={{
+                          background: "var(--accent-cyan-bg)",
+                          color: "var(--accent-cyan)",
+                        }}
+                      >
+                        <Copy className="w-3 h-3" />
+                        载入草稿
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Right-click context menu for Team Slot */}
+      {slotMenu && (
+        <div
+          style={{
+            left: slotMenu.x,
+            top: slotMenu.y,
+            background: "var(--bg-panel-solid)",
+            borderColor: "var(--border-strong)",
+          }}
+          className="fixed z-50 min-w-[175px] rounded-xl border shadow-2xl py-1 text-xs"
+        >
+          {slots[slotMenu.pos]?.svtId && onOpenServantDetail && (
+            <button
+              onClick={() => {
+                const sid = slots[slotMenu.pos]?.svtId;
+                if (sid) onOpenServantDetail(sid);
+                setSlotMenu(null);
+              }}
+              className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2 border-b chaldea-divider"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--accent-gold)" }} />
+              查看从者图鉴详情
+            </button>
+          )}
+          <button
+            onClick={() => {
+              const s = slots[slotMenu.pos];
+              updateSlot(slotMenu.pos, {
+                isGrand: !s.isGrand,
+                secondCeId: !s.isGrand ? s.secondCeId : null,
+                grandBondCeMode: !s.isGrand ? s.grandBondCeMode : "none",
+              });
+              setSlotMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+            style={{ color: "var(--accent-gold)" }}
+          >
+            <Crown className="w-3.5 h-3.5" />
+            {slots[slotMenu.pos]?.isGrand ? "取消冠位模式" : "切换为冠位模式"}
+          </button>
+          <button
+            onClick={() => {
+              const s = slots[slotMenu.pos];
+              updateSlot(slotMenu.pos, { isSupport: !s.isSupport });
+              setSlotMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+            style={{ color: "var(--accent-cyan)" }}
+          >
+            <Users className="w-3.5 h-3.5" />
+            {slots[slotMenu.pos]?.isSupport ? "取消助战位" : "设为助战位"}
+          </button>
+          {slots[slotMenu.pos]?.svtId && (
+            <button
+              onClick={() => {
+                updateSlot(slotMenu.pos, {
+                  svtId: null,
+                  personalBonus: 0,
+                  auraBonus: 0,
+                  grandBondCeMode: "none",
+                });
+                setSlotMenu(null);
+              }}
+              className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2 border-t chaldea-divider"
+              style={{ color: "var(--status-warn)" }}
+            >
+              <X className="w-3.5 h-3.5" />
+              仅卸下从者（保留礼装）
+            </button>
+          )}
+          {slots[slotMenu.pos]?.ceId && (
+            <button
+              onClick={() => {
+                updateSlot(slotMenu.pos, { ceId: null });
+                setSlotMenu(null);
+              }}
+              className={`w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2 ${
+                slots[slotMenu.pos]?.svtId ? "" : "border-t chaldea-divider"
+              }`}
+              style={{ color: "var(--status-warn)" }}
+            >
+              <X className="w-3.5 h-3.5" />
+              仅卸下礼装 1
+            </button>
+          )}
+          {slots[slotMenu.pos]?.isGrand && slots[slotMenu.pos]?.secondCeId && (
+            <button
+              onClick={() => {
+                updateSlot(slotMenu.pos, { secondCeId: null });
+                setSlotMenu(null);
+              }}
+              className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              style={{ color: "var(--status-warn)" }}
+            >
+              <X className="w-3.5 h-3.5" />
+              仅卸下冠位礼装 2
+            </button>
+          )}
+          <button
+            onClick={() => {
+              updateSlot(slotMenu.pos, {
+                svtId: null,
+                ceId: null,
+                secondCeId: null,
+                grandBondCeMode: "none",
+                personalBonus: 0,
+                auraBonus: 0,
+              });
+              setSlotMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2 border-t chaldea-divider"
+            style={{ color: "var(--status-danger)" }}
+          >
+            <X className="w-3.5 h-3.5" />
+            清空此槽位（含从者与礼装）
+          </button>
+        </div>
+      )}
+
+      {/* Event Servant Bond Bonus Picker Modal */}
+      {eventPickerOpen && (
+        <div
+          onClick={() => setEventPickerOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 anim-backdrop"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-2xl chaldea-panel shadow-2xl overflow-hidden flex flex-col h-[min(660px,80vh)] anim-modal-pop"
+          >
+            <div className="px-5 py-3.5 border-b chaldea-divider flex items-center justify-between">
+              <div
+                className="flex items-center gap-2 text-[14px] font-semibold"
+                style={{ color: "var(--status-bond)" }}
+              >
+                <CalendarHeart className="w-4 h-4" />
+                选择国服活动 · 自动套用从者羁绊加成
+              </div>
+              <button
+                onClick={() => setEventPickerOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div
+              className="px-4 py-2.5 border-b chaldea-divider flex items-center justify-between gap-2"
+              style={{ background: "var(--bg-control)" }}
+            >
+              <div className="relative flex-1">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-2.5 top-2"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  type="text"
+                  autoFocus
+                  value={eventSearch}
+                  onChange={(e) => setEventSearch(e.target.value)}
+                  placeholder="搜活动名（按最新国服活动倒序，无需重新抓包）..."
+                  className="w-full rounded-lg chaldea-input pl-8 pr-3 py-1 text-xs"
+                />
+              </div>
+              {selectedEvent && (
+                <button
+                  onClick={() => {
+                    onChangeSelectedEventId(null);
+                    setEventPickerOpen(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-xs font-medium shrink-0"
+                  style={{
+                    background: "var(--status-danger-bg)",
+                    color: "var(--status-danger)",
+                  }}
+                >
+                  取消活动加成
+                </button>
+              )}
+            </div>
+
+            <div className="p-3 overflow-y-auto space-y-2 flex-1">
+              {filteredEvents.length === 0 ? (
+                <div
+                  className="text-center py-8 text-xs"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  未找到匹配的活动加成记录（可点右上角「刷新国服库」拉取最新活动）
+                </div>
+              ) : (
+                filteredEvents.slice(0, eventLimit).map((ev) => {
+                  const isSel = ev.eventId === selectedEventId;
+                  const topSvts = ev.bonuses.slice(0, 6);
+                  return (
+                    <button
+                      key={ev.eventId}
+                      onClick={() => {
+                        onChangeSelectedEventId(ev.eventId);
+                        setEventPickerOpen(false);
+                      }}
+                      className="w-full text-left rounded-xl chaldea-card p-3 flex flex-col gap-2 transition-colors duration-150"
+                      style={{
+                        borderColor: isSel
+                          ? "var(--status-bond)"
+                          : "var(--border-subtle)",
+                        background: isSel ? "var(--status-bond-bg)" : undefined,
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="text-xs font-semibold truncate"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {ev.name}
+                        </span>
+                        <span
+                          className="text-[11px] shrink-0 font-medium"
+                          style={{ color: "var(--status-bond)" }}
+                        >
+                          {ev.bonuses.length} 名加成从者
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {topSvts.map((b) => {
+                          const s = servantMap.get(b.svtId);
+                          return (
+                            <span
+                              key={b.svtId}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px]"
+                              style={{
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {s?.master.face && (
+                                <img
+                                  src={resolveFgoImageUrl(s.master.face)}
+                                  alt=""
+                                  className="w-4 h-4 rounded object-cover"
+                                />
+                              )}
+                              <span>{s?.master.name ?? `#${b.svtId}`}</span>
+                              <span
+                                className="font-semibold"
+                                style={{ color: "var(--accent-gold)" }}
+                              >
+                                {b.isPartyAura ? "全队" : ""}+
+                                {formatPercent(b.bonus)}
+                              </span>
+                            </span>
+                          );
+                        })}
+                        {ev.bonuses.length > 6 && (
+                          <span
+                            className="text-[10px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            +{ev.bonuses.length - 6} 人
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+              <LoadMoreBar
+                shown={Math.min(eventLimit, filteredEvents.length)}
+                total={filteredEvents.length}
+                step={60}
+                onShowMore={setEventLimit}
+                unit="个活动"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CePickerModal
+        isOpen={cePicker !== null}
+        title={
+          cePicker
+            ? `为 ${
+                cePicker.pos < 3
+                  ? `前排 ${cePicker.pos + 1}`
+                  : `后排 ${cePicker.pos + 1}`
+              } 选择${cePicker.which === "ce2" ? "冠位礼装 2" : "礼装"}`
+            : ""
+        }
+        selectedCeId={
+          cePicker
+            ? cePicker.which === "ce1"
+              ? slots[cePicker.pos]?.ceId ?? null
+              : slots[cePicker.pos]?.secondCeId ?? null
+            : null
+        }
+        equips={equips}
+        favoriteCeIds={favoriteCeIds}
+        traitNames={traitNames}
+        formatTraitLabel={formatTraitLabel}
+        targetIsSupport={cePicker ? Boolean(slots[cePicker.pos]?.isSupport) : false}
+        otherOwnSlotLabels={otherOwnSlotLabelsForPicker}
+        ceHoldingMap={ceHoldingMap}
+        onSelect={(ceId) => {
+          if (!cePicker) return;
+          const next = applyCeSelectionToSlots(
+            slots,
+            cePicker.pos,
+            cePicker.which,
+            ceId,
+            ceMap,
+            ceHoldingMap
+          );
+          onChangeSlots(next);
+        }}
+        onClose={() => setCePicker(null)}
+      />
+
+      <QuestPickerModal
+        isOpen={questPickerOpen}
+        quests={quests}
+        clearedQuestIds={clearedQuestIds}
+        currentBond={baseBond}
+        onSelect={(bond, label, questId, questCategory) => {
+          onSelectQuest(bond, label, questId, questCategory);
+        }}
+        onClose={() => setQuestPickerOpen(false)}
+      />
+    </>
+  );
+};

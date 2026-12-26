@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FGO 御主工具箱</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("fgo-theme") === "light" ? "light" : "dark";
+          document.documentElement.dataset.theme = t;
+          document.documentElement.style.backgroundColor =
+            t === "light" ? "#e9eff8" : "#070c18";
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

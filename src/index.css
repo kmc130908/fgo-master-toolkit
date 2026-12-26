@@ -1,0 +1,276 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   FGO Dual Theme Tokens
+   - Dark:  迦勒底星象观测台 (Chaldea Celestial Observatory)
+   - Light: 白纸化地球 · 迦勒底晨曦 (Bleached Earth / Chaldea Daylight Terminal)
+   ============================================================================ */
+
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #070c18;
+  --bg-header: rgba(11, 18, 34, 0.94);
+  --bg-panel: rgba(15, 24, 44, 0.92);
+  --bg-panel-solid: #0f182c;
+  --bg-card: #111c33;
+  --bg-card-hover: #182746;
+  --bg-control: #09101f;
+  --bg-control-hover: #14213b;
+  --bg-subtle: rgba(255, 255, 255, 0.05);
+
+  --border-subtle: rgba(148, 179, 224, 0.14);
+  --border-strong: rgba(148, 179, 224, 0.28);
+  --border-header: rgba(234, 185, 92, 0.22);
+
+  --text-primary: #eef4fc;
+  --text-secondary: #9bb1d3;
+  --text-muted: #6880a5;
+
+  --accent-gold: #f0c264;
+  --accent-gold-strong: #f6d586;
+  --accent-gold-bg: rgba(234, 185, 92, 0.17);
+  --accent-gold-border: rgba(234, 185, 92, 0.65);
+  --accent-gold-ink: #080d1a;
+
+  --accent-cyan: #5cc2fa;
+  --accent-cyan-bg: rgba(92, 194, 250, 0.18);
+  --accent-cyan-border: rgba(92, 194, 250, 0.6);
+
+  --status-safe: #34d399;
+  --status-safe-bg: rgba(16, 185, 129, 0.16);
+  --status-warn: #fb923c;
+  --status-warn-bg: rgba(249, 115, 22, 0.18);
+  --status-danger: #fb7185;
+  --status-danger-bg: rgba(244, 63, 94, 0.16);
+  --status-np: #d8b4fe;
+  --status-np-bg: rgba(147, 51, 234, 0.22);
+  --status-bond: #f9a8d4;
+  --status-bond-bg: rgba(219, 39, 119, 0.2);
+
+  --rarity-5: rgba(234, 185, 92, 0.78);
+  --rarity-4: rgba(216, 167, 74, 0.56);
+  --rarity-3: rgba(148, 168, 200, 0.55);
+  --rarity-low: rgba(180, 114, 70, 0.65);
+
+  --shadow-panel: 0 10px 30px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --scrollbar-thumb: rgba(122, 150, 194, 0.28);
+  --scrollbar-hover: rgba(148, 179, 224, 0.48);
+}
+
+[data-theme="light"] {
+  --bg-canvas: #e9eff8;
+  --bg-header: rgba(246, 249, 254, 0.94);
+  --bg-panel: rgba(255, 255, 255, 0.92);
+  --bg-panel-solid: #ffffff;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f3f7fd;
+  --bg-control: #f1f5fb;
+  --bg-control-hover: #e5edf8;
+  --bg-subtle: rgba(15, 35, 72, 0.055);
+
+  --border-subtle: rgba(24, 52, 98, 0.13);
+  --border-strong: rgba(24, 52, 98, 0.26);
+  --border-header: rgba(180, 126, 26, 0.28);
+
+  --text-primary: #10203a;
+  --text-secondary: #3f5578;
+  --text-muted: #647a9c;
+
+  --accent-gold: #a66c0a;
+  --accent-gold-strong: #875405;
+  --accent-gold-bg: rgba(214, 150, 32, 0.16);
+  --accent-gold-border: rgba(184, 122, 16, 0.62);
+  --accent-gold-ink: #ffffff;
+
+  --accent-cyan: #0b69b8;
+  --accent-cyan-bg: rgba(14, 116, 204, 0.13);
+  --accent-cyan-border: rgba(14, 116, 204, 0.52);
+
+  --status-safe: #047857;
+  --status-safe-bg: rgba(5, 150, 105, 0.13);
+  --status-warn: #c2410c;
+  --status-warn-bg: rgba(234, 88, 12, 0.14);
+  --status-danger: #be123c;
+  --status-danger-bg: rgba(225, 29, 72, 0.12);
+  --status-np: #6d28d9;
+  --status-np-bg: rgba(124, 58, 237, 0.13);
+  --status-bond: #be185d;
+  --status-bond-bg: rgba(219, 39, 119, 0.12);
+
+  --rarity-5: rgba(196, 134, 18, 0.78);
+  --rarity-4: rgba(180, 130, 44, 0.56);
+  --rarity-3: rgba(100, 122, 156, 0.52);
+  --rarity-low: rgba(154, 92, 48, 0.58);
+
+  --shadow-panel: 0 8px 26px rgba(16, 36, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --scrollbar-thumb: rgba(45, 76, 128, 0.24);
+  --scrollbar-hover: rgba(45, 76, 128, 0.42);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    margin: 0;
+  }
+
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-hover);
+  }
+}
+
+/* Dedicated GPU-composited FGO backdrop (zero scroll repaint jank!) */
+.fgo-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: var(--bg-canvas);
+}
+
+[data-theme="dark"] .fgo-backdrop {
+  background-image:
+    radial-gradient(ellipse 85% 48% at 50% -12%, rgba(36, 78, 152, 0.34), transparent 72%),
+    radial-gradient(ellipse 46% 36% at 88% 4%, rgba(234, 185, 92, 0.1), transparent 62%),
+    radial-gradient(ellipse 50% 40% at 10% 90%, rgba(42, 114, 178, 0.12), transparent 65%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='640' viewBox='0 0 640 640'%3E%3Cg fill='none' stroke='%2394b3e0' stroke-opacity='0.055' stroke-width='1'%3E%3Ccircle cx='320' cy='320' r='260'/%3E%3Ccircle cx='320' cy='320' r='190' stroke-dasharray='6 6'/%3E%3Ccircle cx='320' cy='320' r='115'/%3E%3Cpath d='M320 20v600M20 320h600M108 108l424 424M532 108L108 532'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat;
+  background-position: center top, right top, left bottom, center center;
+}
+
+[data-theme="light"] .fgo-backdrop {
+  background-image:
+    radial-gradient(ellipse 90% 50% at 50% -10%, rgba(114, 168, 238, 0.24), transparent 70%),
+    radial-gradient(ellipse 45% 36% at 92% 6%, rgba(234, 185, 92, 0.16), transparent 60%),
+    radial-gradient(ellipse 55% 45% at 8% 92%, rgba(164, 198, 240, 0.26), transparent 65%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='560' height='560' viewBox='0 0 560 560'%3E%3Cg fill='none' stroke='%231d4785' stroke-opacity='0.055' stroke-width='1'%3E%3Ccircle cx='280' cy='280' r='220'/%3E%3Ccircle cx='280' cy='280' r='155' stroke-dasharray='5 6'/%3E%3Cpolygon points='280,60 470,170 470,390 280,500 90,390 90,170'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat;
+  background-position: center top, right top, left bottom, center center;
+}
+
+.chaldea-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-panel);
+}
+
+.chaldea-header {
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border-header);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.12);
+}
+
+.chaldea-divider {
+  border-color: var(--border-subtle);
+}
+
+.chaldea-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.chaldea-card:hover {
+  background: var(--bg-card-hover);
+}
+
+.chaldea-input {
+  background: var(--bg-control);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.chaldea-input:focus {
+  outline: none;
+  border-color: var(--accent-gold-border);
+}
+
+.perf-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+}
+
+/* Smooth GPU-composited page, drawer & modal transitions */
+@keyframes fgoPageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fgoDrawerRight {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes fgoModalPop {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes fgoFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.anim-page-enter {
+  animation: fgoPageEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-drawer-right {
+  animation: fgoDrawerRight 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-modal-pop {
+  animation: fgoModalPop 165ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-backdrop {
+  animation: fgoFadeIn 150ms ease-out both;
+}
+
+.anim-soft-fade {
+  animation: fgoFadeIn 140ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

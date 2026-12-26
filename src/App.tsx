@@ -1,0 +1,2242 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Database,
+  Upload,
+  Users,
+  Sparkles,
+  LayoutGrid,
+  Grid3x3,
+  Table2,
+  RefreshCw,
+  X,
+  AlertTriangle,
+  ShieldCheck,
+  CheckCircle2,
+  Layers,
+  Sun,
+  Moon,
+  BarChart3,
+  BookOpen,
+  PanelLeftOpen,
+  HardDrive,
+} from "lucide-react";
+import {
+  AppSettings,
+  AppTheme,
+  BuffSource,
+  BuffTarget,
+  CustomTeam,
+  CustomTeamSlot,
+  EnrichedServant,
+  InGameDeck,
+  MasterData,
+  MasterEquip,
+  NpCardType,
+  NpTargetType,
+  ParsedAccount,
+  UpdateCheckResult,
+} from "./types";
+import {
+  CLASS_CN_MAP,
+  NP_CARD_LABELS,
+  NP_TARGET_LABELS,
+  computeMaxSingleStageCeCount,
+  enrichServants,
+  evaluateServantStageConstraints,
+  evaluateServantTraitMatch,
+  evaluateTeamBond,
+  getClassFilterKey,
+  isNearHarvest,
+  matchesNpFilters,
+  normalizeServantId,
+} from "./utils/bondCalc";
+import { matchesServantSearch } from "./utils/fgoAliases";
+import { useSmoothScroll } from "./utils/useSmoothScroll";
+import { ImportModal } from "./components/ImportModal";
+import {
+  Matched20CeItem,
+  PerRunBondSource,
+  ServantCard,
+} from "./components/ServantCard";
+import { TeamDrawer } from "./components/TeamDrawer";
+import { CeCodexPage } from "./components/CeCodexPage";
+import { InventoryStatsPage } from "./components/InventoryStatsPage";
+import { ResourceCenterModal } from "./components/ResourceCenterModal";
+import {
+  ServantFilterSidebar,
+  SpecialTargetOption,
+} from "./components/ServantFilterSidebar";
+import {
+  ServantDetailPanel,
+  clearServantDetailCache,
+} from "./components/ServantDetailPanel";
+import {
+  CodexInitialFilter,
+  ServantCodexPage,
+} from "./components/ServantCodexPage";
+import { AppDragProvider } from "./utils/dragContext";
+
+type ActivePage = "servants" | "codex" | "equips" | "stats";
+
+function emptySlots(): CustomTeamSlot[] {
+  return Array.from({ length: 6 }, (_, i) => ({
+    position: i,
+    svtId: null,
+    ceId: null,
+    secondCeId: null,
+    isGrand: false,
+    grandBondCeMode: "none",
+    isSupport: i === 2,
+    personalBonus: 0,
+    auraBonus: 0,
+  }));
+}
+
+export default function App() {
+  useSmoothScroll();
+
+  const [theme, setTheme] = useState<AppTheme>(() => {
+    try {
+      return localStorage.getItem("fgo-theme") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+  const [activePage, setActivePage] = useState<ActivePage>("servants");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const [master, setMaster] = useState<MasterData | null>(null);
+  const [masterLoading, setMasterLoading] = useState(false);
+  const [masterError, setMasterError] = useState<string | null>(null);
+
+  const [account, setAccount] = useState<ParsedAccount | null>(null);
+  const [customTeams, setCustomTeams] = useState<CustomTeam[]>([]);
+  const [favoriteCeIds, setFavoriteCeIds] = useState<number[]>([]);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [resourceModalOpen, setResourceModalOpen] = useState(false);
+  const [appUpdateInfo, setAppUpdateInfo] = useState<UpdateCheckResult | null>(
+    null
+  );
+  const [teamDrawerOpen, setTeamDrawerOpen] = useState(false);
+  const [proxySuccessPrompt, setProxySuccessPrompt] =
+    useState<ParsedAccount | null>(null);
+  const [proxyRestoreWarning, setProxyRestoreWarning] = useState<string | null>(
+    null
+  );
+
+  // Slide-over Servant Detail Overlay (preserves underlying page DOM & scroll position 100%)
+  const [detailOverlaySvtId, setDetailOverlaySvtId] = useState<number | null>(
+    null
+  );
+  // Codex transfer state (for opening a servant or filter set in Codex page)
+  const [codexTransfer, setCodexTransfer] =
+    useState<CodexInitialFilter | null>(null);
+
+  // Strict scroll position preservation across all pages
+  const scrollTopByPageRef = useRef<Record<string, number>>({});
+  const servantsListRef = useRef<HTMLDivElement | null>(null);
+
+  // Team draft state
+  const [teamSlots, setTeamSlots] = useState<CustomTeamSlot[]>(emptySlots());
+  const [teamBaseBond, setTeamBaseBond] = useState(3164);
+  const [teamQuestLabel, setTeamQuestLabel] = useState("");
+  const [teamQuestId, setTeamQuestId] = useState<number | null>(null);
+  const [teamQuestCategory, setTeamQuestCategory] = useState("");
+  const [teamEventQuestScope, setTeamEventQuestScope] = useState<
+    "event_free" | "event_main_or_raid"
+  >("event_free");
+  const [teamActivityBonus, setTeamActivityBonus] = useState(0);
+  const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
+
+  // 20% Trait Bond CE Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K)
+  const [lockedCeIds, setLockedCeIds] = useState<number[]>([]);
+  const [optionalCeIds, setOptionalCeIds] = useState<number[]>([]);
+  const [optionalCeMin, setOptionalCeMin] = useState(1);
+  const [ceCountOwnedOnly, setCeCountOwnedOnly] = useState(false);
+
+  // Custom Traits & Search
+  const [searchText, setSearchText] = useState("");
+  const [openTraitSection, setOpenTraitSection] = useState(false);
+  const [traitMode, setTraitMode] = useState<"AND" | "OR">("AND");
+  const [includeTraits, setIncludeTraits] = useState<string[]>([]);
+  const [excludeTraits, setExcludeTraits] = useState<string[]>([]);
+
+  const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
+  const [selectedRarities, setSelectedRarities] = useState<number[]>([]);
+
+  // NP Filters (Card, Type, Level, Self Charge, Special Attack)
+  const [selectedNpCards, setSelectedNpCards] = useState<NpCardType[]>([]);
+  const [selectedNpTypes, setSelectedNpTypes] = useState<NpTargetType[]>([]);
+  const [selectedNpLevels, setSelectedNpLevels] = useState<number[]>([]);
+  const [minSelfCharge, setMinSelfCharge] = useState(0);
+  const [chargeIncludeAppend2, setChargeIncludeAppend2] = useState(false);
+  const [chargeIncludeConditional, setChargeIncludeConditional] = useState(true);
+
+  // Special Attack Filter (Default Closed!)
+  const [openSpecialSection, setOpenSpecialSection] = useState(false);
+  const [specialAtkMode, setSpecialAtkMode] = useState<"all" | "has" | "none">(
+    "all"
+  );
+  const [includeSkillSpecial, setIncludeSkillSpecial] = useState(false);
+  const [specialTargetMode, setSpecialTargetMode] = useState<"AND" | "OR">(
+    "OR"
+  );
+  const [selectedSpecialKeys, setSelectedSpecialKeys] = useState<string[]>([]);
+
+  // Bond status categories
+  const [showActive, setShowActive] = useState(true);
+  const [showCapped, setShowCapped] = useState(false);
+  const [showMax15, setShowMax15] = useState(false);
+  const [onlyOwned, setOnlyOwned] = useState(true);
+  const [includeStorage, setIncludeStorage] = useState(true);
+
+  const [perRunBond, setPerRunBond] = useState(3164);
+  const [perRunBondManual, setPerRunBondManual] = useState(false);
+  const questSaveTimerRef = useRef<number | null>(null);
+  const latestQuestRef = useRef<{
+    bond: number;
+    label: string;
+    questId: number | null;
+    questCategory: string;
+  }>({
+    bond: 3164,
+    label: "",
+    questId: null,
+    questCategory: "",
+  });
+  const [plannedRuns, setPlannedRuns] = useState(1);
+  const [quickMode, setQuickMode] = useState<
+    "all" | "safe" | "overflow" | "harvest"
+  >("all");
+  const [sortBy, setSortBy] = useState<
+    | "cap_asc"
+    | "cap_desc"
+    | "next_asc"
+    | "ce_hits_desc"
+    | "np_lv_desc"
+    | "atk_desc"
+    | "cost_asc"
+    | "rank_desc"
+    | "no_asc"
+  >("cap_asc");
+  const [viewMode, setViewMode] = useState<"minimal" | "card" | "table">(
+    "minimal"
+  );
+
+  // Buff Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K) (Default Closed!)
+  const [showBuffFilter, setShowBuffFilter] = useState(false);
+  const [lockedBuffCats, setLockedBuffCats] = useState<string[]>([]);
+  const [optionalBuffCats, setOptionalBuffCats] = useState<string[]>([]);
+  const [optionalBuffMin, setOptionalBuffMin] = useState(1);
+  const [allowedSources, setAllowedSources] = useState<BuffSource[]>([
+    "skill",
+    "passive",
+    "np",
+  ]);
+  const [allowedTargets, setAllowedTargets] = useState<BuffTarget[]>([
+    "pt_all",
+    "pt_one",
+    "pt_other",
+    "enemy_all",
+    "enemy_one",
+  ]);
+  const [includeConditionalBuffs, setIncludeConditionalBuffs] = useState(true);
+
+  // Apply theme attribute to root & sync to localStorage for zero-flash startup
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.backgroundColor =
+      theme === "light" ? "#e9eff8" : "#070c18";
+    try {
+      localStorage.setItem("fgo-theme", theme);
+    } catch {}
+  }, [theme]);
+
+  // ESC key closes servant detail overlay
+  useEffect(() => {
+    if (detailOverlaySvtId === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDetailOverlaySvtId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailOverlaySvtId]);
+
+  // Restore scroll position when returning to a page
+  const switchPage = (nextPage: ActivePage) => {
+    if (nextPage === activePage) return;
+    // Save current page scroll before switching
+    if (activePage === "servants" && servantsListRef.current) {
+      scrollTopByPageRef.current.servants = servantsListRef.current.scrollTop;
+    } else if (activePage !== "codex" && activePage !== "equips") {
+      scrollTopByPageRef.current[activePage] = window.scrollY;
+    }
+    setActivePage(nextPage);
+    requestAnimationFrame(() => {
+      if (nextPage === "servants" && servantsListRef.current) {
+        servantsListRef.current.scrollTop =
+          scrollTopByPageRef.current.servants ?? 0;
+      } else if (nextPage !== "codex" && nextPage !== "equips") {
+        window.scrollTo({
+          top: scrollTopByPageRef.current[nextPage] ?? 0,
+          behavior: "instant" as ScrollBehavior,
+        });
+      }
+    });
+  };
+
+  // Clamp K when optional pools shrink
+  useEffect(() => {
+    if (optionalCeIds.length > 0 && optionalCeMin > optionalCeIds.length) {
+      setOptionalCeMin(optionalCeIds.length);
+    } else if (optionalCeIds.length === 0 && optionalCeMin !== 1) {
+      setOptionalCeMin(1);
+    }
+  }, [optionalCeIds.length, optionalCeMin]);
+
+  useEffect(() => {
+    if (
+      optionalBuffCats.length > 0 &&
+      optionalBuffMin > optionalBuffCats.length
+    ) {
+      setOptionalBuffMin(optionalBuffCats.length);
+    } else if (optionalBuffCats.length === 0 && optionalBuffMin !== 1) {
+      setOptionalBuffMin(1);
+    }
+  }, [optionalBuffCats.length, optionalBuffMin]);
+
+  const loadInitial = async () => {
+    try {
+      const [acc, teams, favs, settings] = await Promise.all([
+        invoke<ParsedAccount | null>("get_account"),
+        invoke<CustomTeam[]>("list_custom_teams"),
+        invoke<number[]>("get_favorite_ces"),
+        invoke<AppSettings>("get_settings"),
+      ]);
+      if (acc) setAccount(acc);
+      setCustomTeams(teams);
+      setFavoriteCeIds(favs);
+      if (settings.theme === "light" || settings.theme === "dark") {
+        setTheme(settings.theme);
+      }
+      if (
+        settings.lastQuestBond !== null &&
+        settings.lastQuestBond !== undefined &&
+        settings.lastQuestBond >= 0
+      ) {
+        setTeamBaseBond(settings.lastQuestBond);
+        setPerRunBond(settings.lastQuestBond);
+        latestQuestRef.current.bond = settings.lastQuestBond;
+      }
+      if (settings.lastQuestLabel) {
+        setTeamQuestLabel(settings.lastQuestLabel);
+        latestQuestRef.current.label = settings.lastQuestLabel;
+      }
+      if (settings.lastQuestId !== undefined) {
+        setTeamQuestId(settings.lastQuestId ?? null);
+        latestQuestRef.current.questId = settings.lastQuestId ?? null;
+      }
+      if (settings.lastQuestCategory) {
+        setTeamQuestCategory(settings.lastQuestCategory);
+        latestQuestRef.current.questCategory = settings.lastQuestCategory;
+      }
+    } catch (e) {
+      console.error("init load err:", e);
+    } finally {
+      // Reveal main window only after initial theme & state have painted at pre-applied size (zero blank/size flash!)
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          invoke("show_main_window").catch(() => {});
+        });
+      });
+    }
+    fetchMaster(false);
+  };
+
+  const flushQuestSelectionNow = () => {
+    if (questSaveTimerRef.current) {
+      window.clearTimeout(questSaveTimerRef.current);
+      questSaveTimerRef.current = null;
+    }
+    invoke("save_quest_selection", {
+      bond: latestQuestRef.current.bond,
+      label: latestQuestRef.current.label,
+      questId: latestQuestRef.current.questId,
+      questCategory: latestQuestRef.current.questCategory,
+    }).catch((e) => console.error("save quest setting err:", e));
+  };
+
+  const persistQuestSelection = (
+    bond: number,
+    label: string,
+    questId: number | null,
+    questCategory: string,
+    immediate = false
+  ) => {
+    latestQuestRef.current = { bond, label, questId, questCategory };
+    if (questSaveTimerRef.current) {
+      window.clearTimeout(questSaveTimerRef.current);
+      questSaveTimerRef.current = null;
+    }
+    if (immediate) {
+      flushQuestSelectionNow();
+      return;
+    }
+    questSaveTimerRef.current = window.setTimeout(() => {
+      questSaveTimerRef.current = null;
+      invoke("save_quest_selection", {
+        bond: latestQuestRef.current.bond,
+        label: latestQuestRef.current.label,
+        questId: latestQuestRef.current.questId,
+        questCategory: latestQuestRef.current.questCategory,
+      }).catch((e) => console.error("save quest setting err:", e));
+    }, 120);
+  };
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (questSaveTimerRef.current) {
+        flushQuestSelectionNow();
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  const handleToggleTheme = async () => {
+    const next: AppTheme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try {
+      // Patch ONLY theme so concurrent quest/watch settings are never overwritten (R10)
+      await invoke("patch_settings", { patch: { theme: next } });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const fetchMaster = async (forceRefresh: boolean) => {
+    setMasterLoading(true);
+    setMasterError(null);
+    if (forceRefresh) clearServantDetailCache();
+    try {
+      const data = await invoke<MasterData>("get_master_data", {
+        forceRefresh,
+      });
+      setMaster(data);
+    } catch (e) {
+      setMasterError(String(e));
+    } finally {
+      setMasterLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadInitial();
+    const unlistenAcc = listen<ParsedAccount>("account-updated", (ev) => {
+      setAccount(ev.payload);
+    });
+    // Only live proxy captures open the proxy-stop modal; snapshot rollbacks never trigger it (R05)
+    const unlistenProxyCap = listen<ParsedAccount>("proxy-captured", (ev) => {
+      setProxySuccessPrompt(ev.payload);
+    });
+    // Silent background GitHub update check (delayed 2.5s, max once per 24h, never blocks or pops errors)
+    const updateTimer = window.setTimeout(() => {
+      invoke<UpdateCheckResult | null>("check_app_update", { silent: true })
+        .then((res) => {
+          if (res) setAppUpdateInfo(res);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      window.clearTimeout(updateTimer);
+      unlistenAcc.then((fn) => fn());
+      unlistenProxyCap.then((fn) => fn());
+    };
+  }, []);
+
+  const handleConfirmCloseProxy = async () => {
+    try {
+      const st = await invoke<{ restoreWarnings?: string[] }>("stop_proxy");
+      if (st?.restoreWarnings && st.restoreWarnings.length > 0) {
+        setProxyRestoreWarning(st.restoreWarnings.join("；"));
+      } else {
+        setProxyRestoreWarning(null);
+      }
+    } catch (e) {
+      setProxyRestoreWarning(String(e));
+    }
+    setProxySuccessPrompt(null);
+    setImportOpen(false);
+  };
+
+  const handleToggleFavoriteCe = async (id: number) => {
+    const next = favoriteCeIds.includes(id)
+      ? favoriteCeIds.filter((x) => x !== id)
+      : [...favoriteCeIds, id];
+    setFavoriteCeIds(next);
+    try {
+      await invoke("set_favorite_ces", { ids: next });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const enrichedServants = useMemo(
+    () => enrichServants(master?.servants ?? [], account),
+    [master, account]
+  );
+
+  const servantMap = useMemo(() => {
+    const m = new Map<number, EnrichedServant>();
+    for (const s of enrichedServants) m.set(s.master.id, s);
+    return m;
+  }, [enrichedServants]);
+
+  const equipMap = useMemo(() => {
+    const m = new Map<number, MasterEquip>();
+    for (const c of master?.equips ?? []) m.set(c.id, c);
+    return m;
+  }, [master]);
+
+  const selectedEventPreset = useMemo(() => {
+    if (!selectedEventId || !master?.eventBonuses) return null;
+    return (
+      master.eventBonuses.find((e) => e.eventId === selectedEventId) ?? null
+    );
+  }, [selectedEventId, master]);
+
+  const ceHoldingMap = useMemo(() => {
+    const m = new Map<number, NonNullable<ParsedAccount["ceHoldings"]>[number]>();
+    for (const h of account?.ceHoldings ?? []) m.set(h.ceId, h);
+    return m;
+  }, [account]);
+
+  const teamBondEval = useMemo(
+    () =>
+      evaluateTeamBond(
+        teamSlots,
+        teamBaseBond,
+        teamActivityBonus,
+        servantMap,
+        equipMap,
+        selectedEventPreset,
+        {
+          ceHoldingMap,
+          questContext: {
+            questId: teamQuestId,
+            questCategory: teamQuestCategory,
+            eventQuestScope: teamEventQuestScope,
+          },
+        }
+      ),
+    [
+      teamSlots,
+      teamBaseBond,
+      teamActivityBonus,
+      servantMap,
+      equipMap,
+      selectedEventPreset,
+      ceHoldingMap,
+      teamQuestId,
+      teamQuestCategory,
+      teamEventQuestScope,
+    ]
+  );
+
+  // Auto-sync sidebar "单次羁绊" to current team's average bond (fallback to selected quest base bond)
+  // whenever the user has not manually overridden it; changing quest resets manual override.
+  useEffect(() => {
+    if (perRunBondManual) return;
+    const autoBond =
+      teamBondEval.avgOwnBondPoints > 0
+        ? teamBondEval.avgOwnBondPoints
+        : teamBaseBond;
+    setPerRunBond(autoBond);
+  }, [teamBondEval.avgOwnBondPoints, teamBaseBond, perRunBondManual]);
+
+  const ownedCeIdSet = useMemo(
+    () => new Set<number>(account?.ownedCeIds ?? []),
+    [account]
+  );
+
+  const clearedQuestIdSet = useMemo(
+    () => new Set<number>(account?.clearedQuestIds ?? []),
+    [account]
+  );
+
+  const formatTraitLabel = (t: string): string => {
+    if (t.startsWith("svt:")) {
+      const sid = Number(t.slice(4));
+      return servantMap.get(sid)?.master.name ?? t;
+    }
+    return master?.traitNames[t] || t;
+  };
+
+  const traitBondCes = useMemo(() => {
+    if (!master) return [];
+    return master.equips.filter(
+      (c) =>
+        c.isBondCe &&
+        !c.isEventLimited &&
+        c.bonusType === "trait" &&
+        c.bonusValue >= 0.19
+    );
+  }, [master]);
+
+  const lockedCes: MasterEquip[] = useMemo(() => {
+    if (lockedCeIds.length === 0 || !master) return [];
+    const s = new Set(lockedCeIds);
+    return master.equips.filter((c) => s.has(c.id));
+  }, [lockedCeIds, master]);
+
+  const optionalCes: MasterEquip[] = useMemo(() => {
+    if (optionalCeIds.length === 0 || !master) return [];
+    const s = new Set(optionalCeIds);
+    return master.equips.filter((c) => s.has(c.id));
+  }, [optionalCeIds, master]);
+
+  const toggleCeOptional = (id: number) => {
+    if (lockedCeIds.includes(id)) {
+      setLockedCeIds(lockedCeIds.filter((x) => x !== id));
+      return;
+    }
+    if (optionalCeIds.includes(id)) {
+      setOptionalCeIds(optionalCeIds.filter((x) => x !== id));
+    } else {
+      setOptionalCeIds([...optionalCeIds, id]);
+    }
+  };
+
+  const toggleCeLocked = (id: number) => {
+    if (lockedCeIds.includes(id)) {
+      setLockedCeIds(lockedCeIds.filter((x) => x !== id));
+    } else {
+      setOptionalCeIds(optionalCeIds.filter((x) => x !== id));
+      setLockedCeIds([...lockedCeIds, id]);
+    }
+  };
+
+  const toggleBuffOptional = (cat: string) => {
+    if (lockedBuffCats.includes(cat)) {
+      setLockedBuffCats(lockedBuffCats.filter((x) => x !== cat));
+      return;
+    }
+    if (optionalBuffCats.includes(cat)) {
+      setOptionalBuffCats(optionalBuffCats.filter((x) => x !== cat));
+    } else {
+      setOptionalBuffCats([...optionalBuffCats, cat]);
+    }
+  };
+
+  const toggleBuffLocked = (cat: string) => {
+    if (lockedBuffCats.includes(cat)) {
+      setLockedBuffCats(lockedBuffCats.filter((x) => x !== cat));
+    } else {
+      setOptionalBuffCats(optionalBuffCats.filter((x) => x !== cat));
+      setLockedBuffCats([...lockedBuffCats, cat]);
+    }
+  };
+
+  const allTraitOptions = useMemo(() => {
+    if (!master) return [];
+    const counts = new Map<string, number>();
+    for (const s of master.servants) {
+      for (const t of s.traits) {
+        if (
+          t.startsWith("svt:") ||
+          t.startsWith("class") ||
+          t.endsWith("StarServant")
+        ) {
+          continue;
+        }
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .map(([key, count]) => ({
+        key,
+        label: master.traitNames[key] || key,
+        count,
+      }))
+      .sort((a, b) => b.count - a.count);
+  }, [master]);
+
+  const allSpecialTargetOptions: SpecialTargetOption[] = useMemo(() => {
+    if (!master) return [];
+    const map = new Map<string, { label: string; svts: Set<number> }>();
+    for (const s of master.servants) {
+      const addTarget = (key: string, label: string) => {
+        let entry = map.get(key);
+        if (!entry) {
+          entry = { label, svts: new Set() };
+          map.set(key, entry);
+        }
+        entry.svts.add(s.id);
+      };
+      for (const f of s.npForms ?? []) {
+        for (const sp of f.specialTargets ?? []) {
+          addTarget(sp.key, sp.label);
+        }
+      }
+      if (includeSkillSpecial) {
+        for (const sp of s.skillSpecialTargets ?? []) {
+          addTarget(sp.key, sp.label);
+        }
+      }
+    }
+    return [...map.entries()]
+      .map(([key, v]) => ({ key, label: v.label, count: v.svts.size }))
+      .sort((a, b) => b.count - a.count);
+  }, [master, includeSkillSpecial]);
+
+  const bondStats = useMemo(() => {
+    let active = 0;
+    let capped = 0;
+    let max15 = 0;
+    for (const s of enrichedServants) {
+      if (onlyOwned && account && !s.owned) continue;
+      if (!includeStorage && s.inStorageOnly) continue;
+      if (s.bondCategory === "active") active++;
+      else if (s.bondCategory === "capped") capped++;
+      else max15++;
+    }
+    return { active, capped, max15 };
+  }, [enrichedServants, onlyOwned, account, includeStorage]);
+
+  // Map own in-team servants to their exact slot bond points so auto overflow checks never contradict TeamDrawer
+  const inTeamBondBySvtId = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const sl of teamBondEval.slots) {
+      if (!sl.isSupport && !sl.unknownServant && sl.svtId && sl.bondPoints > 0) {
+        m.set(sl.svtId, sl.bondPoints);
+      }
+    }
+    return m;
+  }, [teamBondEval.slots]);
+
+  const filteredResults = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    const sourceSet = new Set<BuffSource>(allowedSources);
+    const targetSet = new Set<BuffTarget>(allowedTargets);
+    const allSelectedBuffSet = new Set([...lockedBuffCats, ...optionalBuffCats]);
+    const selectedCeIdSet = new Set<number>([...lockedCeIds, ...optionalCeIds]);
+
+    const traitCeWithHints = traitBondCes.map((ce) => ({
+      ce,
+      traitHint: ce.triggerTraitGroups
+        .map((g) => g.map(formatTraitLabel).join("且"))
+        .join(" / "),
+    }));
+
+    const out: {
+      servant: EnrichedServant;
+      matchedBuffs: EnrichedServant["master"]["buffTags"];
+      matched20Ces: Matched20CeItem[];
+      active20Count: number;
+      total20Count: number;
+      selectedCeHitCount: number;
+      effectivePerRunBond: number;
+      bondSource: PerRunBondSource;
+    }[] = [];
+
+    for (const s of enrichedServants) {
+      if (onlyOwned && account && !s.owned) continue;
+      if (!includeStorage && s.inStorageOnly) continue;
+
+      if (s.bondCategory === "active" && !showActive) continue;
+      if (s.bondCategory === "capped" && !showCapped) continue;
+      if (s.bondCategory === "max15" && !showMax15) continue;
+
+      if (q && !matchesServantSearch(s.master, q)) continue;
+
+      if (
+        selectedClasses.length > 0 &&
+        !selectedClasses.includes(getClassFilterKey(s.master.className))
+      ) {
+        continue;
+      }
+      if (
+        selectedRarities.length > 0 &&
+        !selectedRarities.includes(s.master.rarity)
+      ) {
+        continue;
+      }
+
+      // Unified per-NP-form evaluation for card + target type + special attack (prevents cross-form mismatches)
+      if (
+        !matchesNpFilters(s.master, {
+          selectedCards: selectedNpCards,
+          selectedTypes: selectedNpTypes,
+          specialAtkMode,
+          selectedSpecialKeys,
+          specialTargetMode,
+          includeSkillSpecial,
+        })
+      ) {
+        continue;
+      }
+
+      // NP Level filter
+      if (selectedNpLevels.length > 0 && account) {
+        const lv = s.bestOwned?.npLv ?? 0;
+        if (!selectedNpLevels.includes(lv)) continue;
+      }
+
+      // Self NP Charge filter (normal vs optional stage/branch conditional charge)
+      if (minSelfCharge > 0) {
+        const baseCharge = s.master.selfNpCharge ?? 0;
+        const condCharge = chargeIncludeConditional
+          ? Math.max(baseCharge, s.master.conditionalSelfNpCharge ?? 0)
+          : baseCharge;
+        const effCharge = condCharge + (chargeIncludeAppend2 ? 20 : 0);
+        if (effCharge < minSelfCharge) continue;
+      }
+
+      // Per-stage evaluation for locked/optional Trait CEs + include/exclude traits (prevents cross-stage stacking)
+      const stageEval = evaluateServantStageConstraints(
+        s.master,
+        lockedCes,
+        optionalCes,
+        optionalCeMin,
+        includeTraits,
+        traitMode,
+        excludeTraits
+      );
+      if (!stageEval.matched) continue;
+      const selectedCeHitCount = stageEval.selectedCeHitCount;
+
+      // Determine exact effective per-run bond for this servant (in-team slot exact > auto team avg > quest base, or manual)
+      let effectivePerRunBond = perRunBond;
+      let bondSource: PerRunBondSource = "quest_base";
+      if (perRunBondManual) {
+        effectivePerRunBond = perRunBond;
+        bondSource = "manual";
+      } else if (inTeamBondBySvtId.has(s.master.id)) {
+        effectivePerRunBond = inTeamBondBySvtId.get(s.master.id)!;
+        bondSource = "team_slot";
+      } else if (teamBondEval.avgOwnBondPoints > 0) {
+        effectivePerRunBond = perRunBond;
+        bondSource = "team_avg";
+      }
+      const totalPlannedBond =
+        Math.max(0, effectivePerRunBond) * Math.max(1, plannedRuns);
+
+      if (quickMode === "safe") {
+        if (s.bondCategory !== "active") continue;
+        if (totalPlannedBond > 0 && s.needCurrentCap < totalPlannedBond) {
+          continue;
+        }
+      } else if (quickMode === "overflow") {
+        if (s.bondCategory !== "active") continue;
+        if (totalPlannedBond <= 0 || s.needCurrentCap >= totalPlannedBond) {
+          continue;
+        }
+      } else if (quickMode === "harvest") {
+        if (!isNearHarvest(s, effectivePerRunBond, plannedRuns)) continue;
+      }
+
+      // Buff Filter
+      const eligibleBuffs = s.master.buffTags.filter(
+        (b) =>
+          sourceSet.has(b.source) &&
+          targetSet.has(b.target) &&
+          (includeConditionalBuffs || !b.conditionText)
+      );
+      if (lockedBuffCats.length > 0 || optionalBuffCats.length > 0) {
+        const hasCats = new Set(eligibleBuffs.map((b) => b.category));
+        if (lockedBuffCats.some((cat) => !hasCats.has(cat))) continue;
+        if (optionalBuffCats.length > 0) {
+          const optHits = optionalBuffCats.filter((cat) => hasCats.has(cat)).length;
+          const needK = Math.min(optionalBuffMin, optionalBuffCats.length);
+          if (optHits < needK) continue;
+        }
+      }
+
+      // Compute ALL matching 20% trait bond CEs for this servant
+      const matched20Ces: Matched20CeItem[] = [];
+      for (const { ce, traitHint } of traitCeWithHints) {
+        const matchRes = evaluateServantTraitMatch(
+          s.master,
+          ce.triggerTraitGroups
+        );
+        if (matchRes.matched) {
+          matched20Ces.push({
+            equip: ce,
+            owned: ownedCeIdSet.has(ce.id),
+            isSelectedInFilter: selectedCeIdSet.has(ce.id),
+            traitHint,
+            isConditionalStage: matchRes.isConditionalStage,
+            stageHint: matchRes.stageHint,
+          });
+        }
+      }
+      matched20Ces.sort(
+        (a, b) =>
+          (b.isSelectedInFilter ? 1 : 0) - (a.isSelectedInFilter ? 1 : 0) ||
+          (b.owned ? 1 : 0) - (a.owned ? 1 : 0)
+      );
+
+      const candidate20Pool =
+        ceCountOwnedOnly && account
+          ? matched20Ces.filter((x) => x.owned).map((x) => x.equip)
+          : matched20Ces.map((x) => x.equip);
+      // Max simultaneously triggerable on ONE single real stage (R12)
+      const active20Count = computeMaxSingleStageCeCount(
+        s.master,
+        candidate20Pool
+      );
+      const total20Count = candidate20Pool.length;
+
+      const displayBuffs =
+        allSelectedBuffSet.size > 0
+          ? eligibleBuffs.filter((b) => allSelectedBuffSet.has(b.category))
+          : eligibleBuffs;
+
+      out.push({
+        servant: s,
+        matchedBuffs: displayBuffs,
+        matched20Ces,
+        active20Count,
+        total20Count,
+        selectedCeHitCount,
+        effectivePerRunBond,
+        bondSource,
+      });
+    }
+
+    out.sort((a, b) => {
+      const sa = a.servant;
+      const sb = b.servant;
+      switch (sortBy) {
+        case "ce_hits_desc":
+          if (ceCountOwnedOnly && account) {
+            return (
+              b.active20Count - a.active20Count ||
+              b.selectedCeHitCount - a.selectedCeHitCount ||
+              sa.needCurrentCap - sb.needCurrentCap
+            );
+          }
+          return (
+            b.selectedCeHitCount - a.selectedCeHitCount ||
+            b.active20Count - a.active20Count ||
+            sa.needCurrentCap - sb.needCurrentCap
+          );
+        case "np_lv_desc":
+          return (
+            (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0) ||
+            (sb.master.atkMax ?? 0) - (sa.master.atkMax ?? 0) ||
+            sa.master.collectionNo - sb.master.collectionNo
+          );
+        case "atk_desc":
+          return (
+            (sb.master.atkMax ?? 0) - (sa.master.atkMax ?? 0) ||
+            (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0)
+          );
+        case "cap_asc": {
+          const ga =
+            sa.bondCategory === "active"
+              ? 0
+              : sa.bondCategory === "capped"
+              ? 1
+              : 2;
+          const gb =
+            sb.bondCategory === "active"
+              ? 0
+              : sb.bondCategory === "capped"
+              ? 1
+              : 2;
+          if (ga !== gb) return ga - gb;
+          return sa.needCurrentCap - sb.needCurrentCap;
+        }
+        case "cap_desc":
+          return sb.needCurrentCap - sa.needCurrentCap;
+        case "next_asc": {
+          const ga = sa.bondCategory === "active" ? 0 : 1;
+          const gb = sb.bondCategory === "active" ? 0 : 1;
+          if (ga !== gb) return ga - gb;
+          return sa.needNextLv - sb.needNextLv;
+        }
+        case "cost_asc":
+          return (
+            sa.master.cost - sb.master.cost ||
+            sa.needCurrentCap - sb.needCurrentCap
+          );
+        case "rank_desc":
+          return sb.bondRank - sa.bondRank || sb.bondPoints - sa.bondPoints;
+        case "no_asc":
+        default:
+          return sa.master.collectionNo - sb.master.collectionNo;
+      }
+    });
+
+    return out;
+  }, [
+    enrichedServants,
+    onlyOwned,
+    account,
+    includeStorage,
+    showActive,
+    showCapped,
+    showMax15,
+    searchText,
+    selectedClasses,
+    selectedRarities,
+    selectedNpCards,
+    selectedNpTypes,
+    selectedNpLevels,
+    minSelfCharge,
+    chargeIncludeAppend2,
+    chargeIncludeConditional,
+    specialAtkMode,
+    includeSkillSpecial,
+    specialTargetMode,
+    selectedSpecialKeys,
+    lockedCes,
+    optionalCes,
+    optionalCeMin,
+    lockedCeIds,
+    optionalCeIds,
+    traitBondCes,
+    ownedCeIdSet,
+    ceCountOwnedOnly,
+    includeTraits,
+    excludeTraits,
+    traitMode,
+    perRunBond,
+    perRunBondManual,
+    inTeamBondBySvtId,
+    teamBondEval.avgOwnBondPoints,
+    plannedRuns,
+    quickMode,
+    allowedSources,
+    allowedTargets,
+    includeConditionalBuffs,
+    lockedBuffCats,
+    optionalBuffCats,
+    optionalBuffMin,
+    sortBy,
+  ]);
+
+  const teamSvtIds = useMemo(
+    () =>
+      new Set(
+        teamSlots.map((s) => s.svtId).filter((x): x is number => x !== null)
+      ),
+    [teamSlots]
+  );
+
+  const handleAddToTeam = (svtId: number) => {
+    setTeamDrawerOpen(true);
+    if (teamSvtIds.has(svtId)) {
+      setTeamSlots((prev) =>
+        prev.map((s) =>
+          s.svtId === svtId
+            ? {
+                ...s,
+                svtId: null,
+                personalBonus: 0,
+                auraBonus: 0,
+                grandBondCeMode: "none",
+              }
+            : s
+        )
+      );
+      return;
+    }
+    setTeamSlots((prev) => {
+      const idx = prev.findIndex((s) => !s.isSupport && s.svtId === null);
+      const targetIdx =
+        idx >= 0 ? idx : prev.findIndex((s) => s.svtId === null);
+      if (targetIdx < 0) return prev;
+      return prev.map((s, i) =>
+        i === targetIdx
+          ? {
+              ...s,
+              svtId,
+              personalBonus: 0,
+              auraBonus: 0,
+              grandBondCeMode: "none",
+            }
+          : s
+      );
+    });
+  };
+
+  const handleSaveCustomTeam = async (name: string, note: string) => {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const sortableTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(
+      now.getDate()
+    )} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(
+      now.getSeconds()
+    )}`;
+    const team: CustomTeam = {
+      id: `team_${Date.now()}`,
+      name,
+      note,
+      baseBond: teamBaseBond,
+      activityBonus: teamActivityBonus,
+      questLabel: teamQuestLabel,
+      questId: teamQuestId,
+      questCategory: teamQuestCategory,
+      eventQuestScope: teamEventQuestScope,
+      selectedEventId,
+      slots: teamSlots,
+      updatedAt: sortableTime,
+    };
+    await invoke("save_custom_team", { team });
+    const list = await invoke<CustomTeam[]>("list_custom_teams");
+    setCustomTeams(list);
+  };
+
+  const handleDeleteCustomTeam = async (id: string) => {
+    await invoke("delete_custom_team", { id });
+    const list = await invoke<CustomTeam[]>("list_custom_teams");
+    setCustomTeams(list);
+  };
+
+  const handleLoadCustomTeam = (t: CustomTeam) => {
+    setTeamSlots(
+      t.slots.map((s, idx) => ({
+        position: s.position ?? idx,
+        svtId: normalizeServantId(s.svtId ?? null),
+        ceId: s.ceId ?? null,
+        ceMlb: s.ceMlb,
+        secondCeId: s.secondCeId ?? null,
+        secondCeMlb: s.secondCeMlb,
+        isGrand: Boolean(s.isGrand),
+        grandBondCeMode: s.grandBondCeMode ?? "none",
+        isSupport: Boolean(s.isSupport),
+        personalBonus: s.personalBonus ?? 0,
+        auraBonus: s.auraBonus ?? 0,
+      }))
+    );
+    const qId = t.questId ?? null;
+    const qCat = t.questCategory ?? "";
+    setTeamBaseBond(t.baseBond);
+    setTeamActivityBonus(t.activityBonus);
+    setTeamQuestLabel(t.questLabel ?? "");
+    setTeamQuestId(qId);
+    setTeamQuestCategory(qCat);
+    setTeamEventQuestScope(
+      t.eventQuestScope === "event_main_or_raid"
+        ? "event_main_or_raid"
+        : "event_free"
+    );
+    setPerRunBondManual(false);
+    persistQuestSelection(t.baseBond, t.questLabel ?? "", qId, qCat, true);
+    // When master data is not ready yet, preserve raw selectedEventId so it resolves once master arrives
+    const validEventId = !t.selectedEventId
+      ? null
+      : !master
+      ? t.selectedEventId
+      : master.eventBonuses?.some((e) => e.eventId === t.selectedEventId)
+      ? t.selectedEventId
+      : null;
+    setSelectedEventId(validEventId);
+  };
+
+  const handleCopyInGameDeck = (deck: InGameDeck) => {
+    const mapped: CustomTeamSlot[] = Array.from({ length: 6 }, (_, i) => {
+      const src = deck.slots[i];
+      // Preserve raw ceSvtId when master data hasn't loaded yet; validate when ready
+      const ceId = !src?.ceSvtId
+        ? null
+        : !master || master.equips.some((c) => c.id === src.ceSvtId)
+        ? src.ceSvtId
+        : null;
+      return {
+        position: i,
+        svtId: normalizeServantId(src?.svtId ?? null),
+        ceId,
+        ceMlb: src?.ceIsMlb ?? undefined,
+        secondCeId: null,
+        secondCeMlb: undefined,
+        isGrand: false,
+        grandBondCeMode: "none",
+        isSupport: src?.isSupport ?? false,
+        personalBonus: 0,
+        auraBonus: 0,
+      };
+    });
+    setTeamSlots(mapped);
+  };
+
+  const handleResetAllFilters = () => {
+    setSearchText("");
+    setLockedCeIds([]);
+    setOptionalCeIds([]);
+    setOptionalCeMin(1);
+    setSelectedClasses([]);
+    setSelectedRarities([]);
+    setSelectedNpCards([]);
+    setSelectedNpTypes([]);
+    setSelectedNpLevels([]);
+    setMinSelfCharge(0);
+    setSpecialAtkMode("all");
+    setSelectedSpecialKeys([]);
+    setLockedBuffCats([]);
+    setOptionalBuffCats([]);
+    setOptionalBuffMin(1);
+    setIncludeTraits([]);
+    setExcludeTraits([]);
+    setQuickMode("all");
+  };
+
+  const totalActiveFilters =
+    (searchText.trim() ? 1 : 0) +
+    lockedCeIds.length +
+    optionalCeIds.length +
+    selectedClasses.length +
+    selectedRarities.length +
+    selectedNpCards.length +
+    selectedNpTypes.length +
+    selectedNpLevels.length +
+    (minSelfCharge > 0 ? 1 : 0) +
+    (specialAtkMode !== "all" ? 1 : 0) +
+    selectedSpecialKeys.length +
+    lockedBuffCats.length +
+    optionalBuffCats.length +
+    includeTraits.length +
+    excludeTraits.length +
+    (quickMode !== "all" ? 1 : 0);
+
+  const handleFilterByTraitFromDetail = (traitKey: string) => {
+    setDetailOverlaySvtId(null);
+    if (!includeTraits.includes(traitKey)) {
+      setIncludeTraits([...includeTraits, traitKey]);
+    }
+    setOpenTraitSection(true);
+    setSidebarOpen(true);
+    switchPage("servants");
+  };
+
+  const handleFilterBySpecialTargetFromDetail = (targetKey: string) => {
+    setDetailOverlaySvtId(null);
+    if (!selectedSpecialKeys.includes(targetKey)) {
+      setSelectedSpecialKeys([...selectedSpecialKeys, targetKey]);
+    }
+    setOpenSpecialSection(true);
+    setSidebarOpen(true);
+    switchPage("servants");
+  };
+
+  const handleOpenInCodex = (svtId: number) => {
+    setDetailOverlaySvtId(null);
+    setCodexTransfer({
+      selectedSvtId: svtId,
+      nonce: Date.now(),
+    });
+    switchPage("codex");
+  };
+
+  const overlayServant = detailOverlaySvtId
+    ? servantMap.get(detailOverlaySvtId) ?? null
+    : null;
+
+  const showBuffTagsOnCards =
+    showBuffFilter || lockedBuffCats.length > 0 || optionalBuffCats.length > 0;
+
+  // Compact active filter summary chips for the right main toolbar
+  const activeChips: { id: string; label: string; onRemove: () => void }[] = [];
+  for (const c of selectedNpCards) {
+    activeChips.push({
+      id: `npc-${c}`,
+      label: NP_CARD_LABELS[c],
+      onRemove: () =>
+        setSelectedNpCards(selectedNpCards.filter((x) => x !== c)),
+    });
+  }
+  for (const t of selectedNpTypes) {
+    activeChips.push({
+      id: `npt-${t}`,
+      label: `${NP_TARGET_LABELS[t]}宝具`,
+      onRemove: () =>
+        setSelectedNpTypes(selectedNpTypes.filter((x) => x !== t)),
+    });
+  }
+  if (selectedNpLevels.length > 0) {
+    activeChips.push({
+      id: "nplv",
+      label: `宝${selectedNpLevels.join("/")}`,
+      onRemove: () => setSelectedNpLevels([]),
+    });
+  }
+  if (minSelfCharge > 0) {
+    activeChips.push({
+      id: "npchg",
+      label: `自充≥${minSelfCharge}%${chargeIncludeAppend2 ? "(含A2)" : ""}`,
+      onRemove: () => setMinSelfCharge(0),
+    });
+  }
+  if (specialAtkMode !== "all") {
+    activeChips.push({
+      id: "spmode",
+      label: specialAtkMode === "has" ? "有特攻" : "无特攻",
+      onRemove: () => setSpecialAtkMode("all"),
+    });
+  }
+  for (const sk of selectedSpecialKeys) {
+    const lbl =
+      allSpecialTargetOptions.find((o) => o.key === sk)?.label ?? sk;
+    activeChips.push({
+      id: `spk-${sk}`,
+      label: `特攻:${lbl}`,
+      onRemove: () =>
+        setSelectedSpecialKeys(selectedSpecialKeys.filter((x) => x !== sk)),
+    });
+  }
+  for (const cls of selectedClasses) {
+    activeChips.push({
+      id: `cls-${cls}`,
+      label: cls === "beast" ? "兽/反兽" : `${CLASS_CN_MAP[cls]}阶`,
+      onRemove: () =>
+        setSelectedClasses(selectedClasses.filter((x) => x !== cls)),
+    });
+  }
+  if (lockedCeIds.length + optionalCeIds.length > 0) {
+    activeChips.push({
+      id: "ce20",
+      label: `20%礼装(${lockedCeIds.length + optionalCeIds.length})`,
+      onRemove: () => {
+        setLockedCeIds([]);
+        setOptionalCeIds([]);
+        setOptionalCeMin(1);
+      },
+    });
+  }
+
+  const teamDrawerNode = (embedded: boolean) => (
+    <TeamDrawer
+      isOpen={teamDrawerOpen}
+      onClose={() => setTeamDrawerOpen(false)}
+      slots={teamSlots}
+      onChangeSlots={(next) => {
+        setTeamSlots(next);
+        setPerRunBondManual(false);
+      }}
+      baseBond={teamBaseBond}
+      onChangeBaseBond={(v) => {
+        setTeamBaseBond(v);
+        setTeamQuestLabel("");
+        setTeamQuestId(null);
+        setTeamQuestCategory("");
+        setPerRunBondManual(false);
+        persistQuestSelection(v, "", null, "", false);
+      }}
+      onFlushBaseBond={flushQuestSelectionNow}
+      selectedQuestLabel={teamQuestLabel}
+      selectedQuestId={teamQuestId}
+      selectedQuestCategory={teamQuestCategory}
+      eventQuestScope={teamEventQuestScope}
+      onSelectQuest={(bond, label, questId, questCategory) => {
+        setTeamBaseBond(bond);
+        setTeamQuestLabel(label);
+        setTeamQuestId(questId);
+        setTeamQuestCategory(questCategory);
+        setPerRunBondManual(false);
+        persistQuestSelection(bond, label, questId, questCategory, true);
+      }}
+      onChangeEventQuestScope={(scope) => {
+        setTeamEventQuestScope(scope);
+        setPerRunBondManual(false);
+      }}
+      onSwitchToEventSimulation={(scope = "event_free") => {
+        setTeamQuestId(null);
+        setTeamQuestCategory("event");
+        setTeamQuestLabel(
+          scope === "event_main_or_raid" ? "活动主线/团体战模拟" : "活动本模拟"
+        );
+        setTeamEventQuestScope(scope);
+        setPerRunBondManual(false);
+        persistQuestSelection(
+          teamBaseBond,
+          scope === "event_main_or_raid" ? "活动主线/团体战模拟" : "活动本模拟",
+          null,
+          "event",
+          true
+        );
+      }}
+      activityBonus={teamActivityBonus}
+      onChangeActivityBonus={(v) => {
+        setTeamActivityBonus(v);
+        setPerRunBondManual(false);
+      }}
+      selectedEventId={selectedEventId}
+      onChangeSelectedEventId={(id) => {
+        setSelectedEventId(id);
+        setPerRunBondManual(false);
+      }}
+      eventBonuses={master?.eventBonuses ?? []}
+      costMax={account?.userInfo.costMax ?? 113}
+      servantMap={servantMap}
+      equips={master?.equips ?? []}
+      ceHoldings={account?.ceHoldings}
+      quests={master?.quests ?? []}
+      clearedQuestIds={clearedQuestIdSet}
+      favoriteCeIds={favoriteCeIds}
+      traitNames={master?.traitNames ?? {}}
+      formatTraitLabel={formatTraitLabel}
+      customTeams={customTeams}
+      inGameDecks={account?.inGameDecks ?? []}
+      onSaveCustomTeam={handleSaveCustomTeam}
+      onLoadCustomTeam={handleLoadCustomTeam}
+      onDeleteCustomTeam={handleDeleteCustomTeam}
+      onCopyInGameDeckToDraft={handleCopyInGameDeck}
+      onOpenServantDetail={(svtId) => setDetailOverlaySvtId(svtId)}
+      embedded={embedded}
+    />
+  );
+
+  return (
+    <AppDragProvider>
+      <div className="min-h-screen flex flex-col">
+        {/* GPU-composited FGO atmospheric backdrop */}
+        <div className="fgo-backdrop" />
+
+        {/* Top Header */}
+        <header className="sticky top-0 z-30 h-[54px] chaldea-header backdrop-blur-md px-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/app-icon.png"
+              alt="FGO 御主工具箱"
+              className="w-8 h-8 rounded-lg shrink-0 shadow"
+            />
+            <div className="min-w-0">
+              <h1
+                className="text-[14px] font-bold tracking-tight leading-tight truncate flex items-center gap-1.5"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <span>FGO 御主工具箱</span>
+                <button
+                  type="button"
+                  onClick={() => setResourceModalOpen(true)}
+                  title={
+                    appUpdateInfo?.hasUpdate
+                      ? `发现新版本 v${appUpdateInfo.latestVersion}，点击打开资源与更新中心`
+                      : "点击检查软件更新与离线资源"
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
+                  style={{ color: "var(--accent-gold)" }}
+                >
+                  <span>v0.7.3</span>
+                  {appUpdateInfo?.hasUpdate && (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
+                      style={{
+                        background: "var(--status-danger-bg)",
+                        color: "var(--status-danger)",
+                        border: "1px solid var(--status-danger)",
+                      }}
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full animate-pulse"
+                        style={{ background: "var(--status-danger)" }}
+                      />
+                      新版
+                    </span>
+                  )}
+                </button>
+              </h1>
+              <div
+                className="text-[11px] truncate"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {account ? (
+                  <>
+                    {account.userInfo.name} (Lv.{account.userInfo.lv}) · 持有{" "}
+                    <span style={{ color: "var(--accent-gold)" }}>
+                      {bondStats.active + bondStats.capped + bondStats.max15}
+                    </span>{" "}
+                    从者
+                  </>
+                ) : (
+                  "未导入抓包"
+                )}
+              </div>
+            </div>
+
+            {/* Page Navigation Tabs */}
+            <nav
+              className="ml-2 inline-flex rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
+              style={{ background: "var(--bg-control)" }}
+            >
+              {(
+                [
+                  ["servants", "从者羁绊", Sparkles],
+                  ["codex", "从者图鉴", BookOpen],
+                  ["equips", "礼装图鉴", Layers],
+                  ["stats", "资产统计", BarChart3],
+                ] as const
+              ).map(([key, label, Icon]) => (
+                <button
+                  key={key}
+                  onClick={() => switchPage(key)}
+                  className="px-2.5 py-1 rounded-lg font-medium transition-colors duration-150 flex items-center gap-1 cursor-pointer"
+                  style={
+                    activePage === key
+                      ? {
+                          background: "var(--accent-gold-bg)",
+                          color: "var(--accent-gold)",
+                        }
+                      : { color: "var(--text-secondary)" }
+                  }
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {label}
+                  {key === "equips" && favoriteCeIds.length > 0 && (
+                    <span
+                      className="text-[10px]"
+                      style={{ color: "var(--accent-gold)" }}
+                    >
+                      ({favoriteCeIds.length})
+                    </span>
+                  )}
+                </button>
+              ))}
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleToggleTheme}
+              title={
+                theme === "dark"
+                  ? "切换到浅色主题（白纸化地球 · 迦勒底晨曦）"
+                  : "切换到深色主题（迦勒底星象观测台）"
+              }
+              className="p-1.5 rounded-lg border transition-colors duration-150 cursor-pointer"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--accent-gold)",
+              }}
+            >
+              {theme === "dark" ? (
+                <Sun className="w-4 h-4" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              onClick={() => setResourceModalOpen(true)}
+              title={
+                appUpdateInfo?.hasUpdate
+                  ? `发现新版本 v${appUpdateInfo.latestVersion} · 点击打开资源与更新中心`
+                  : "打开离线资源与更新中心（检查软件更新 / 更新国服库 / 离线立绘与图标）"
+              }
+              className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: appUpdateInfo?.hasUpdate
+                  ? "var(--accent-gold-border)"
+                  : "var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              {appUpdateInfo?.hasUpdate && (
+                <span
+                  className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border"
+                  style={{
+                    background: "var(--status-danger)",
+                    borderColor: "var(--bg-header)",
+                  }}
+                />
+              )}
+              {masterLoading ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <HardDrive className="w-3.5 h-3.5" style={{ color: "var(--accent-cyan)" }} />
+              )}
+              {master
+                ? `资源/离线 (${master.servants.length})`
+                : masterLoading
+                ? "同步中..."
+                : "同步资源"}
+            </button>
+
+            <button
+              onClick={() => setImportOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors duration-150 cursor-pointer"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: "var(--border-strong)",
+                color: "var(--accent-gold)",
+              }}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              同步数据
+            </button>
+
+            <button
+              onClick={() => setTeamDrawerOpen(!teamDrawerOpen)}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+              style={{
+                background: "var(--accent-gold)",
+                color: "var(--accent-gold-ink)",
+              }}
+            >
+              <Users className="w-3.5 h-3.5" />
+              {teamDrawerOpen ? "收起配队" : "唤出配队"}
+              {teamSvtIds.size > 0 && (
+                <span className="px-1.5 rounded-full bg-black/15 text-[10px]">
+                  {teamSvtIds.size}/6
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Global TeamDrawer only on non-sidebar pages (servants, codex & equips embed it inside right workspace) */}
+        {activePage === "stats" && teamDrawerNode(false)}
+
+        {proxyRestoreWarning && (
+          <div
+            className="mx-4 mt-3 rounded-xl border p-3 text-xs flex items-center justify-between gap-2"
+            style={{
+              background: "var(--status-warn-bg)",
+              borderColor: "var(--status-warn)",
+              color: "var(--status-warn)",
+            }}
+          >
+            <span>部分设备网络代理未能自动恢复：{proxyRestoreWarning}</span>
+            <button
+              onClick={() => setProxyRestoreWarning(null)}
+              className="px-2 py-0.5 rounded-md font-medium shrink-0"
+              style={{
+                background: "var(--bg-control)",
+                color: "var(--text-primary)",
+              }}
+            >
+              知道了
+            </button>
+          </div>
+        )}
+
+        {masterError && (
+          <div
+            className="mx-4 mt-3 rounded-xl border p-3 text-xs flex items-center justify-between"
+            style={{
+              background: "var(--status-danger-bg)",
+              borderColor: "var(--status-danger)",
+              color: "var(--status-danger)",
+            }}
+          >
+            <span>国服基础数据拉取失败：{masterError}</span>
+            <button
+              onClick={() => fetchMaster(true)}
+              className="px-2.5 py-1 rounded-lg font-medium"
+              style={{ background: "var(--status-danger)", color: "#fff" }}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {/* Main Page Content */}
+        {activePage === "servants" ? (
+          <div className="h-[calc(100vh-54px)] flex overflow-hidden anim-page-enter">
+            {/* Left Collapsible Filter Sidebar */}
+            {sidebarOpen && (
+              <ServantFilterSidebar
+                hasAccount={Boolean(account)}
+                masterLoading={masterLoading}
+                onCollapse={() => setSidebarOpen(false)}
+                onResetAll={handleResetAllFilters}
+                totalActiveFilters={totalActiveFilters}
+                searchText={searchText}
+                setSearchText={setSearchText}
+                bondStats={bondStats}
+                showActive={showActive}
+                setShowActive={setShowActive}
+                showCapped={showCapped}
+                setShowCapped={setShowCapped}
+                showMax15={showMax15}
+                setShowMax15={setShowMax15}
+                onlyOwned={onlyOwned}
+                setOnlyOwned={setOnlyOwned}
+                includeStorage={includeStorage}
+                setIncludeStorage={setIncludeStorage}
+                perRunBond={perRunBond}
+                setPerRunBond={(v) => {
+                  setPerRunBondManual(true);
+                  setPerRunBond(v);
+                }}
+                plannedRuns={plannedRuns}
+                setPlannedRuns={setPlannedRuns}
+                quickMode={quickMode}
+                onChangeQuickMode={(m) => {
+                  setQuickMode(m);
+                  if (m === "harvest") setSortBy("next_asc");
+                }}
+                traitBondCes={traitBondCes}
+                lockedCeIds={lockedCeIds}
+                optionalCeIds={optionalCeIds}
+                optionalCeMin={optionalCeMin}
+                setOptionalCeMin={setOptionalCeMin}
+                toggleCeOptional={toggleCeOptional}
+                toggleCeLocked={toggleCeLocked}
+                clearCeFilter={() => {
+                  setLockedCeIds([]);
+                  setOptionalCeIds([]);
+                  setOptionalCeMin(1);
+                }}
+                formatTraitLabel={formatTraitLabel}
+                selectedClasses={selectedClasses}
+                setSelectedClasses={setSelectedClasses}
+                selectedRarities={selectedRarities}
+                setSelectedRarities={setSelectedRarities}
+                selectedNpCards={selectedNpCards}
+                setSelectedNpCards={setSelectedNpCards}
+                selectedNpTypes={selectedNpTypes}
+                setSelectedNpTypes={setSelectedNpTypes}
+                selectedNpLevels={selectedNpLevels}
+                setSelectedNpLevels={setSelectedNpLevels}
+                minSelfCharge={minSelfCharge}
+                setMinSelfCharge={setMinSelfCharge}
+                chargeIncludeAppend2={chargeIncludeAppend2}
+                setChargeIncludeAppend2={setChargeIncludeAppend2}
+                chargeIncludeConditional={chargeIncludeConditional}
+                setChargeIncludeConditional={setChargeIncludeConditional}
+                openSpecialSection={openSpecialSection}
+                setOpenSpecialSection={setOpenSpecialSection}
+                specialAtkMode={specialAtkMode}
+                setSpecialAtkMode={setSpecialAtkMode}
+                includeSkillSpecial={includeSkillSpecial}
+                setIncludeSkillSpecial={setIncludeSkillSpecial}
+                specialTargetMode={specialTargetMode}
+                setSpecialTargetMode={setSpecialTargetMode}
+                selectedSpecialKeys={selectedSpecialKeys}
+                setSelectedSpecialKeys={setSelectedSpecialKeys}
+                allSpecialTargetOptions={allSpecialTargetOptions}
+                showBuffFilter={showBuffFilter}
+                setShowBuffFilter={setShowBuffFilter}
+                lockedBuffCats={lockedBuffCats}
+                optionalBuffCats={optionalBuffCats}
+                optionalBuffMin={optionalBuffMin}
+                setOptionalBuffMin={setOptionalBuffMin}
+                toggleBuffOptional={toggleBuffOptional}
+                toggleBuffLocked={toggleBuffLocked}
+                clearBuffFilter={() => {
+                  setLockedBuffCats([]);
+                  setOptionalBuffCats([]);
+                  setOptionalBuffMin(1);
+                }}
+                allowedSources={allowedSources}
+                setAllowedSources={setAllowedSources}
+                allowedTargets={allowedTargets}
+                setAllowedTargets={setAllowedTargets}
+                includeConditionalBuffs={includeConditionalBuffs}
+                setIncludeConditionalBuffs={setIncludeConditionalBuffs}
+                openTraitSection={openTraitSection}
+                setOpenTraitSection={setOpenTraitSection}
+                traitMode={traitMode}
+                setTraitMode={setTraitMode}
+                includeTraits={includeTraits}
+                setIncludeTraits={setIncludeTraits}
+                excludeTraits={excludeTraits}
+                setExcludeTraits={setExcludeTraits}
+                allTraitOptions={allTraitOptions}
+              />
+            )}
+
+            {/* Right Main Workspace: TeamDrawer (top) + Toolbar + Independent Scrollable Servant Grid */}
+            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+              {teamDrawerNode(true)}
+
+              {/* Compact 1-Row Results & View Toolbar */}
+              <div
+                className="px-4 py-2 border-b chaldea-divider flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs"
+                style={{ background: "var(--bg-panel)" }}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  {!sidebarOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setSidebarOpen(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-medium cursor-pointer"
+                      style={{
+                        background: "var(--accent-gold-bg)",
+                        borderColor: "var(--accent-gold-border)",
+                        color: "var(--accent-gold)",
+                      }}
+                    >
+                      <PanelLeftOpen className="w-3.5 h-3.5" />
+                      展开筛选
+                      {totalActiveFilters > 0 && ` (${totalActiveFilters})`}
+                    </button>
+                  )}
+
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    共筛出{" "}
+                    <strong style={{ color: "var(--accent-gold)" }}>
+                      {filteredResults.length}
+                    </strong>{" "}
+                    位从者
+                  </span>
+
+                  {/* Active Filter Chips for quick 1-click removal */}
+                  {activeChips.slice(0, 6).map((ch) => (
+                    <span
+                      key={ch.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px]"
+                      style={{
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {ch.label}
+                      <button
+                        type="button"
+                        onClick={ch.onRemove}
+                        className="hover:text-[var(--status-danger)] cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {activeChips.length > 6 && (
+                    <span
+                      className="text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      +{activeChips.length - 6} 项
+                    </span>
+                  )}
+
+                  {!account && (
+                    <button
+                      onClick={() => setImportOpen(true)}
+                      className="hover:underline inline-flex items-center gap-1 font-medium cursor-pointer"
+                      style={{ color: "var(--accent-gold)" }}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      导入 ac.php 显示持有与宝具等级
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                    className="rounded-lg chaldea-input px-2 py-1 text-xs"
+                  >
+                    <option value="cap_asc">距上限剩余 ↑（先看快满）</option>
+                    <option value="cap_desc">距上限剩余 ↓（空间最大）</option>
+                    <option value="ce_hits_desc">命中礼装数 ↓（吃最多20%）</option>
+                    <option value="np_lv_desc">宝具等级 ↓（高宝打手优先）</option>
+                    <option value="atk_desc">满级 ATK ↓（输出白值优先）</option>
+                    <option value="next_asc">距下级剩余 ↑（收菜优先）</option>
+                    <option value="cost_asc">Cost 从低到高</option>
+                    <option value="rank_desc">羁绊等级从高到低</option>
+                    <option value="no_asc">图鉴编号</option>
+                  </select>
+
+                  {account && (
+                    <button
+                      onClick={() => setCeCountOwnedOnly(!ceCountOwnedOnly)}
+                      title="控制「命中礼装数 ↓」排序及极简角标按全部 20% 礼装计算，还是仅按自己已持有的 20% 礼装计算"
+                      className="px-2 py-1 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+                      style={
+                        ceCountOwnedOnly
+                          ? {
+                              background: "var(--accent-gold-bg)",
+                              borderColor: "var(--accent-gold-border)",
+                              color: "var(--accent-gold)",
+                              fontWeight: 600,
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      20%: {ceCountOwnedOnly ? "仅持有" : "全部"}
+                    </button>
+                  )}
+
+                  <div
+                    className="inline-flex rounded-lg border chaldea-divider overflow-hidden"
+                    style={{ background: "var(--bg-control)" }}
+                  >
+                    {(
+                      [
+                        ["minimal", "极简", Grid3x3],
+                        ["card", "详细", LayoutGrid],
+                        ["table", "表格", Table2],
+                      ] as const
+                    ).map(([mode, lbl, Icon]) => (
+                      <button
+                        key={mode}
+                        onClick={() => setViewMode(mode)}
+                        className="px-2 py-1 text-xs inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
+                        style={
+                          viewMode === mode
+                            ? {
+                                background: "var(--accent-gold-bg)",
+                                color: "var(--accent-gold)",
+                                fontWeight: 600,
+                              }
+                            : { color: "var(--text-secondary)" }
+                        }
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Independent Scrollable Servant Results Container */}
+              <div
+                ref={servantsListRef}
+                onScroll={(e) => {
+                  scrollTopByPageRef.current.servants =
+                    e.currentTarget.scrollTop;
+                }}
+                className="flex-1 overflow-y-auto p-3.5"
+              >
+                {masterLoading && !master ? (
+                  <div
+                    className="py-20 text-center space-y-2"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Database
+                      className="w-8 h-8 mx-auto animate-pulse"
+                      style={{ color: "var(--accent-gold)" }}
+                    />
+                    <div className="text-sm">
+                      正在同步国服基础数据（Atlas Academy CN 全从者、技能/宝具图鉴、全量礼装与关卡索引），约需 15~30 秒...
+                    </div>
+                  </div>
+                ) : filteredResults.length === 0 ? (
+                  <div
+                    className="py-16 text-center rounded-2xl chaldea-panel space-y-2"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    <ShieldCheck className="w-8 h-8 mx-auto opacity-60" />
+                    <div
+                      className="text-sm"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      没有符合当前筛选条件的从者
+                    </div>
+                    <div className="text-xs">
+                      可以尝试放宽左侧礼装/宝具/特攻条件，或勾选「可梦火」「15绊」查看已满羁绊从者。
+                    </div>
+                  </div>
+                ) : viewMode === "minimal" ? (
+                  <div
+                    className={`grid gap-2 ${
+                      sidebarOpen
+                        ? "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10"
+                        : "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12"
+                    }`}
+                  >
+                    {filteredResults.map(
+                      ({
+                        servant,
+                        matchedBuffs,
+                        matched20Ces,
+                        active20Count,
+                        total20Count,
+                        effectivePerRunBond,
+                        bondSource,
+                      }) => (
+                        <ServantCard
+                          key={servant.master.id}
+                          servant={servant}
+                          matchedBuffs={matchedBuffs}
+                          matched20Ces={matched20Ces}
+                          active20Count={active20Count}
+                          total20Count={total20Count}
+                          hasAccount={Boolean(account)}
+                          showBuffTags={showBuffTagsOnCards}
+                          perRunBond={effectivePerRunBond}
+                          bondSource={bondSource}
+                          plannedRuns={plannedRuns}
+                          inTeam={teamSvtIds.has(servant.master.id)}
+                          teamDrawerOpen={teamDrawerOpen}
+                          viewMode="minimal"
+                          onAddToTeam={handleAddToTeam}
+                          onOpenDetail={(id) => setDetailOverlaySvtId(id)}
+                        />
+                      )
+                    )}
+                  </div>
+                ) : viewMode === "card" ? (
+                  <div
+                    className={`grid gap-2 ${
+                      sidebarOpen
+                        ? "grid-cols-1 lg:grid-cols-2 xl:grid-cols-3"
+                        : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+                    }`}
+                  >
+                    {filteredResults.map(
+                      ({
+                        servant,
+                        matchedBuffs,
+                        matched20Ces,
+                        active20Count,
+                        total20Count,
+                        effectivePerRunBond,
+                        bondSource,
+                      }) => (
+                        <ServantCard
+                          key={servant.master.id}
+                          servant={servant}
+                          matchedBuffs={matchedBuffs}
+                          matched20Ces={matched20Ces}
+                          active20Count={active20Count}
+                          total20Count={total20Count}
+                          hasAccount={Boolean(account)}
+                          showBuffTags={showBuffTagsOnCards}
+                          perRunBond={effectivePerRunBond}
+                          bondSource={bondSource}
+                          plannedRuns={plannedRuns}
+                          inTeam={teamSvtIds.has(servant.master.id)}
+                          teamDrawerOpen={teamDrawerOpen}
+                          viewMode="card"
+                          onAddToTeam={handleAddToTeam}
+                          onOpenDetail={(id) => setDetailOverlaySvtId(id)}
+                        />
+                      )
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl chaldea-panel overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr
+                          className="border-b chaldea-divider text-xs"
+                          style={{
+                            background: "var(--bg-control)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <th className="py-2.5 px-3">从者 / 宝具等级</th>
+                          <th className="py-2.5 px-2">宝具 / 特攻</th>
+                          <th className="py-2.5 px-2">当前羁绊</th>
+                          <th className="py-2.5 px-2">精确剩余点数</th>
+                          <th className="py-2.5 px-2">防溢出状态</th>
+                          <th className="py-2.5 px-2">可吃 20% 礼装</th>
+                          {showBuffTagsOnCards && (
+                            <th className="py-2.5 px-2">技能 / Buff 标签</th>
+                          )}
+                          <th className="py-2.5 px-2 text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredResults.map(
+                          ({
+                            servant,
+                            matchedBuffs,
+                            matched20Ces,
+                            active20Count,
+                            total20Count,
+                            effectivePerRunBond,
+                            bondSource,
+                          }) => (
+                            <ServantCard
+                              key={servant.master.id}
+                              servant={servant}
+                              matchedBuffs={matchedBuffs}
+                              matched20Ces={matched20Ces}
+                              active20Count={active20Count}
+                              total20Count={total20Count}
+                              hasAccount={Boolean(account)}
+                              showBuffTags={showBuffTagsOnCards}
+                              perRunBond={effectivePerRunBond}
+                              bondSource={bondSource}
+                              plannedRuns={plannedRuns}
+                              inTeam={teamSvtIds.has(servant.master.id)}
+                              teamDrawerOpen={teamDrawerOpen}
+                              viewMode="table"
+                              onAddToTeam={handleAddToTeam}
+                              onOpenDetail={(id) => setDetailOverlaySvtId(id)}
+                            />
+                          )
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : activePage === "codex" ? (
+          <ServantCodexPage
+            servants={enrichedServants}
+            hasAccount={Boolean(account)}
+            masterRevision={master?.revision || master?.updatedAt || ""}
+            traitBondCes={traitBondCes}
+            ownedCeIds={ownedCeIdSet}
+            formatTraitLabel={formatTraitLabel}
+            teamSvtIds={teamSvtIds}
+            onAddToTeam={handleAddToTeam}
+            onFilterByTrait={handleFilterByTraitFromDetail}
+            onFilterBySpecialTarget={handleFilterBySpecialTargetFromDetail}
+            initialFilter={codexTransfer}
+            teamDrawerSlot={teamDrawerNode(true)}
+            savedScrollTop={scrollTopByPageRef.current.codex ?? 0}
+            onSaveScrollTop={(top) => {
+              scrollTopByPageRef.current.codex = top;
+            }}
+          />
+        ) : activePage === "equips" ? (
+          <CeCodexPage
+            equips={master?.equips ?? []}
+            account={account}
+            servantMap={servantMap}
+            ownedCeIds={ownedCeIdSet}
+            favoriteCeIds={favoriteCeIds}
+            onToggleFavoriteCe={handleToggleFavoriteCe}
+            formatTraitLabel={formatTraitLabel}
+            teamDrawerOpen={teamDrawerOpen}
+            onOpenTeamDrawer={() => setTeamDrawerOpen(true)}
+            onOpenImport={() => setImportOpen(true)}
+            teamDrawerSlot={teamDrawerNode(true)}
+            savedScrollTop={scrollTopByPageRef.current.equips ?? 0}
+            onSaveScrollTop={(top) => {
+              scrollTopByPageRef.current.equips = top;
+            }}
+          />
+        ) : (
+          <main className="flex-1 p-4 space-y-3 max-w-[1720px] w-full mx-auto anim-page-enter">
+            <InventoryStatsPage
+              account={account}
+              servantMap={servantMap}
+              equips={master?.equips ?? []}
+              items={master?.items ?? []}
+              commandCodes={master?.commandCodes ?? []}
+              onOpenImport={() => setImportOpen(true)}
+            />
+          </main>
+        )}
+
+        {/* Slide-Over Servant Detail Overlay (Underlying page never unmounts -> 100% scroll position preserved!) */}
+        {overlayServant && (
+          <div
+            onClick={() => setDetailOverlaySvtId(null)}
+            className="fixed inset-0 z-40 bg-black/65 backdrop-blur-xs flex justify-end anim-backdrop"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-5xl h-full border-l shadow-2xl overflow-hidden anim-drawer-right"
+              style={{
+                background: "var(--bg-canvas)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              <ServantDetailPanel
+                servant={overlayServant}
+                hasAccount={Boolean(account)}
+                masterRevision={master?.revision || master?.updatedAt || ""}
+                traitBondCes={traitBondCes}
+                ownedCeIds={ownedCeIdSet}
+                formatTraitLabel={formatTraitLabel}
+                inTeam={teamSvtIds.has(overlayServant.master.id)}
+                onAddToTeam={handleAddToTeam}
+                onClose={() => setDetailOverlaySvtId(null)}
+                onOpenInCodex={(svtId) => handleOpenInCodex(svtId)}
+                onFilterByTrait={handleFilterByTraitFromDetail}
+                onFilterBySpecialTarget={handleFilterBySpecialTargetFromDetail}
+                mode="overlay"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Offline Resource & Update Center Modal */}
+        <ResourceCenterModal
+          isOpen={resourceModalOpen}
+          onClose={() => setResourceModalOpen(false)}
+          master={master}
+          masterLoading={masterLoading}
+          onRefreshMaster={() => fetchMaster(true)}
+          updateInfo={appUpdateInfo}
+          onUpdateInfoChange={setAppUpdateInfo}
+        />
+
+        {/* Import Center Modal */}
+        <ImportModal
+          isOpen={importOpen}
+          onClose={() => setImportOpen(false)}
+          onImported={(acc) => setAccount(acc)}
+        />
+
+        {/* Auto-popup confirmation when built-in proxy captures ac.php */}
+        {proxySuccessPrompt && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
+            <div className="w-full max-w-md rounded-2xl chaldea-panel shadow-2xl p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <CheckCircle2
+                  className="w-7 h-7 shrink-0 mt-0.5"
+                  style={{ color: "var(--status-safe)" }}
+                />
+                <div className="space-y-1">
+                  <h3
+                    className="text-base font-bold"
+                    style={{ color: "var(--status-safe)" }}
+                  >
+                    抓包同步成功！
+                  </h3>
+                  <p
+                    className="text-xs leading-relaxed"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    已同步御主{" "}
+                    <strong style={{ color: "var(--accent-gold)" }}>
+                      {proxySuccessPrompt.userInfo.name}
+                    </strong>{" "}
+                    （Lv.{proxySuccessPrompt.userInfo.lv}）的最新数据：共{" "}
+                    <strong>{proxySuccessPrompt.ownedServants.length}</strong>{" "}
+                    张从者、
+                    <strong>
+                      {Object.keys(proxySuccessPrompt.bondRecords).length}
+                    </strong>{" "}
+                    条图鉴羁绊记录。
+                  </p>
+                  <p
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    点击确认将自动停止本机代理并清除模拟器 ADB 代理，让游戏恢复直连。
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setProxySuccessPrompt(null)}
+                  className="px-3 py-1.5 rounded-lg border text-xs"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  保持代理继续
+                </button>
+                <button
+                  onClick={handleConfirmCloseProxy}
+                  className="px-4 py-1.5 rounded-lg font-semibold text-xs text-white"
+                  style={{ background: "var(--status-safe)" }}
+                >
+                  确认并自动关闭代理
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </AppDragProvider>
+  );
+}

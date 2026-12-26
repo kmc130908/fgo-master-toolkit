@@ -1,0 +1,664 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterUserInfo {
+    pub name: String,
+    pub lv: u32,
+    pub cost_max: u32,
+    pub friend_code: String,
+    #[serde(default)]
+    pub qp: u64,
+    #[serde(default)]
+    pub stone: u32,
+    #[serde(default)]
+    pub free_stone: u32,
+    #[serde(default)]
+    pub charge_stone: u32,
+    #[serde(default)]
+    pub mana: u32,
+    #[serde(default)]
+    pub rare_pri: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedServant {
+    pub user_svt_id: String,
+    pub svt_id: u32,
+    pub lv: u32,
+    pub limit_count: u32,
+    pub exceed_count: u32,
+    pub skill_lv1: u32,
+    pub skill_lv2: u32,
+    pub skill_lv3: u32,
+    #[serde(default)]
+    pub append_skill_lvs: Vec<u32>,
+    pub np_lv: u32,
+    pub in_storage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BondRecord {
+    pub svt_id: u32,
+    pub friendship: u64,
+    pub friendship_rank: u32,
+    pub friendship_exceed_count: u32,
+    pub max_lv: u32,
+    pub costume_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InGameDeckSlot {
+    pub position: usize,
+    pub svt_id: Option<u32>,
+    pub ce_svt_id: Option<u32>,
+    #[serde(default)]
+    pub ce_is_mlb: Option<bool>,
+    pub is_support: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InGameDeck {
+    pub deck_no: u32,
+    pub name: String,
+    pub slots: Vec<InGameDeckSlot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CeHolding {
+    pub ce_id: u32,
+    pub warehouse_total: u32,
+    pub warehouse_mlb: u32,
+    pub warehouse_loose: u32,
+    pub warehouse_locked: u32,
+    pub storage_total: u32,
+    pub storage_mlb: u32,
+    pub storage_loose: u32,
+    pub storage_locked: u32,
+    pub present_box: u32,
+    #[serde(default)]
+    pub best_lv: u32,
+    #[serde(default)]
+    pub best_limit_count: u32,
+    #[serde(default)]
+    pub best_atk: u32,
+    #[serde(default)]
+    pub best_hp: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdCountLocations {
+    pub id: u32,
+    pub warehouse: u32,
+    pub storage: u32,
+    pub present_box: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedAccount {
+    pub user_info: MasterUserInfo,
+    pub owned_servants: Vec<OwnedServant>,
+    pub bond_records: HashMap<u32, BondRecord>,
+    pub in_game_decks: Vec<InGameDeck>,
+    pub owned_ce_ids: Vec<u32>,
+    #[serde(default)]
+    pub grand_svt_ids: Vec<u32>,
+    #[serde(default)]
+    pub cleared_quest_ids: Vec<u32>,
+    #[serde(default)]
+    pub ce_holdings: Vec<CeHolding>,
+    #[serde(default)]
+    pub exp_cards: Vec<IdCountLocations>,
+    #[serde(default)]
+    pub fou_cards: Vec<IdCountLocations>,
+    #[serde(default)]
+    pub present_box_servants: HashMap<u32, u32>,
+    #[serde(default)]
+    pub items: Vec<IdCountLocations>,
+    #[serde(default)]
+    pub servant_coins: HashMap<u32, u32>,
+    #[serde(default)]
+    pub command_codes: HashMap<u32, u32>,
+    #[serde(default)]
+    pub has_full_inventory: bool,
+    pub imported_at: String,
+    pub source_type: String,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuffTag {
+    pub category: String,
+    pub label: String,
+    pub source: String, // "skill" | "np" | "passive" | "bond_ce"
+    pub target: String, // "self" | "pt_all" | "pt_one" | "pt_other" | "enemy_all" | "enemy_one"
+    pub skill_num: Option<u32>,
+    pub skill_name: String,
+    pub value_text: String,
+    #[serde(default)]
+    pub condition_text: String, // e.g. "男性" / "善" / "恶" when restricted by functvals
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTraitVariant {
+    pub label: String, // e.g. "初始/一破", "三破", "灵衣·xxx"
+    pub traits: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NpSpecialTarget {
+    pub key: String,
+    pub label: String,
+    pub kind: String, // "np_damage" | "np_pre_buff" | "skill_buff"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NpFormSummary {
+    pub id: u32,
+    pub name: String,
+    pub card: String,        // "buster" | "arts" | "quick"
+    pub target_type: String, // "single" | "aoe" | "support"
+    #[serde(default)]
+    pub is_switchable: bool,
+    #[serde(default)]
+    pub is_strengthened: bool,
+    #[serde(default)]
+    pub special_targets: Vec<NpSpecialTarget>,
+    #[serde(default)]
+    pub np_damage_values: Vec<u32>,
+    #[serde(default)]
+    pub special_oc_values: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEffectScaling {
+    pub label: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantSkillDetail {
+    pub id: u32,
+    pub num: u32,
+    pub priority: u32,
+    pub is_strengthened: bool,
+    pub name: String,
+    pub icon: String,
+    pub detail: String,
+    pub cool_down: Vec<u32>,
+    pub scalings: Vec<SkillEffectScaling>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantNpDetail {
+    pub id: u32,
+    pub num: u32,
+    pub priority: u32,
+    pub is_strengthened: bool,
+    pub is_switchable: bool,
+    pub name: String,
+    pub ruby: String,
+    pub rank: String,
+    pub np_type: String,
+    pub card: String,
+    pub target_type: String,
+    pub hits: u32,
+    pub detail: String,
+    pub special_targets: Vec<NpSpecialTarget>,
+    pub np_damage_values: Vec<u32>,
+    pub special_oc_values: Vec<u32>,
+    pub oc_scalings: Vec<SkillEffectScaling>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantPassiveDetail {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharaGraphEntry {
+    pub stage: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantFormProfile {
+    pub key: String,
+    pub label: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub skill_ids: Vec<u32>,
+    #[serde(default)]
+    pub np_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantDetail {
+    pub id: u32,
+    pub atk_base: u32,
+    pub atk_max: u32,
+    pub hp_base: u32,
+    pub hp_max: u32,
+    pub atk_lv90: u32,
+    pub hp_lv90: u32,
+    pub atk_lv100: u32,
+    pub hp_lv100: u32,
+    pub atk_lv120: u32,
+    pub hp_lv120: u32,
+    pub atk_growth: Vec<u32>,
+    pub hp_growth: Vec<u32>,
+    pub star_absorb: u32,
+    pub star_gen: u32,
+    pub instant_death_chance: u32,
+    pub attribute: String,
+    pub gender: String,
+    pub cards: Vec<String>,
+    pub hits: HashMap<String, u32>,
+    pub np_rate: HashMap<String, f64>,
+    pub illustrator: String,
+    pub cv: String,
+    pub chara_graphs: Vec<CharaGraphEntry>,
+    #[serde(default)]
+    pub forms: Vec<ServantFormProfile>,
+    pub skills: Vec<ServantSkillDetail>,
+    pub noble_phantasms: Vec<ServantNpDetail>,
+    pub class_passives: Vec<ServantPassiveDetail>,
+    pub append_passives: Vec<ServantPassiveDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterServant {
+    pub id: u32,
+    pub collection_no: u32,
+    pub name: String,    // Uncensored true name
+    pub cn_name: String, // Official Bilibili CN name
+    pub class_name: String,
+    pub rarity: u32,
+    pub cost: u32,
+    pub face: String,
+    #[serde(default)]
+    pub atk_max: u32,
+    #[serde(default)]
+    pub hp_max: u32,
+    #[serde(default)]
+    pub attribute: String,
+    #[serde(default)]
+    pub gender: String,
+    #[serde(default)]
+    pub cards: Vec<String>,
+    #[serde(default)]
+    pub np_forms: Vec<NpFormSummary>,
+    #[serde(default)]
+    pub skill_special_targets: Vec<NpSpecialTarget>,
+    #[serde(default)]
+    pub self_np_charge: u32,
+    #[serde(default)]
+    pub conditional_self_np_charge: u32,
+    #[serde(default)]
+    pub conditional_self_np_hint: String,
+    pub bond_growth: Vec<u64>,
+    pub traits: Vec<String>,
+    #[serde(default)]
+    pub stage_traits: Vec<StageTraitVariant>,
+    pub has_costume: bool,
+    pub buff_tags: Vec<BuffTag>,
+    pub bond_aura_bonus: f64,
+    pub bond_equip_id: Option<u32>,
+    pub bond_equip_name: String,
+    pub bond_equip_detail: String,
+    pub bond_equip_face: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EquipBondRule {
+    pub base_value: f64,
+    pub mlb_value: f64,
+    pub support_base_value: f64,
+    pub support_mlb_value: f64,
+    pub base_flat_bonus: u64,
+    pub mlb_flat_bonus: u64,
+    pub target: String, // "self" | "pt_all"
+    #[serde(default)]
+    pub event_id: Option<u32>,
+    #[serde(default)]
+    pub is_event_limited: bool,
+    #[serde(default)]
+    pub support_invalid: bool,
+    #[serde(default)]
+    pub equipper_traits: Vec<String>,
+    #[serde(default)]
+    pub trigger_trait_groups: Vec<Vec<String>>,
+    /// Quest scope restriction: "any" (default) | "event_main_or_raid"
+    #[serde(default)]
+    pub quest_scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterEquip {
+    pub id: u32,
+    pub collection_no: u32,
+    pub name: String,
+    pub rarity: u32,
+    pub cost: u32,
+    pub face: String,
+    #[serde(default)]
+    pub chara_graph: String,
+    #[serde(default)]
+    pub atk_base: u32,
+    #[serde(default)]
+    pub atk_max: u32,
+    #[serde(default)]
+    pub hp_base: u32,
+    #[serde(default)]
+    pub hp_max: u32,
+    #[serde(default)]
+    pub base_detail: String,
+    pub detail: String,
+    #[serde(default)]
+    pub flag: String,
+    #[serde(default)]
+    pub event_detail: String,
+    #[serde(default)]
+    pub valentine_svt_id: Option<u32>,
+    pub is_event_limited: bool,
+    pub is_servant_bond_ce: bool, // 10-bond exclusive CE
+    pub is_bond_ce: bool,         // Grants bond bonus
+    pub bonus_type: String,       // "universal" | "trait" | "support_only" | "none"
+    #[serde(default)]
+    pub base_bonus_value: f64,    // Un-MLB bond %
+    pub bonus_value: f64,         // Permanent/Event MLB bond %
+    #[serde(default)]
+    pub base_support_bonus: f64,  // Un-MLB support bond %
+    pub support_bonus: f64,       // Permanent MLB support bond %
+    #[serde(default)]
+    pub base_flat_bonus: u64,     // Un-MLB flat bond
+    pub flat_bonus: u64,          // e.g. +50 Heroic Spirit Portrait
+    #[serde(default)]
+    pub bond_target: String,      // "self" | "pt_all" | "none"
+    #[serde(default)]
+    pub bond_event_id: Option<u32>,
+    #[serde(default)]
+    pub bond_support_invalid: bool,
+    #[serde(default)]
+    pub bond_rules: Vec<EquipBondRule>,
+    pub trigger_trait_groups: Vec<Vec<String>>,
+    pub effect_tags: Vec<String>,
+    pub initial_np: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterQuest {
+    pub id: u32,
+    pub name: String,
+    pub war_id: u32,
+    pub war_name: String,
+    pub spot_name: String,
+    pub category: String, // "bleached" | "grand" | "daily" | "free" | "event"
+    pub ap: u32,
+    pub bond: u64,
+    pub recommend_lv: String,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub is_repeatable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterItem {
+    pub id: u32,
+    pub name: String,
+    pub item_type: String,
+    pub category: String, // "currency" | "apple" | "rare" | "mat_gold" | "mat_silver" | "mat_bronze" | "gem" | "piece" | "class_score" | "other"
+    pub icon: String,
+    pub background: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterCommandCode {
+    pub id: u32,
+    pub collection_no: u32,
+    pub name: String,
+    pub rarity: u32,
+    pub face: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventServantBonus {
+    pub svt_id: u32,
+    pub bonus: f64,
+    pub is_party_aura: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventBondPreset {
+    pub event_id: u32,
+    pub name: String,
+    pub bonuses: Vec<EventServantBonus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterData {
+    #[serde(default)]
+    pub revision: String,
+    pub updated_at: String,
+    pub region: String,
+    pub servants: Vec<MasterServant>,
+    pub equips: Vec<MasterEquip>,
+    #[serde(default)]
+    pub quests: Vec<MasterQuest>,
+    #[serde(default)]
+    pub items: Vec<MasterItem>,
+    #[serde(default)]
+    pub command_codes: Vec<MasterCommandCode>,
+    #[serde(default)]
+    pub event_bonuses: Vec<EventBondPreset>,
+    pub trait_names: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTeamSlot {
+    pub position: usize, // 0..5 (0,1,2 frontline; 3,4,5 backline)
+    pub svt_id: Option<u32>,
+    pub ce_id: Option<u32>,
+    #[serde(default)]
+    pub ce_mlb: Option<bool>,
+    #[serde(default)]
+    pub second_ce_id: Option<u32>, // Grand slot 2nd custom CE
+    #[serde(default)]
+    pub second_ce_mlb: Option<bool>,
+    #[serde(default)]
+    pub is_grand: bool,
+    #[serde(default = "default_bond_ce_mode")]
+    pub grand_bond_ce_mode: String, // "none" | "original" | "np50"
+    pub is_support: bool,
+    pub personal_bonus: f64,
+    pub aura_bonus: f64,
+}
+
+fn default_bond_ce_mode() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTeam {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub base_bond: u64,
+    pub activity_bonus: f64,
+    #[serde(default)]
+    pub quest_label: String,
+    #[serde(default)]
+    pub quest_id: Option<u32>,
+    #[serde(default)]
+    pub quest_category: String,
+    #[serde(default)]
+    pub event_quest_scope: String,
+    #[serde(default)]
+    pub selected_event_id: Option<u32>,
+    pub slots: Vec<CustomTeamSlot>,
+    pub updated_at: String,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub watch_dir: String,
+    pub watch_enabled: bool,
+    pub proxy_port: u16,
+    #[serde(default)]
+    pub window_width: Option<f64>,
+    #[serde(default)]
+    pub window_height: Option<f64>,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub last_quest_bond: Option<u64>,
+    #[serde(default)]
+    pub last_quest_label: String,
+    #[serde(default)]
+    pub last_quest_id: Option<u32>,
+    #[serde(default)]
+    pub last_quest_category: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            watch_dir: String::new(),
+            watch_enabled: false,
+            proxy_port: 8888,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+            theme: default_theme(),
+            last_quest_bond: None,
+            last_quest_label: String::new(),
+            last_quest_id: None,
+            last_quest_category: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettingsPatch {
+    pub watch_dir: Option<String>,
+    pub watch_enabled: Option<bool>,
+    pub proxy_port: Option<u16>,
+    pub theme: Option<String>,
+    pub last_quest_bond: Option<u64>,
+    pub last_quest_label: Option<String>,
+    /// Outer Option = field provided; inner Option = Some(id) or None to clear
+    pub last_quest_id: Option<Option<u32>>,
+    pub last_quest_category: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatcherStatus {
+    pub running: bool,
+    pub active_dir: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatus {
+    pub running: bool,
+    pub lan_ip: String,
+    pub port: u16,
+    pub cert_path: String,
+    pub captured_count: u32,
+    pub last_capture_at: Option<String>,
+    pub tls_handshake_failed: bool,
+    pub logs: Vec<String>,
+    #[serde(default)]
+    pub restore_warnings: Vec<String>,
+    #[serde(default)]
+    pub managed_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbDevice {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+    pub current_proxy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbDiscovery {
+    pub adb_path: Option<String>,
+    pub devices: Vec<AdbDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportHistoryItem {
+    pub id: i64,
+    pub source_type: String,
+    pub source_label: String,
+    pub servant_count: u32,
+    pub imported_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSnapshotSummary {
+    pub id: i64,
+    pub master_name: String,
+    pub master_lv: u32,
+    pub servant_count: u32,
+    pub source_type: String,
+    pub source_label: String,
+    pub imported_at: String,
+}

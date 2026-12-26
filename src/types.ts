@@ -1,0 +1,544 @@
+export interface MasterUserInfo {
+  name: string;
+  lv: number;
+  costMax: number;
+  friendCode: string;
+  qp?: number;
+  stone?: number;
+  freeStone?: number;
+  chargeStone?: number;
+  mana?: number;
+  rarePri?: number;
+}
+
+export interface OwnedServant {
+  userSvtId: string;
+  svtId: number;
+  lv: number;
+  limitCount: number;
+  exceedCount: number;
+  skillLv1: number;
+  skillLv2: number;
+  skillLv3: number;
+  appendSkillLvs?: number[];
+  npLv: number;
+  inStorage: boolean;
+}
+
+export interface BondRecord {
+  svtId: number;
+  friendship: number;
+  friendshipRank: number;
+  friendshipExceedCount: number;
+  maxLv: number;
+  costumeIds: number[];
+}
+
+export interface InGameDeckSlot {
+  position: number;
+  svtId: number | null;
+  ceSvtId: number | null;
+  ceIsMlb?: boolean | null;
+  isSupport: boolean;
+}
+
+export interface InGameDeck {
+  deckNo: number;
+  name: string;
+  slots: InGameDeckSlot[];
+}
+
+export interface CeHolding {
+  ceId: number;
+  warehouseTotal: number;
+  warehouseMlb: number;
+  warehouseLoose: number;
+  warehouseLocked: number;
+  storageTotal: number;
+  storageMlb: number;
+  storageLoose: number;
+  storageLocked: number;
+  presentBox: number;
+  bestLv?: number;
+  bestLimitCount?: number;
+  bestAtk?: number;
+  bestHp?: number;
+}
+
+export interface IdCountLocations {
+  id: number;
+  warehouse: number;
+  storage: number;
+  presentBox: number;
+}
+
+export interface ParsedAccount {
+  userInfo: MasterUserInfo;
+  ownedServants: OwnedServant[];
+  bondRecords: Record<string, BondRecord>;
+  inGameDecks: InGameDeck[];
+  ownedCeIds: number[];
+  grandSvtIds: number[];
+  clearedQuestIds?: number[];
+  ceHoldings?: CeHolding[];
+  expCards?: IdCountLocations[];
+  fouCards?: IdCountLocations[];
+  presentBoxServants?: Record<string, number>;
+  items?: IdCountLocations[];
+  servantCoins?: Record<string, number>;
+  commandCodes?: Record<string, number>;
+  hasFullInventory?: boolean;
+  importedAt: string;
+  sourceType: string;
+  sourceLabel: string;
+}
+
+export type BuffSource = "skill" | "np" | "passive" | "bond_ce";
+export type BuffTarget =
+  | "self"
+  | "pt_all"
+  | "pt_one"
+  | "pt_other"
+  | "enemy_all"
+  | "enemy_one";
+
+export interface BuffTag {
+  category: string;
+  label: string;
+  source: BuffSource;
+  target: BuffTarget;
+  skillNum: number | null;
+  skillName: string;
+  valueText: string;
+  conditionText?: string;
+}
+
+export interface StageTraitVariant {
+  label: string;
+  traits: string[];
+}
+
+export type NpCardType = "buster" | "arts" | "quick";
+export type NpTargetType = "single" | "aoe" | "support";
+
+export interface NpSpecialTarget {
+  key: string;
+  label: string;
+  kind: "np_damage" | "np_pre_buff" | "skill_buff" | string;
+}
+
+export interface NpFormSummary {
+  id: number;
+  name: string;
+  card: NpCardType;
+  targetType: NpTargetType;
+  isSwitchable?: boolean;
+  isStrengthened?: boolean;
+  specialTargets: NpSpecialTarget[];
+  npDamageValues: number[];
+  specialOcValues: number[];
+}
+
+export interface SkillEffectScaling {
+  label: string;
+  values: string[];
+}
+
+export interface ServantSkillDetail {
+  id: number;
+  num: number;
+  priority: number;
+  isStrengthened: boolean;
+  name: string;
+  icon: string;
+  detail: string;
+  coolDown: number[];
+  scalings: SkillEffectScaling[];
+}
+
+export interface ServantNpDetail {
+  id: number;
+  num: number;
+  priority: number;
+  isStrengthened: boolean;
+  isSwitchable: boolean;
+  name: string;
+  ruby: string;
+  rank: string;
+  npType: string;
+  card: NpCardType;
+  targetType: NpTargetType;
+  hits: number;
+  detail: string;
+  specialTargets: NpSpecialTarget[];
+  npDamageValues: number[];
+  specialOcValues: number[];
+  ocScalings: SkillEffectScaling[];
+}
+
+export interface ServantPassiveDetail {
+  id: number;
+  name: string;
+  icon: string;
+  detail: string;
+}
+
+export interface CharaGraphEntry {
+  stage: string;
+  label: string;
+  url: string;
+}
+
+export interface ServantFormProfile {
+  key: string;
+  label: string;
+  subtitle: string;
+  className?: string;
+  skillIds: number[];
+  npIds: number[];
+}
+
+export interface ImageCacheStats {
+  cachedFiles: number;
+  totalBytes: number;
+}
+
+export interface OfflineDownloadProgress {
+  running: boolean;
+  scope: string;
+  done: number;
+  total: number;
+  downloaded: number;
+  skipped: number;
+  failed: number;
+  finished: boolean;
+  cancelled: boolean;
+}
+
+export interface ServantDetail {
+  id: number;
+  atkBase: number;
+  atkMax: number;
+  hpBase: number;
+  hpMax: number;
+  atkLv90: number;
+  hpLv90: number;
+  atkLv100: number;
+  hpLv100: number;
+  atkLv120: number;
+  hpLv120: number;
+  atkGrowth: number[];
+  hpGrowth: number[];
+  starAbsorb: number;
+  starGen: number;
+  instantDeathChance: number;
+  attribute: string;
+  gender: string;
+  cards: string[];
+  hits: Record<string, number>;
+  npRate: Record<string, number>;
+  illustrator: string;
+  cv: string;
+  charaGraphs: CharaGraphEntry[];
+  forms?: ServantFormProfile[];
+  skills: ServantSkillDetail[];
+  noblePhantasms: ServantNpDetail[];
+  classPassives: ServantPassiveDetail[];
+  appendPassives: ServantPassiveDetail[];
+}
+
+export interface MasterServant {
+  id: number;
+  collectionNo: number;
+  name: string;
+  cnName: string;
+  className: string;
+  rarity: number;
+  cost: number;
+  face: string;
+  atkMax?: number;
+  hpMax?: number;
+  attribute?: string;
+  gender?: string;
+  cards?: string[];
+  npForms?: NpFormSummary[];
+  skillSpecialTargets?: NpSpecialTarget[];
+  selfNpCharge?: number;
+  conditionalSelfNpCharge?: number;
+  conditionalSelfNpHint?: string;
+  bondGrowth: number[];
+  traits: string[];
+  stageTraits?: StageTraitVariant[];
+  hasCostume: boolean;
+  buffTags: BuffTag[];
+  bondAuraBonus: number;
+  bondEquipId: number | null;
+  bondEquipName: string;
+  bondEquipDetail: string;
+  bondEquipFace: string;
+}
+
+export interface EquipBondRule {
+  baseValue: number;
+  mlbValue: number;
+  supportBaseValue: number;
+  supportMlbValue: number;
+  baseFlatBonus: number;
+  mlbFlatBonus: number;
+  target: "self" | "pt_all" | string;
+  eventId?: number | null;
+  isEventLimited?: boolean;
+  supportInvalid?: boolean;
+  equipperTraits?: string[];
+  triggerTraitGroups?: string[][];
+  questScope?: "any" | "event_main_or_raid" | string;
+}
+
+export interface MasterEquip {
+  id: number;
+  collectionNo: number;
+  name: string;
+  rarity: number;
+  cost: number;
+  face: string;
+  charaGraph?: string;
+  atkBase?: number;
+  atkMax?: number;
+  hpBase?: number;
+  hpMax?: number;
+  baseDetail?: string;
+  detail: string;
+  flag?: string;
+  eventDetail?: string;
+  valentineSvtId?: number | null;
+  isEventLimited: boolean;
+  isServantBondCe: boolean;
+  isBondCe: boolean;
+  bonusType: "universal" | "trait" | "support_only" | "none";
+  baseBonusValue?: number;
+  bonusValue: number;
+  baseSupportBonus?: number;
+  supportBonus: number;
+  baseFlatBonus?: number;
+  flatBonus: number;
+  bondTarget?: "self" | "pt_all" | "none" | string;
+  bondEventId?: number | null;
+  bondSupportInvalid?: boolean;
+  bondRules?: EquipBondRule[];
+  triggerTraitGroups: string[][];
+  effectTags: string[];
+  initialNp: number;
+}
+
+export interface MasterQuest {
+  id: number;
+  name: string;
+  warId: number;
+  warName: string;
+  spotName: string;
+  category: "bleached" | "grand" | "daily" | "free" | "event" | string;
+  ap: number;
+  bond: number;
+  recommendLv: string;
+  classes: string[];
+  isRepeatable?: boolean;
+}
+
+export interface MasterItem {
+  id: number;
+  name: string;
+  itemType: string;
+  category:
+    | "currency"
+    | "apple"
+    | "rare"
+    | "mat_gold"
+    | "mat_silver"
+    | "mat_bronze"
+    | "gem"
+    | "piece"
+    | "class_score"
+    | "other"
+    | string;
+  icon: string;
+  background: string;
+}
+
+export interface MasterCommandCode {
+  id: number;
+  collectionNo: number;
+  name: string;
+  rarity: number;
+  face: string;
+}
+
+export interface EventServantBonus {
+  svtId: number;
+  bonus: number;
+  isPartyAura: boolean;
+}
+
+export interface EventBondPreset {
+  eventId: number;
+  name: string;
+  bonuses: EventServantBonus[];
+}
+
+export interface MasterData {
+  revision?: string;
+  updatedAt: string;
+  region: string;
+  servants: MasterServant[];
+  equips: MasterEquip[];
+  quests: MasterQuest[];
+  items?: MasterItem[];
+  commandCodes?: MasterCommandCode[];
+  eventBonuses?: EventBondPreset[];
+  traitNames: Record<string, string>;
+}
+
+export type GrandBondCeMode = "none" | "original" | "np50";
+
+export interface CustomTeamSlot {
+  position: number;
+  svtId: number | null;
+  ceId: number | null;
+  /** Explicit MLB state: true=MLB, false=un-MLB, undefined/null=legacy team assumed MLB */
+  ceMlb?: boolean | null;
+  secondCeId: number | null;
+  secondCeMlb?: boolean | null;
+  isGrand: boolean;
+  grandBondCeMode: GrandBondCeMode;
+  isSupport: boolean;
+  personalBonus: number;
+  auraBonus: number;
+}
+
+export interface CustomTeam {
+  id: string;
+  name: string;
+  note: string;
+  baseBond: number;
+  activityBonus: number;
+  questLabel?: string;
+  questId?: number | null;
+  questCategory?: string;
+  eventQuestScope?: "event_free" | "event_main_or_raid" | string;
+  selectedEventId?: number | null;
+  slots: CustomTeamSlot[];
+  updatedAt: string;
+}
+
+export type AppTheme = "dark" | "light";
+
+export interface AppSettings {
+  watchDir: string;
+  watchEnabled: boolean;
+  proxyPort: number;
+  windowWidth?: number | null;
+  windowHeight?: number | null;
+  windowMaximized?: boolean;
+  theme?: AppTheme;
+  lastQuestBond?: number | null;
+  lastQuestLabel?: string;
+  lastQuestId?: number | null;
+  lastQuestCategory?: string;
+}
+
+export interface WatcherStatus {
+  running: boolean;
+  activeDir: string | null;
+  lastError: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  checkedAt: string;
+  statusNote?: string;
+}
+
+export interface UpdateDownloadProgress {
+  running: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+  fileName: string;
+  savedPath: string | null;
+  finished: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export interface ProxyStatus {
+  running: boolean;
+  lanIp: string;
+  port: number;
+  certPath: string;
+  capturedCount: number;
+  lastCaptureAt: string | null;
+  tlsHandshakeFailed: boolean;
+  logs: string[];
+  restoreWarnings?: string[];
+  managedDevices?: string[];
+}
+
+export interface AdbDevice {
+  serial: string;
+  state: string;
+  model: string;
+  currentProxy: string;
+}
+
+export interface AdbDiscovery {
+  adbPath: string | null;
+  devices: AdbDevice[];
+}
+
+export interface ImportHistoryItem {
+  id: number;
+  sourceType: string;
+  sourceLabel: string;
+  servantCount: number;
+  importedAt: string;
+}
+
+export interface AccountSnapshotSummary {
+  id: number;
+  masterName: string;
+  masterLv: number;
+  servantCount: number;
+  sourceType: string;
+  sourceLabel: string;
+  importedAt: string;
+}
+
+export type BondCategory = "active" | "capped" | "max15";
+
+export interface EnrichedServant {
+  master: MasterServant;
+  owned: boolean;
+  inStorageOnly: boolean;
+  isInGameGrand: boolean;
+  bestOwned: OwnedServant | null;
+  ownedCopies?: OwnedServant[];
+  presentBoxCount?: number;
+  coinCount?: number;
+  bondPoints: number;
+  bondRank: number;
+  bondExceed: number;
+  bondCap: number;
+  bondCategory: BondCategory;
+  needNextLv: number;
+  needCurrentCap: number;
+  needMax15: number;
+  rankProgress: number;
+  nextLevelSqReward: number;
+}

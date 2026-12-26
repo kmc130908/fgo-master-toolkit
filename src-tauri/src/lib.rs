@@ -1,0 +1,979 @@
+mod adb;
+mod db;
+mod img_cache;
+mod master;
+mod models;
+mod parser;
+mod proxy;
+mod updater;
+mod watcher;
+
+use adb::{AdbProxyTracker, ManagedAdbProxyEntry};
+use db::Database;
+use img_cache::{ImageCacheManager, ImageCacheStats, OfflineDownloadProgress};
+use models::{
+    AccountSnapshotSummary, AdbDiscovery, AppSettings, AppSettingsPatch, CustomTeam,
+    ImportHistoryItem, MasterData, ParsedAccount, ProxyStatus, ServantDetail, WatcherStatus,
+};
+use proxy::ProxyManager;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+use updater::{UpdateCheckResult, UpdateDownloadProgress, UpdateDownloader};
+use watcher::FolderWatcher;
+
+const KV_PROXY_RESTORE_WARNINGS: &str = "last_proxy_restore_warnings";
+const KV_MANAGED_ADB_PROXIES: &str = "managed_adb_proxies";
+const KV_LAST_UPDATE_CHECK_TS: &str = "last_update_check_ts";
+const KV_LAST_UPDATE_CHECK_RESULT: &str = "last_update_check_result";
+
+struct AppState {
+    db: Arc<Database>,
+    watcher: FolderWatcher,
+    proxy: ProxyManager,
+    img_cache: Arc<ImageCacheManager>,
+    updater: Arc<UpdateDownloader>,
+    app_data_dir: PathBuf,
+    master_cache: Mutex<Option<MasterData>>,
+    /// Safe cross-process tracker of ADB devices whose http_proxy was modified by this app (R02).
+    adb_tracker: AdbProxyTracker,
+    /// Deferred maximize & show flags so main window never flashes blank at default size before React paints.
+    should_maximize_on_show: AtomicBool,
+    window_shown: AtomicBool,
+}
+
+fn persist_managed_adb_proxies(db: &Database, tracker: &AdbProxyTracker) {
+    let entries = tracker.entries();
+    if entries.is_empty() {
+        let _ = db.delete_kv(KV_MANAGED_ADB_PROXIES);
+    } else if let Ok(json) = serde_json::to_string(&entries) {
+        let _ = db.save_kv(KV_MANAGED_ADB_PROXIES, &json);
+    }
+}
+
+fn load_managed_adb_proxies(db: &Database) -> Vec<ManagedAdbProxyEntry> {
+    db.load_kv(KV_MANAGED_ADB_PROXIES)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<ManagedAdbProxyEntry>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Restore all ADB devices whose proxy was modified by this app (including entries persisted across restarts).
+/// Verifies current device proxy before overwriting, keeps failed devices persisted for retry,
+/// and never wipes unresolved warnings when no restore attempt ran (R02).
+fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
+    let (attempted, warnings) = state.adb_tracker.restore_all_verified_with(
+        |serial| adb::get_device_proxy(serial, None),
+        |serial, orig| adb::restore_device_proxy(serial, orig, None),
+    );
+    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+    if attempted > 0 {
+        if warnings.is_empty() {
+            let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+        } else if let Ok(json) = serde_json::to_string(&warnings) {
+            let _ = state.db.save_kv(KV_PROXY_RESTORE_WARNINGS, &json);
+        }
+        warnings
+    } else {
+        load_persisted_restore_warnings(&state.db)
+    }
+}
+
+/// Unified window reveal helper for BOTH frontend first-paint and 1.5s fallback (R01).
+/// Runs synchronously on the main UI thread so Tao 0.38's `set_maximized` + `set_visible(true)` + `set_focus()`
+/// execute in strict order without racing, always calls `show()` explicitly, and only marks `window_shown`
+/// once `is_visible()` confirms the window is visible!
+fn reveal_main_window(window: &tauri::WebviewWindow) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let state = win.state::<AppState>();
+        if state.window_shown.load(Ordering::SeqCst) && win.is_visible().unwrap_or(false) {
+            return;
+        }
+        let should_max = state.should_maximize_on_show.load(Ordering::SeqCst);
+        if should_max && !win.is_maximized().unwrap_or(false) {
+            let _ = win.maximize();
+        }
+        let show_ok = win.show().is_ok();
+        if should_max && !win.is_maximized().unwrap_or(false) {
+            let _ = win.maximize();
+        }
+        let visible = win.is_visible().unwrap_or(show_ok);
+        if visible {
+            state.should_maximize_on_show.store(false, Ordering::SeqCst);
+            state.window_shown.store(true, Ordering::SeqCst);
+            let _ = win.set_focus();
+        }
+    });
+}
+
+fn load_persisted_restore_warnings(db: &Database) -> Vec<String> {
+    db.load_kv(KV_PROXY_RESTORE_WARNINGS)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_account(state: State<AppState>) -> Result<Option<ParsedAccount>, String> {
+    state.db.load_account().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_packet_file(
+    path: String,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ParsedAccount, String> {
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {}", e))?;
+    let label = PathBuf::from(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("manual_file")
+        .to_string();
+    let parsed = parser::parse_ac_response(&raw, "manual", &label).map_err(|e| e.to_string())?;
+    state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+    let _ = app.emit("account-updated", &parsed);
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn import_packet_text(
+    raw: String,
+    label: Option<String>,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ParsedAccount, String> {
+    let lbl = label.unwrap_or_else(|| "pasted_packet".to_string());
+    let parsed = parser::parse_ac_response(&raw, "manual", &lbl).map_err(|e| e.to_string())?;
+    state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+    let _ = app.emit("account-updated", &parsed);
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn get_import_history(state: State<AppState>) -> Result<Vec<ImportHistoryItem>, String> {
+    state.db.list_import_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_account_snapshots(state: State<AppState>) -> Result<Vec<AccountSnapshotSummary>, String> {
+    state.db.list_account_snapshots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_account_snapshot(
+    snapshot_id: i64,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ParsedAccount, String> {
+    let acc = state
+        .db
+        .restore_account_snapshot(snapshot_id)
+        .map_err(|e| format!("恢复快照失败: {}", e))?;
+    let _ = app.emit("account-updated", &acc);
+    Ok(acc)
+}
+
+#[tauri::command]
+async fn get_master_data(
+    force_refresh: bool,
+    state: State<'_, AppState>,
+) -> Result<MasterData, String> {
+    let details_rev = state
+        .db
+        .get_servant_details_revision()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let has_details = !details_rev.is_empty()
+        && state
+            .db
+            .has_servant_details_for_revision(&details_rev)
+            .unwrap_or(false);
+    if !force_refresh && has_details {
+        if let Some(cached) = state.master_cache.lock().unwrap().clone() {
+            if cached.revision == details_rev {
+                return Ok(cached);
+            }
+        }
+        if let Ok(Some(disk)) = master::load_cached_master(&state.app_data_dir) {
+            if !disk.revision.is_empty() && disk.revision == details_rev {
+                *state.master_cache.lock().unwrap() = Some(disk.clone());
+                return Ok(disk);
+            }
+        }
+    }
+
+    let (data, details) = master::fetch_and_build_cn_master(&state.app_data_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Stage versioned details -> write summary JSON -> switch active revision ONLY when both succeed (R06)
+    master::commit_master_update(&state.db, &state.app_data_dir, &data, &details)
+        .map_err(|e| format!("更新国服图鉴缓存失败（已保留原版本）: {}", e))?;
+    *state.master_cache.lock().unwrap() = Some(data.clone());
+    Ok(data)
+}
+
+#[tauri::command]
+fn get_servant_detail(
+    svt_id: u32,
+    revision: Option<String>,
+    state: State<AppState>,
+) -> Result<Option<ServantDetail>, String> {
+    state
+        .db
+        .get_servant_detail(svt_id, revision.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_image_cache_stats(state: State<AppState>) -> ImageCacheStats {
+    state.img_cache.stats()
+}
+
+#[tauri::command]
+fn get_offline_download_progress(state: State<AppState>) -> OfflineDownloadProgress {
+    state.img_cache.progress()
+}
+
+#[tauri::command]
+fn cancel_offline_download(state: State<AppState>) -> OfflineDownloadProgress {
+    state.img_cache.cancel_download();
+    state.img_cache.progress()
+}
+
+#[tauri::command]
+fn clear_image_cache(state: State<AppState>) -> Result<ImageCacheStats, String> {
+    state.img_cache.clear_cache().map_err(|e| e.to_string())?;
+    Ok(state.img_cache.stats())
+}
+
+#[tauri::command]
+fn start_offline_download(
+    scope: String,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<OfflineDownloadProgress, String> {
+    let master = state
+        .master_cache
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| master::load_cached_master(&state.app_data_dir).ok().flatten())
+        .ok_or_else(|| "请先同步国服基础库后再下载离线图片资源".to_string())?;
+
+    let mut urls: Vec<String> = Vec::new();
+    let want_faces = matches!(scope.as_str(), "faces" | "all");
+    let want_portraits_max = matches!(scope.as_str(), "portraits_max" | "all");
+    let want_portraits_all = matches!(scope.as_str(), "portraits_all" | "all");
+    let want_ce_graphs = matches!(scope.as_str(), "ce_graphs" | "all");
+
+    if want_faces {
+        for s in &master.servants {
+            if !s.face.is_empty() {
+                urls.push(s.face.clone());
+            }
+            if !s.bond_equip_face.is_empty() {
+                urls.push(s.bond_equip_face.clone());
+            }
+        }
+        for eq in &master.equips {
+            if !eq.face.is_empty() {
+                urls.push(eq.face.clone());
+            }
+        }
+        for it in &master.items {
+            if !it.icon.is_empty() {
+                urls.push(it.icon.clone());
+            }
+        }
+        for cc in &master.command_codes {
+            if !cc.face.is_empty() {
+                urls.push(cc.face.clone());
+            }
+        }
+    }
+
+    if want_ce_graphs {
+        for eq in &master.equips {
+            if !eq.chara_graph.is_empty() {
+                urls.push(eq.chara_graph.clone());
+            }
+        }
+    }
+
+    if want_portraits_max || want_portraits_all || want_faces {
+        if let Ok(details) = state.db.list_all_servant_details() {
+            for d in details {
+                if want_faces {
+                    for sk in &d.skills {
+                        if !sk.icon.is_empty() {
+                            urls.push(sk.icon.clone());
+                        }
+                    }
+                    for p in &d.class_passives {
+                        if !p.icon.is_empty() {
+                            urls.push(p.icon.clone());
+                        }
+                    }
+                    for ap in &d.append_passives {
+                        if !ap.icon.is_empty() {
+                            urls.push(ap.icon.clone());
+                        }
+                    }
+                }
+                if want_portraits_all {
+                    for g in &d.chara_graphs {
+                        if !g.url.is_empty() {
+                            urls.push(g.url.clone());
+                        }
+                    }
+                } else if want_portraits_max {
+                    if let Some(g) = d
+                        .chara_graphs
+                        .iter()
+                        .find(|x| x.stage == "4")
+                        .or_else(|| d.chara_graphs.last())
+                    {
+                        if !g.url.is_empty() {
+                            urls.push(g.url.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(state.img_cache.start_batch_download(scope, urls, app))
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
+    state.db.load_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_watcher_status(state: State<AppState>) -> WatcherStatus {
+    state.watcher.status()
+}
+
+#[tauri::command]
+fn retry_watch_dir(state: State<AppState>, app: AppHandle) -> Result<WatcherStatus, String> {
+    let settings = state.db.load_settings().map_err(|e| e.to_string())?;
+    if !settings.watch_enabled || settings.watch_dir.trim().is_empty() {
+        return Err("目录监控未开启或目录为空".to_string());
+    }
+    let pb = PathBuf::from(settings.watch_dir.trim());
+    if !state.watcher.is_watching_dir(&pb) {
+        state
+            .watcher
+            .start(pb, state.db.clone(), app)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(state.watcher.status())
+}
+
+#[tauri::command]
+fn patch_settings(
+    patch: AppSettingsPatch,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<AppSettings, String> {
+    let prev = state.db.load_settings().unwrap_or_default();
+    let touches_watch = patch.watch_enabled.is_some() || patch.watch_dir.is_some();
+
+    if touches_watch {
+        let next_enabled = patch.watch_enabled.unwrap_or(prev.watch_enabled);
+        let next_dir = patch
+            .watch_dir
+            .as_deref()
+            .unwrap_or(&prev.watch_dir)
+            .trim()
+            .to_string();
+        if next_enabled && !next_dir.is_empty() {
+            let pb = PathBuf::from(&next_dir);
+            // Retry starting whenever not currently watching target dir (covers startup failure recovery, R09),
+            // while never restarting an already-healthy watcher on the same dir!
+            if !state.watcher.is_watching_dir(&pb) {
+                state
+                    .watcher
+                    .start(pb, state.db.clone(), app)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            state.watcher.stop();
+        }
+    }
+
+    state
+        .db
+        .update_settings_atomic(|s| {
+            if let Some(d) = patch.watch_dir {
+                s.watch_dir = d;
+            }
+            if let Some(en) = patch.watch_enabled {
+                s.watch_enabled = en;
+            }
+            if let Some(port) = patch.proxy_port {
+                s.proxy_port = port;
+            }
+            if let Some(th) = patch.theme {
+                s.theme = th;
+            }
+            if let Some(b) = patch.last_quest_bond {
+                s.last_quest_bond = Some(b);
+            }
+            if let Some(lbl) = patch.last_quest_label {
+                s.last_quest_label = lbl;
+            }
+            if let Some(qid) = patch.last_quest_id {
+                s.last_quest_id = qid;
+            }
+            if let Some(cat) = patch.last_quest_category {
+                s.last_quest_category = cat;
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_settings(
+    settings: AppSettings,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<AppSettings, String> {
+    let prev = state.db.load_settings().unwrap_or_default();
+    let prev_dir = prev.watch_dir.trim();
+    let next_dir = settings.watch_dir.trim();
+    let watch_changed = prev.watch_enabled != settings.watch_enabled || prev_dir != next_dir;
+    let needs_watch_retry = settings.watch_enabled
+        && !next_dir.is_empty()
+        && !state.watcher.is_watching_dir(&PathBuf::from(next_dir));
+
+    if watch_changed || needs_watch_retry {
+        if settings.watch_enabled && !next_dir.is_empty() {
+            let pb = PathBuf::from(next_dir);
+            if !state.watcher.is_watching_dir(&pb) {
+                state
+                    .watcher
+                    .start(pb, state.db.clone(), app)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            state.watcher.stop();
+        }
+    }
+    state
+        .db
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+fn save_quest_selection(
+    bond: u64,
+    label: String,
+    quest_id: Option<u32>,
+    quest_category: Option<String>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    state
+        .db
+        .update_settings_atomic(|s| {
+            s.last_quest_bond = Some(bond);
+            s.last_quest_label = label;
+            s.last_quest_id = quest_id;
+            s.last_quest_category = quest_category.unwrap_or_default();
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn show_main_window(window: tauri::WebviewWindow) {
+    reveal_main_window(&window);
+}
+
+#[tauri::command]
+fn scan_watch_dir_now(
+    override_dir: Option<String>,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ParsedAccount, String> {
+    let settings = state.db.load_settings().map_err(|e| e.to_string())?;
+    let target_dir = override_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(settings.watch_dir);
+    if target_dir.trim().is_empty() {
+        return Err("请先配置 MuMu / Reqable 监控目录".to_string());
+    }
+    let dir = PathBuf::from(&target_dir);
+    if !dir.exists() {
+        return Err(format!("目录不存在: {}", dir.display()));
+    }
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if fname.contains("ac.php") || fname.ends_with(".json") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    candidates.push((modified, path));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("watched")
+                .to_string();
+            if let Ok(parsed) = parser::parse_ac_response(&raw, "watch", &label) {
+                state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+                let _ = app.emit("account-updated", &parsed);
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("目录中未找到有效的 FGO 登录抓包文件（ac.php）".to_string())
+}
+
+#[tauri::command]
+fn get_proxy_status(state: State<AppState>) -> Result<ProxyStatus, String> {
+    let _ = state.proxy.ensure_ca(&state.app_data_dir);
+    let mut st = state.proxy.status();
+    st.managed_devices = state.adb_tracker.managed_serials();
+    st.restore_warnings = load_persisted_restore_warnings(&state.db);
+    Ok(st)
+}
+
+#[tauri::command]
+fn start_proxy(
+    port: u16,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ProxyStatus, String> {
+    let mut st = state
+        .proxy
+        .start(port, state.app_data_dir.clone(), state.db.clone(), app)
+        .map_err(|e| e.to_string())?;
+    st.managed_devices = state.adb_tracker.managed_serials();
+    Ok(st)
+}
+
+#[tauri::command]
+fn stop_proxy(state: State<AppState>) -> Result<ProxyStatus, String> {
+    state.proxy.stop();
+    let warnings = cleanup_all_adb_proxies(&state);
+    let mut st = state.proxy.status();
+    st.restore_warnings = warnings;
+    st.managed_devices = state.adb_tracker.managed_serials();
+    Ok(st)
+}
+
+#[tauri::command]
+fn dismiss_proxy_restore_warnings(state: State<AppState>) -> Result<(), String> {
+    state
+        .db
+        .delete_kv(KV_PROXY_RESTORE_WARNINGS)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_ca_cert(dest_path: String, state: State<AppState>) -> Result<String, String> {
+    let cert_path = state
+        .proxy
+        .ensure_ca(&state.app_data_dir)
+        .map_err(|e| e.to_string())?;
+    std::fs::copy(&cert_path, &dest_path).map_err(|e| format!("导出证书失败: {}", e))?;
+    Ok(dest_path)
+}
+
+#[tauri::command]
+fn adb_discover(custom_adb: Option<String>) -> AdbDiscovery {
+    adb::discover_devices(custom_adb.as_deref())
+}
+
+#[tauri::command]
+fn adb_set_proxy(
+    serial: String,
+    proxy_addr: String,
+    custom_adb: Option<String>,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let res = state
+        .adb_tracker
+        .enable_proxy_with(
+            &serial,
+            &proxy_addr,
+            |s| adb::get_device_proxy(s, custom_adb.as_deref()),
+            |s, p| adb::set_device_proxy(s, p, custom_adb.as_deref()),
+        )
+        .map_err(|e| e.to_string())?;
+    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+    Ok(res)
+}
+
+#[tauri::command]
+fn adb_clear_proxy(
+    serial: String,
+    custom_adb: Option<String>,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let res = state
+        .adb_tracker
+        .restore_device_verified_with(
+            &serial,
+            |s| adb::get_device_proxy(s, custom_adb.as_deref()),
+            |s, orig| adb::restore_device_proxy(s, orig, custom_adb.as_deref()),
+        )
+        .map_err(|e| e.to_string())?;
+    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+    match res {
+        Some(msg) => Ok(msg),
+        None => Ok(format!("设备 {} 未由本工具接管代理，保持原状未作修改", serial)),
+    }
+}
+
+#[tauri::command]
+fn adb_install_system_cert(
+    serial: String,
+    custom_adb: Option<String>,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let cert_path = state
+        .proxy
+        .ensure_ca(&state.app_data_dir)
+        .map_err(|e| e.to_string())?;
+    adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_custom_teams(state: State<AppState>) -> Result<Vec<CustomTeam>, String> {
+    state.db.list_custom_teams().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_custom_team(team: CustomTeam, state: State<AppState>) -> Result<CustomTeam, String> {
+    state
+        .db
+        .save_custom_team(&team)
+        .map_err(|e| e.to_string())?;
+    Ok(team)
+}
+
+#[tauri::command]
+fn delete_custom_team(id: String, state: State<AppState>) -> Result<(), String> {
+    state
+        .db
+        .delete_custom_team(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_favorite_ces(state: State<AppState>) -> Result<Vec<u32>, String> {
+    state.db.load_favorite_ces().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_favorite_ces(ids: Vec<u32>, state: State<AppState>) -> Result<Vec<u32>, String> {
+    state
+        .db
+        .save_favorite_ces(&ids)
+        .map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+#[tauri::command]
+fn get_cached_app_update(state: State<AppState>) -> Option<UpdateCheckResult> {
+    state
+        .db
+        .load_kv(KV_LAST_UPDATE_CHECK_RESULT)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<UpdateCheckResult>(&s).ok())
+        .map(|mut r| {
+            // Re-evaluate against current running binary version in case user just upgraded
+            r.current_version = updater::CURRENT_VERSION.to_string();
+            r.has_update = updater::is_newer_version(&r.current_version, &r.latest_version);
+            r
+        })
+}
+
+#[tauri::command]
+async fn check_app_update(
+    silent: bool,
+    state: State<'_, AppState>,
+) -> Result<Option<UpdateCheckResult>, String> {
+    let now_ts = chrono::Utc::now().timestamp();
+    if silent {
+        let last_ts = state
+            .db
+            .load_kv(KV_LAST_UPDATE_CHECK_TS)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if now_ts - last_ts < 24 * 3600 {
+            if let Some(cached) = state
+                .db
+                .load_kv(KV_LAST_UPDATE_CHECK_RESULT)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<UpdateCheckResult>(&s).ok())
+            {
+                if cached.current_version == updater::CURRENT_VERSION {
+                    return Ok(Some(cached));
+                }
+            }
+        }
+    }
+
+    match updater::check_github_update().await {
+        Ok(res) => {
+            let _ = state.db.save_kv(KV_LAST_UPDATE_CHECK_TS, &now_ts.to_string());
+            if let Ok(json) = serde_json::to_string(&res) {
+                let _ = state.db.save_kv(KV_LAST_UPDATE_CHECK_RESULT, &json);
+            }
+            Ok(Some(res))
+        }
+        Err(e) => {
+            if silent {
+                Ok(None)
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn start_app_update_download(
+    asset_url: String,
+    asset_name: String,
+    expected_size: Option<u64>,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<UpdateDownloadProgress, String> {
+    state
+        .updater
+        .start_download(asset_url, asset_name, expected_size, app)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_app_update_download_progress(state: State<AppState>) -> UpdateDownloadProgress {
+    state.updater.progress()
+}
+
+#[tauri::command]
+fn cancel_app_update_download(state: State<AppState>) -> UpdateDownloadProgress {
+    state.updater.cancel();
+    state.updater.progress()
+}
+
+#[tauri::command]
+fn open_github_release_url(url: String) -> Result<(), String> {
+    updater::open_github_url(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal_downloaded_file(path: String) -> Result<(), String> {
+    updater::reveal_in_explorer(&path).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("fgoimg", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let raw_path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                let Some(rel_path) = img_cache::sanitize_rel_path(&raw_path) else {
+                    let resp = tauri::http::Response::builder()
+                        .status(400)
+                        .body(Vec::new())
+                        .unwrap();
+                    responder.respond(resp);
+                    return;
+                };
+                let cache = {
+                    let st = app_handle.state::<AppState>();
+                    Arc::clone(&st.img_cache)
+                };
+                match cache.get_or_fetch(&rel_path).await {
+                    Ok((bytes, ctype)) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", ctype)
+                            .header("Cache-Control", "public, max-age=31536000")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(404)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from(".fgo-bond-tool-data"));
+            std::fs::create_dir_all(&app_data_dir)?;
+            let db_path = app_data_dir.join("fgo_bond_tool.db");
+            let db = Arc::new(Database::open(&db_path)?);
+            let watcher = FolderWatcher::new();
+            let proxy = ProxyManager::new(app_data_dir.clone());
+            let img_cache = Arc::new(ImageCacheManager::new(&app_data_dir));
+            let updater = Arc::new(UpdateDownloader::new(&app_data_dir));
+
+            // Auto-start folder watcher & pre-apply remembered window size while still hidden (prevents startup size flash!)
+            let mut should_max = false;
+            if let Ok(settings) = db.load_settings() {
+                if settings.watch_enabled && !settings.watch_dir.trim().is_empty() {
+                    let _ = watcher.start(
+                        PathBuf::from(&settings.watch_dir),
+                        db.clone(),
+                        app.handle().clone(),
+                    );
+                }
+                should_max = settings.window_maximized;
+                if let Some(main_win) = app.get_webview_window("main") {
+                    if let (Some(w), Some(h)) = (settings.window_width, settings.window_height) {
+                        if w >= 860.0 && h >= 560.0 && w <= 3840.0 && h <= 2160.0 {
+                            let _ = main_win.set_size(tauri::LogicalSize::new(w, h));
+                            let _ = main_win.center();
+                        }
+                    }
+                }
+            }
+
+            let persisted_proxies = load_managed_adb_proxies(&db);
+            app.manage(AppState {
+                db,
+                watcher,
+                proxy,
+                img_cache,
+                updater,
+                app_data_dir,
+                master_cache: Mutex::new(None),
+                adb_tracker: AdbProxyTracker::from_entries(persisted_proxies),
+                should_maximize_on_show: AtomicBool::new(should_max),
+                window_shown: AtomicBool::new(false),
+            });
+
+            // Safety fallback: ensure window always becomes visible within 1.5s even if frontend fails to notify (R01)
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if let Some(main_win) = app_handle.get_webview_window("main") {
+                    reveal_main_window(&main_win);
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let state = window.state::<AppState>();
+                state.proxy.stop();
+                let _ = cleanup_all_adb_proxies(&state);
+                // Atomically persist only window geometry fields so concurrent quest/theme saves are never overwritten (R10)
+                let is_max = window.is_maximized().unwrap_or(false);
+                let dims = if !is_max {
+                    match (window.inner_size(), window.scale_factor()) {
+                        (Ok(phys), Ok(scale)) => {
+                            let lw = (phys.width as f64 / scale).round();
+                            let lh = (phys.height as f64 / scale).round();
+                            if lw >= 860.0 && lh >= 560.0 {
+                                Some((lw, lh))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = state.db.update_settings_atomic(|settings| {
+                    settings.window_maximized = is_max;
+                    if let Some((lw, lh)) = dims {
+                        settings.window_width = Some(lw);
+                        settings.window_height = Some(lh);
+                    }
+                });
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_account,
+            import_packet_file,
+            import_packet_text,
+            get_import_history,
+            list_account_snapshots,
+            restore_account_snapshot,
+            get_master_data,
+            get_servant_detail,
+            get_image_cache_stats,
+            get_offline_download_progress,
+            start_offline_download,
+            cancel_offline_download,
+            clear_image_cache,
+            get_settings,
+            patch_settings,
+            update_settings,
+            get_watcher_status,
+            retry_watch_dir,
+            save_quest_selection,
+            show_main_window,
+            scan_watch_dir_now,
+            get_proxy_status,
+            start_proxy,
+            stop_proxy,
+            dismiss_proxy_restore_warnings,
+            export_ca_cert,
+            adb_discover,
+            adb_set_proxy,
+            adb_clear_proxy,
+            adb_install_system_cert,
+            list_custom_teams,
+            save_custom_team,
+            delete_custom_team,
+            get_favorite_ces,
+            set_favorite_ces,
+            get_cached_app_update,
+            check_app_update,
+            start_app_update_download,
+            get_app_update_download_progress,
+            cancel_app_update_download,
+            open_github_release_url,
+            reveal_downloaded_file,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,1162 @@
+import React from "react";
+import {
+  Plus,
+  Sparkles,
+  AlertTriangle,
+  CheckCircle2,
+  Archive,
+  Crown,
+  Zap,
+  Crosshair,
+} from "lucide-react";
+import {
+  BuffTag,
+  EnrichedServant,
+  MasterEquip,
+  NpCardType,
+  NpFormSummary,
+  NpTargetType,
+} from "../types";
+import {
+  BUFF_SOURCE_LABELS,
+  BUFF_TARGET_LABELS,
+  NP_CARD_LABELS,
+  NP_TARGET_LABELS,
+  getClassDisplayLabel,
+  isNearHarvest,
+} from "../utils/bondCalc";
+import { FgoClassIcon } from "./FgoIcons";
+import { resolveFgoImageUrl } from "../utils/imageUrl";
+
+export interface Matched20CeItem {
+  equip: MasterEquip;
+  owned: boolean;
+  isSelectedInFilter: boolean;
+  traitHint: string;
+  isConditionalStage?: boolean;
+  stageHint?: string;
+}
+
+export type PerRunBondSource = "team_slot" | "team_avg" | "quest_base" | "manual";
+
+interface ServantCardProps {
+  servant: EnrichedServant;
+  matchedBuffs: BuffTag[];
+  matched20Ces: Matched20CeItem[];
+  active20Count: number;
+  total20Count?: number;
+  hasAccount: boolean;
+  showBuffTags: boolean;
+  perRunBond: number;
+  bondSource?: PerRunBondSource;
+  plannedRuns: number;
+  inTeam: boolean;
+  teamDrawerOpen: boolean;
+  viewMode: "minimal" | "card" | "table";
+  onAddToTeam: (svtId: number) => void;
+  onOpenDetail: (svtId: number) => void;
+}
+
+function rarityBorderVar(rarity: number): string {
+  if (rarity >= 5) return "var(--rarity-5)";
+  if (rarity === 4) return "var(--rarity-4)";
+  if (rarity === 3) return "var(--rarity-3)";
+  return "var(--rarity-low)";
+}
+
+export function npCardStyle(card: NpCardType): {
+  bg: string;
+  text: string;
+  border: string;
+  solid: string;
+  short: string;
+} {
+  if (card === "buster") {
+    return {
+      bg: "rgba(239, 68, 68, 0.16)",
+      text: "#f87171",
+      border: "rgba(239, 68, 68, 0.55)",
+      solid: "#ef4444",
+      short: "红",
+    };
+  }
+  if (card === "arts") {
+    return {
+      bg: "rgba(59, 130, 246, 0.16)",
+      text: "#60a5fa",
+      border: "rgba(59, 130, 246, 0.55)",
+      solid: "#3b82f6",
+      short: "蓝",
+    };
+  }
+  return {
+    bg: "rgba(34, 197, 94, 0.16)",
+    text: "#4ade80",
+    border: "rgba(34, 197, 94, 0.55)",
+    solid: "#22c55e",
+    short: "绿",
+  };
+}
+
+export function npTargetShort(t: NpTargetType): string {
+  if (t === "single") return "单";
+  if (t === "aoe") return "群";
+  return "辅";
+}
+
+function npLvBadgeStyle(npLv: number): React.CSSProperties {
+  if (npLv >= 5) {
+    return {
+      background: "rgba(240, 194, 100, 0.92)",
+      color: "#090f1d",
+      borderColor: "rgba(255, 224, 130, 0.95)",
+    };
+  }
+  if (npLv >= 2) {
+    return {
+      background: "rgba(14, 116, 204, 0.9)",
+      color: "#ffffff",
+      borderColor: "rgba(125, 211, 252, 0.75)",
+    };
+  }
+  return {
+    background: "rgba(15, 23, 42, 0.85)",
+    color: "#e2e8f0",
+    borderColor: "rgba(148, 163, 184, 0.4)",
+  };
+}
+
+function npLvInlineStyle(npLv: number): React.CSSProperties {
+  if (npLv >= 5) {
+    return {
+      background: "var(--accent-gold-bg)",
+      color: "var(--accent-gold)",
+      borderColor: "var(--accent-gold-border)",
+    };
+  }
+  if (npLv >= 2) {
+    return {
+      background: "var(--accent-cyan-bg)",
+      color: "var(--accent-cyan)",
+      borderColor: "var(--accent-cyan-border)",
+    };
+  }
+  return {
+    background: "var(--bg-control)",
+    color: "var(--text-secondary)",
+    borderColor: "var(--border-subtle)",
+  };
+}
+
+function buffStyleVars(b: BuffTag): React.CSSProperties {
+  if (b.source === "np") {
+    return {
+      background: "var(--status-np-bg)",
+      color: "var(--status-np)",
+      borderColor: "var(--status-np)",
+    };
+  }
+  if (b.source === "bond_ce") {
+    return {
+      background: "var(--status-bond-bg)",
+      color: "var(--status-bond)",
+      borderColor: "var(--status-bond)",
+    };
+  }
+  if (b.source === "passive") {
+    return {
+      background: "var(--accent-cyan-bg)",
+      color: "var(--accent-cyan)",
+      borderColor: "var(--accent-cyan-border)",
+    };
+  }
+  return {
+    background: "var(--bg-control)",
+    color: "var(--text-primary)",
+    borderColor: "var(--border-subtle)",
+  };
+}
+
+function collectUniqueSpecialLabels(forms: NpFormSummary[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const f of forms) {
+    for (const sp of f.specialTargets ?? []) {
+      if (!seen.has(sp.label)) {
+        seen.add(sp.label);
+        out.push(sp.label);
+      }
+    }
+  }
+  return out;
+}
+
+export const ServantCard: React.FC<ServantCardProps> = ({
+  servant,
+  matchedBuffs,
+  matched20Ces,
+  active20Count,
+  total20Count,
+  hasAccount,
+  showBuffTags,
+  perRunBond,
+  bondSource = "quest_base",
+  plannedRuns,
+  inTeam,
+  teamDrawerOpen,
+  viewMode,
+  onAddToTeam,
+  onOpenDetail,
+}) => {
+  const bondSourceTag =
+    bondSource === "team_slot"
+      ? "槽位实算"
+      : bondSource === "team_avg"
+      ? "均绊估算"
+      : bondSource === "manual"
+      ? "手动值"
+      : "";
+  const { master } = servant;
+  const totalPlannedBond = Math.max(0, perRunBond) * Math.max(1, plannedRuns);
+  const safeRuns =
+    perRunBond > 0 && servant.needCurrentCap > 0
+      ? Math.floor(servant.needCurrentCap / perRunBond)
+      : 0;
+  const willOverflow =
+    servant.bondCategory === "active" &&
+    totalPlannedBond > 0 &&
+    servant.needCurrentCap > 0 &&
+    servant.needCurrentCap < totalPlannedBond;
+  const wastedPoints = willOverflow
+    ? totalPlannedBond - servant.needCurrentCap
+    : 0;
+  const nearHarvest = isNearHarvest(servant, perRunBond, plannedRuns);
+
+  const classLabel = getClassDisplayLabel(master.className);
+  const hasCensoredDiff = master.cnName && master.cnName !== master.name;
+  const showSeparateNextLv =
+    servant.bondCategory === "active" &&
+    servant.needNextLv !== servant.needCurrentCap;
+
+  const npForms = master.npForms ?? [];
+  const npSpecialLabels = collectUniqueSpecialLabels(npForms);
+  const npLv = servant.bestOwned?.npLv ?? 0;
+  const selfCharge = master.selfNpCharge ?? 0;
+  const condSelfCharge = master.conditionalSelfNpCharge ?? 0;
+  const condSelfHint = master.conditionalSelfNpHint ?? "";
+
+  const progressColor =
+    servant.bondCategory === "max15"
+      ? "var(--accent-gold)"
+      : servant.bondCategory === "capped"
+      ? "var(--status-danger)"
+      : willOverflow
+      ? "var(--status-warn)"
+      : "var(--accent-cyan)";
+
+  const renderNpPills = (compact = false) => {
+    if (npForms.length === 0) return null;
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {npForms.map((f) => {
+          const st = npCardStyle(f.card);
+          return (
+            <span
+              key={f.id}
+              title={`${f.name} · ${NP_CARD_LABELS[f.card]}${NP_TARGET_LABELS[f.targetType]}宝具${
+                f.isSwitchable ? "（可切换形态）" : ""
+              }${f.isStrengthened ? "（已强化）" : ""}`}
+              style={{
+                background: st.bg,
+                color: st.text,
+                borderColor: st.border,
+              }}
+              className="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-semibold border leading-tight"
+            >
+              {st.short}·{npTargetShort(f.targetType)}
+            </span>
+          );
+        })}
+        {(selfCharge >= 20 || condSelfCharge >= 20) && (
+          <span
+            title={
+              condSelfCharge > selfCharge
+                ? `常态自充 ${selfCharge}% NP；${condSelfHint || `特定阶段/分支可达 ${condSelfCharge}% NP`}（不含被动2）`
+                : `技能合计自充 ${selfCharge}% NP（不含被动2）`
+            }
+            className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[10px] border leading-tight"
+            style={{
+              background: "var(--accent-cyan-bg)",
+              color: "var(--accent-cyan)",
+              borderColor: "var(--accent-cyan-border)",
+            }}
+          >
+            <Zap className="w-2.5 h-2.5" />
+            {condSelfCharge > selfCharge
+              ? `${selfCharge}%/${condSelfCharge}%*`
+              : `${selfCharge}%`}
+          </span>
+        )}
+        {npSpecialLabels.slice(0, compact ? 2 : 3).map((lbl) => (
+          <span
+            key={lbl}
+            title={`宝具特攻：${lbl}`}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] border leading-tight"
+            style={{
+              background: "var(--status-np-bg)",
+              color: "var(--status-np)",
+              borderColor: "var(--status-np)",
+            }}
+          >
+            <Crosshair className="w-2.5 h-2.5 shrink-0" />
+            {lbl}
+          </span>
+        ))}
+        {npSpecialLabels.length > (compact ? 2 : 3) && (
+          <span
+            className="text-[10px]"
+            style={{ color: "var(--text-muted)" }}
+            title={`全部宝具特攻：${npSpecialLabels.join(" / ")}`}
+          >
+            +{npSpecialLabels.length - (compact ? 2 : 3)}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const renderCeIcons = (iconPx: string) => {
+    if (matched20Ces.length === 0) {
+      return (
+        <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+          无匹配20%礼装
+        </span>
+      );
+    }
+    const ownedCount = matched20Ces.filter((x) => x.owned).length;
+    return (
+      <div className="flex items-center gap-1 flex-wrap">
+        {matched20Ces.map((item) => {
+          const dimmed = hasAccount && !item.owned;
+          return (
+            <div
+              key={item.equip.id}
+              title={`${item.equip.name} (+20%)\n触发条件：${item.traitHint}${
+                item.isConditionalStage && item.stageHint
+                  ? `\n⚠ 形态限定：仅【${item.stageHint}】生效，上场前请确认切换对应再临/灵衣！`
+                  : ""
+              }${
+                hasAccount
+                  ? item.owned
+                    ? "\n状态：已持有"
+                    : "\n状态：未持有（可借好友助战）"
+                  : ""
+              }`}
+              className={`relative rounded overflow-hidden border shrink-0 transition-opacity duration-150 ${iconPx} ${
+                dimmed ? "opacity-35 grayscale" : ""
+              }`}
+              style={{
+                borderColor: item.isSelectedInFilter
+                  ? "var(--accent-gold-border)"
+                  : item.isConditionalStage
+                  ? "var(--status-warn)"
+                  : dimmed
+                  ? "var(--border-subtle)"
+                  : "var(--rarity-5)",
+                boxShadow: item.isSelectedInFilter
+                  ? "0 0 0 1.5px var(--accent-gold-border)"
+                  : undefined,
+              }}
+            >
+              <img
+                src={resolveFgoImageUrl(item.equip.face)}
+                alt={item.equip.name}
+                loading="lazy"
+                draggable={false}
+                className="w-full h-full object-cover"
+              />
+              {item.isConditionalStage && (
+                <span className="absolute top-0 right-0 px-0.5 text-[8px] font-bold leading-none bg-orange-600/95 text-white rounded-bl">
+                  限
+                </span>
+              )}
+            </div>
+          );
+        })}
+        <span
+          className="text-[10px] font-semibold ml-0.5 tabular-nums"
+          style={{ color: "var(--status-safe)" }}
+          title={
+            hasAccount
+              ? `共可吃 ${matched20Ces.length} 张 20% 羁绊礼装（其中已持有 ${ownedCount} 张）`
+              : `共可吃 ${matched20Ces.length} 张 20% 羁绊礼装`
+          }
+        >
+          ×{matched20Ces.length}
+          {hasAccount && ownedCount < matched20Ces.length && (
+            <span className="font-normal opacity-75"> ({ownedCount}有)</span>
+          )}
+        </span>
+      </div>
+    );
+  };
+
+  const renderBuffBadges = (limit: number) => {
+    const sorted = [...matchedBuffs].sort((a, b) => {
+      const score = (x: BuffTag) =>
+        (x.source === "skill"
+          ? 0
+          : x.source === "passive"
+          ? 1
+          : x.source === "np"
+          ? 2
+          : 3) *
+          10 +
+        (x.target === "self" ? 5 : 0);
+      return score(a) - score(b);
+    });
+    const slice = sorted.slice(0, limit);
+    return (
+      <div className="flex flex-wrap gap-1">
+        {slice.map((b, idx) => {
+          const hasCond = Boolean(b.conditionText);
+          return (
+            <span
+              key={`${b.category}-${b.source}-${b.target}-${b.conditionText || ""}-${idx}`}
+              title={`${BUFF_SOURCE_LABELS[b.source] ?? b.source}「${b.skillName}」· ${BUFF_TARGET_LABELS[b.target] ?? b.target}${
+                hasCond ? `〔限定：${b.conditionText}〕` : ""
+              } ${b.label} ${b.valueText}`}
+              style={{
+                ...buffStyleVars(b),
+                borderStyle: hasCond ? "dashed" : "solid",
+              }}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] border leading-none"
+            >
+              {b.source === "np" && <span className="font-bold">[宝具]</span>}
+              {b.source === "bond_ce" && <span className="font-bold">[绊礼装]</span>}
+              {b.source === "passive" && <span className="font-bold">[被动]</span>}
+              <span>
+                {b.target === "pt_all"
+                  ? "全"
+                  : b.target === "pt_one"
+                  ? "单"
+                  : b.target === "pt_other"
+                  ? "他"
+                  : b.target === "enemy_all"
+                  ? "敌全"
+                  : b.target === "enemy_one"
+                  ? "敌单"
+                  : "自"}
+                {hasCond && (
+                  <span style={{ color: "var(--status-warn)" }}>
+                    [限{b.conditionText}]
+                  </span>
+                )}
+                ·{b.label}
+              </span>
+              {b.valueText && (
+                <span className="font-semibold opacity-90">{b.valueText}</span>
+              )}
+            </span>
+          );
+        })}
+        {sorted.length > limit && (
+          <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+            +{sorted.length - limit}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  // 1. Minimalist In-Game Avatar Wall Mode (Click card -> Detail, Click +/✓ button -> Team)
+  if (viewMode === "minimal") {
+    const npSummaryText =
+      npForms.length > 0
+        ? `宝具: ${npForms
+            .map((f) => `${NP_CARD_LABELS[f.card]}${NP_TARGET_LABELS[f.targetType]}`)
+            .join(" / ")}${npLv > 0 ? ` · 宝${npLv}` : ""}${
+            npSpecialLabels.length > 0
+              ? ` · 特攻[${npSpecialLabels.join("/")}]`
+              : ""
+          }`
+        : "";
+    const ceLines =
+      matched20Ces.length > 0
+        ? `可吃 20% 礼装 (${matched20Ces.length}): ${matched20Ces
+            .map(
+              (x) =>
+                `${x.equip.name}${x.isConditionalStage && x.stageHint ? `[仅${x.stageHint}]` : ""}${hasAccount && !x.owned ? "[未持有]" : ""}`
+            )
+            .join("、")}`
+        : "可吃 20% 礼装: 无";
+
+    const tooltipLines = [
+      `${master.name}${hasCensoredDiff ? ` (国服: ${master.cnName})` : ""} · ${classLabel} ★${master.rarity} C${master.cost}`,
+      npSummaryText,
+      `羁绊: 绊${servant.bondRank}/${servant.bondCap} (累计 ${servant.bondPoints.toLocaleString()})`,
+      ceLines,
+      servant.bondCategory === "max15"
+        ? "15绊终极满绊（全队+25%羁绊）"
+        : servant.bondCategory === "capped"
+        ? `已满 ${servant.bondCap} 绊上限（可喂梦火）`
+        : `距上限差 ${servant.needCurrentCap.toLocaleString()}｜距下级差 ${servant.needNextLv.toLocaleString()}${
+            willOverflow
+              ? `｜本次将溢出 ${wastedPoints.toLocaleString()}`
+              : perRunBond > 0
+              ? `｜还能蹭 ${safeRuns} 次`
+              : ""
+          }`,
+      "点击卡片查看图鉴详情 · 点右上角按钮入队",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const cardStripeBg =
+      npForms.length === 1
+        ? npCardStyle(npForms[0].card).solid
+        : npForms.length > 1
+        ? `linear-gradient(90deg, ${npForms
+            .map((f) => npCardStyle(f.card).solid)
+            .join(", ")})`
+        : "transparent";
+
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onOpenDetail(master.id)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpenDetail(master.id);
+          }
+        }}
+        title={tooltipLines}
+        style={{
+          borderColor: inTeam
+            ? "var(--accent-gold-border)"
+            : rarityBorderVar(master.rarity),
+          boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
+        }}
+        className="perf-card group relative rounded-lg chaldea-card p-1.5 flex flex-col gap-1 text-left cursor-pointer transition-[transform,background-color] duration-150 hover:-translate-y-0.5"
+      >
+        <div className="relative w-full aspect-square rounded-md overflow-hidden bg-black/40">
+          <img
+            src={resolveFgoImageUrl(master.face)}
+            alt={master.name}
+            loading="lazy"
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute top-0.5 left-0.5 p-0.5 rounded bg-black/75 flex items-center gap-0.5">
+            <FgoClassIcon
+              classNameName={master.className}
+              size="w-4 h-4"
+              alt={classLabel}
+            />
+            {servant.isInGameGrand && (
+              <Crown className="w-2.5 h-2.5 text-[#f5d07a]" />
+            )}
+          </div>
+
+          {/* Independent Team Add/Remove button (stops propagation so card click opens Detail) */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAddToTeam(master.id);
+            }}
+            title={inTeam ? "移出当前配队" : "加入当前配队"}
+            className="absolute top-0.5 right-0.5 w-5 h-5 rounded-md flex items-center justify-center border transition-transform duration-150 hover:scale-110 cursor-pointer"
+            style={
+              inTeam
+                ? {
+                    background: "rgba(240, 194, 100, 0.95)",
+                    color: "#090f1d",
+                    borderColor: "rgba(255, 232, 160, 0.95)",
+                  }
+                : {
+                    background: "rgba(9, 16, 31, 0.82)",
+                    color: "#eef4fc",
+                    borderColor: "rgba(148, 179, 224, 0.45)",
+                  }
+            }
+          >
+            {inTeam ? (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            ) : (
+              <Plus className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {/* NP Level Badge */}
+          {npLv > 0 && (
+            <span
+              style={npLvBadgeStyle(npLv)}
+              className="absolute bottom-5 left-0.5 px-1 py-0.2 rounded border text-[9px] font-bold leading-tight tabular-nums"
+            >
+              宝{npLv}
+            </span>
+          )}
+
+          {active20Count > 0 && (
+            <span
+              title={
+                total20Count && total20Count > active20Count
+                  ? `可选 ${total20Count} 种 20% 特性礼装，同一形态最多同时触发 ${active20Count} 张`
+                  : `同一形态可同时触发 ${active20Count} 张 20% 特性礼装`
+              }
+              className="absolute bottom-5 right-0.5 px-1 py-0.2 rounded bg-emerald-950/90 border border-emerald-400/60 text-[9px] font-semibold text-emerald-200 leading-tight tabular-nums"
+            >
+              20%×{active20Count}
+              {total20Count && total20Count > active20Count
+                ? `/${total20Count}`
+                : ""}
+            </span>
+          )}
+
+          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-1 pt-3 pb-1 flex items-center justify-between text-[10px]">
+            <span className="font-semibold text-white">
+              绊{servant.bondRank}
+              <span className="text-slate-300/80 font-normal">
+                /{servant.bondCap}
+              </span>
+            </span>
+            <span className="flex items-center gap-0.5 text-[9px] text-[#f5d07a]">
+              {nearHarvest ? (
+                <Sparkles className="w-3 h-3 text-[#f5d07a]" />
+              ) : willOverflow ? (
+                <AlertTriangle className="w-3 h-3 text-orange-400" />
+              ) : (
+                <span>C{master.cost}</span>
+              )}
+            </span>
+          </div>
+
+          {/* Crisp 2.5px NP Card color stripe at avatar bottom */}
+          {npForms.length > 0 && (
+            <div
+              className="absolute inset-x-0 bottom-0 h-[2.5px]"
+              style={{ background: cardStripeBg }}
+            />
+          )}
+        </div>
+
+        <div
+          className="w-full h-1 rounded-full overflow-hidden"
+          style={{ background: "var(--bg-control)" }}
+        >
+          <div
+            className="h-full"
+            style={{
+              width: `${Math.round(servant.rankProgress * 100)}%`,
+              background: progressColor,
+            }}
+          />
+        </div>
+
+        <div
+          className="text-[11px] font-medium truncate leading-tight"
+          style={{ color: "var(--text-primary)" }}
+        >
+          {master.name}
+        </div>
+
+        <div className="text-[10px] leading-tight truncate">
+          {servant.bondCategory === "max15" ? (
+            <span style={{ color: "var(--accent-gold)" }}>15绊 +25%</span>
+          ) : servant.bondCategory === "capped" ? (
+            <span style={{ color: "var(--status-danger)" }}>
+              满{servant.bondCap}绊上限
+            </span>
+          ) : willOverflow ? (
+            <span style={{ color: "var(--status-warn)" }}>
+              差{servant.needCurrentCap.toLocaleString()} (溢)
+            </span>
+          ) : (
+            <span style={{ color: "var(--text-secondary)" }}>
+              差{servant.needCurrentCap.toLocaleString()}
+              {perRunBond > 0 && (
+                <span
+                  className="ml-1 font-medium"
+                  style={{ color: "var(--status-safe)" }}
+                >
+                  {safeRuns}次
+                </span>
+              )}
+            </span>
+          )}
+        </div>
+
+        {showBuffTags && matchedBuffs.length > 0 && (
+          <div className="pt-0.5 flex flex-wrap gap-0.5">
+            {matchedBuffs.slice(0, 2).map((b, i) => (
+              <span
+                key={i}
+                style={buffStyleVars(b)}
+                className="px-1 py-0.2 rounded text-[9px] border leading-tight truncate max-w-full"
+              >
+                {b.source === "np" ? "[宝]" : ""}
+                {b.label}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 2. Compact Table Row Mode (Click row -> Detail, Click button -> Team)
+  if (viewMode === "table") {
+    return (
+      <tr
+        onClick={() => onOpenDetail(master.id)}
+        className="border-b chaldea-divider transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer"
+        style={{ background: inTeam ? "var(--accent-gold-bg)" : undefined }}
+      >
+        <td className="py-2 px-3">
+          <div className="flex items-center gap-2.5">
+            <img
+              src={resolveFgoImageUrl(master.face)}
+              alt={master.name}
+              loading="lazy"
+              style={{ borderColor: rarityBorderVar(master.rarity) }}
+              className="w-9 h-9 rounded-md border object-cover shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <FgoClassIcon
+                  classNameName={master.className}
+                  size="w-4 h-4"
+                  alt={classLabel}
+                />
+                <span
+                  className="font-medium text-[13px] truncate"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {master.name}
+                </span>
+                {hasCensoredDiff && (
+                  <span
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    ({master.cnName})
+                  </span>
+                )}
+                {servant.isInGameGrand && (
+                  <Crown
+                    className="w-3.5 h-3.5"
+                    style={{ color: "var(--accent-gold)" }}
+                  />
+                )}
+              </div>
+              <div
+                className="text-[11px] flex items-center gap-1.5 mt-0.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span>★{master.rarity}</span>
+                <span>C{master.cost}</span>
+                {npLv > 0 && (
+                  <span
+                    style={npLvInlineStyle(npLv)}
+                    className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
+                  >
+                    宝{npLv}
+                  </span>
+                )}
+                {servant.bestOwned && (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    Lv.{servant.bestOwned.lv} · {servant.bestOwned.skillLv1}/
+                    {servant.bestOwned.skillLv2}/{servant.bestOwned.skillLv3}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td className="py-2 px-2 max-w-[200px]">{renderNpPills(true)}</td>
+        <td className="py-2 px-2 text-xs whitespace-nowrap">
+          <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+            绊 {servant.bondRank}{" "}
+            <span
+              className="font-normal"
+              style={{ color: "var(--text-muted)" }}
+            >
+              / {servant.bondCap}
+            </span>
+          </div>
+          <div
+            className="w-24 h-1.5 rounded-full mt-1 overflow-hidden"
+            style={{ background: "var(--bg-control)" }}
+          >
+            <div
+              className="h-full"
+              style={{
+                width: `${Math.round(servant.rankProgress * 100)}%`,
+                background: progressColor,
+              }}
+            />
+          </div>
+        </td>
+        <td className="py-2 px-2 text-xs whitespace-nowrap">
+          {servant.bondCategory === "max15" ? (
+            <span style={{ color: "var(--accent-gold)" }}>15绊终极满绊</span>
+          ) : servant.bondCategory === "capped" ? (
+            <span style={{ color: "var(--status-danger)" }}>
+              已满当前上限(可喂梦火)
+            </span>
+          ) : (
+            <div>
+              <div style={{ color: "var(--text-primary)" }}>
+                距上限 {servant.needCurrentCap.toLocaleString()}
+              </div>
+              {showSeparateNextLv && (
+                <div
+                  className="text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  距下级 {servant.needNextLv.toLocaleString()}
+                  {servant.nextLevelSqReward > 0 && (
+                    <span
+                      className="ml-1 font-medium"
+                      style={{ color: "var(--accent-gold)" }}
+                    >
+                      +{servant.nextLevelSqReward}石
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </td>
+        <td className="py-2 px-2 text-xs whitespace-nowrap">
+          {servant.bondCategory === "max15" ? (
+            <span style={{ color: "var(--accent-gold)" }}>全队+25%羁绊</span>
+          ) : servant.bondCategory === "capped" ? (
+            <span style={{ color: "var(--status-danger)" }}>会溢出</span>
+          ) : willOverflow ? (
+            <span
+              className="font-medium"
+              style={{ color: "var(--status-warn)" }}
+              title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${plannedRuns} 次估算`}
+            >
+              溢出 {wastedPoints.toLocaleString()} 点
+              {bondSourceTag && (
+                <span className="ml-1 text-[10px] opacity-75">[{bondSourceTag}]</span>
+              )}
+            </span>
+          ) : perRunBond > 0 ? (
+            <span
+              style={{ color: "var(--status-safe)" }}
+              title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）估算`}
+            >
+              安全 · {safeRuns} 次
+              {bondSourceTag && (
+                <span className="ml-1 text-[10px] opacity-75">[{bondSourceTag}]</span>
+              )}
+            </span>
+          ) : (
+            <span style={{ color: "var(--text-muted)" }}>-</span>
+          )}
+        </td>
+        <td className="py-2 px-2">{renderCeIcons("w-6 h-6")}</td>
+        {showBuffTags && (
+          <td className="py-2 px-2 max-w-xs">{renderBuffBadges(4)}</td>
+        )}
+        <td className="py-2 px-2 text-right">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAddToTeam(master.id);
+            }}
+            className="px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
+            style={
+              inTeam
+                ? {
+                    background: "var(--accent-gold-bg)",
+                    color: "var(--accent-gold)",
+                    border: "1px solid var(--accent-gold-border)",
+                  }
+                : {
+                    background: "var(--bg-control)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }
+            }
+          >
+            {inTeam ? (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            ) : (
+              <Plus className="w-3.5 h-3.5" />
+            )}
+            {inTeam ? "已在队" : "入队"}
+          </button>
+        </td>
+      </tr>
+    );
+  }
+
+  // 3. Compact Detailed Card Mode (Click card -> Detail, Click button -> Team)
+  return (
+    <div
+      onClick={() => onOpenDetail(master.id)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpenDetail(master.id);
+        }
+      }}
+      style={{
+        borderColor: inTeam
+          ? "var(--accent-gold-border)"
+          : rarityBorderVar(master.rarity),
+        boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
+      }}
+      className="perf-card group relative rounded-xl chaldea-card p-2 flex flex-col gap-1.5 cursor-pointer transition-[border-color,background-color] duration-150"
+    >
+      <div className="flex items-start gap-2.5">
+        {/* Large FGO Portrait Avatar (68x68) */}
+        <div className="relative shrink-0">
+          <img
+            src={resolveFgoImageUrl(master.face)}
+            alt={master.name}
+            loading="lazy"
+            style={{ borderColor: rarityBorderVar(master.rarity) }}
+            className="w-[68px] h-[68px] rounded-lg border-2 object-cover bg-black/30"
+          />
+          <div className="absolute top-0.5 left-0.5 p-0.5 rounded bg-black/75">
+            <FgoClassIcon
+              classNameName={master.className}
+              size="w-4 h-4"
+              alt={classLabel}
+            />
+          </div>
+          <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-[9px] font-medium text-[#f5d07a]">
+            C{master.cost}
+          </span>
+          <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/75 text-[9px] text-[#f5d07a] leading-tight">
+            ★{master.rarity}
+          </span>
+          {servant.inStorageOnly && (
+            <span
+              title="仅在灵基保管室"
+              className="absolute bottom-0.5 right-0.5 p-0.5 rounded bg-black/80 text-slate-300"
+            >
+              <Archive className="w-2.5 h-2.5" />
+            </span>
+          )}
+        </div>
+
+        {/* Right Compact Info Stack */}
+        <div className="min-w-0 flex-1 flex flex-col gap-1">
+          <div className="flex items-center justify-between gap-1">
+            <div className="min-w-0 flex items-center gap-1">
+              <h3
+                className="text-[13px] font-semibold truncate"
+                style={{ color: "var(--text-primary)" }}
+                title={
+                  hasCensoredDiff
+                    ? `${master.name}（国服名：${master.cnName}）`
+                    : master.name
+                }
+              >
+                {master.name}
+              </h3>
+              {servant.isInGameGrand && (
+                <Crown
+                  className="w-3.5 h-3.5 shrink-0"
+                  style={{ color: "var(--accent-gold)" }}
+                />
+              )}
+              {hasCensoredDiff && (
+                <span
+                  className="text-[10px] shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  ({master.cnName})
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAddToTeam(master.id);
+              }}
+              className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+              style={
+                inTeam
+                  ? {
+                      background: "var(--accent-gold-bg)",
+                      color: "var(--accent-gold)",
+                      border: "1px solid var(--accent-gold-border)",
+                    }
+                  : teamDrawerOpen
+                  ? {
+                      background: "var(--accent-gold)",
+                      color: "var(--accent-gold-ink)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      color: "var(--text-secondary)",
+                      border: "1px solid var(--border-subtle)",
+                    }
+              }
+            >
+              {inTeam ? (
+                <CheckCircle2 className="w-3 h-3" />
+              ) : (
+                <Plus className="w-3 h-3" />
+              )}
+              {inTeam ? "在队" : "入队"}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-1 text-[11px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span
+                className="font-semibold"
+                style={{ color: "var(--text-primary)" }}
+              >
+                绊{servant.bondRank}
+                <span
+                  className="font-normal"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  /{servant.bondCap}
+                </span>
+              </span>
+              {npLv > 0 && (
+                <span
+                  style={npLvInlineStyle(npLv)}
+                  className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
+                >
+                  宝{npLv}
+                </span>
+              )}
+              {servant.bestOwned && (
+                <span style={{ color: "var(--text-muted)" }}>
+                  Lv.{servant.bestOwned.lv} · {servant.bestOwned.skillLv1}/
+                  {servant.bestOwned.skillLv2}/{servant.bestOwned.skillLv3}
+                </span>
+              )}
+            </div>
+            {servant.bondCategory === "active" && (
+              <span
+                className="font-semibold shrink-0"
+                style={{ color: "var(--text-primary)" }}
+              >
+                差 {servant.needCurrentCap.toLocaleString()}
+              </span>
+            )}
+          </div>
+
+          <div
+            className="w-full h-1.5 rounded-full overflow-hidden"
+            style={{ background: "var(--bg-control)" }}
+          >
+            <div
+              className="h-full"
+              style={{
+                width: `${Math.round(servant.rankProgress * 100)}%`,
+                background: progressColor,
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+            {servant.bondCategory === "max15" ? (
+              <span
+                className="font-medium"
+                style={{ color: "var(--accent-gold)" }}
+              >
+                15绊满绊 · 全队+25%
+              </span>
+            ) : servant.bondCategory === "capped" ? (
+              <span
+                className="font-medium"
+                style={{ color: "var(--status-danger)" }}
+              >
+                已满{servant.bondCap}绊上限 · 可梦火
+              </span>
+            ) : willOverflow ? (
+              <span
+                className="inline-flex items-center gap-0.5 font-medium"
+                style={{ color: "var(--status-warn)" }}
+                title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${plannedRuns} 次估算`}
+              >
+                <AlertTriangle className="w-3 h-3" />
+                将溢出 {wastedPoints.toLocaleString()}
+                {bondSourceTag && (
+                  <span className="text-[10px] opacity-75">({bondSourceTag})</span>
+                )}
+              </span>
+            ) : perRunBond > 0 ? (
+              <span
+                className="font-medium"
+                style={{ color: "var(--status-safe)" }}
+                title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）估算`}
+              >
+                安全 · 可蹭 {safeRuns} 次
+                {bondSourceTag && (
+                  <span className="ml-1 text-[10px] opacity-75">({bondSourceTag})</span>
+                )}
+              </span>
+            ) : null}
+
+            {showSeparateNextLv && (
+              <span
+                className="text-[10px]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                下级差 {servant.needNextLv.toLocaleString()}
+                {servant.nextLevelSqReward > 0 && (
+                  <span
+                    className="ml-0.5 font-medium"
+                    style={{ color: "var(--accent-gold)" }}
+                  >
+                    (+{servant.nextLevelSqReward}石)
+                  </span>
+                )}
+              </span>
+            )}
+
+            {nearHarvest && !showSeparateNextLv && (
+              <span
+                className="inline-flex items-center gap-0.5 font-medium text-[10px]"
+                style={{ color: "var(--accent-gold)" }}
+              >
+                <Sparkles className="w-3 h-3" />
+                快收菜 +{servant.nextLevelSqReward}石
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* NP Summary Strip (Card + Single/AOE/Support + Self Charge + NP Special Attack) */}
+      {npForms.length > 0 && (
+        <div className="pt-1 border-t chaldea-divider">
+          {renderNpPills(false)}
+        </div>
+      )}
+
+      {/* 20% Trait CE Strip */}
+      <div className="pt-1 border-t chaldea-divider">
+        {renderCeIcons("w-6 h-6")}
+      </div>
+
+      {/* Buff Tags */}
+      {showBuffTags && matchedBuffs.length > 0 && (
+        <div className="pt-1 border-t chaldea-divider">
+          {renderBuffBadges(5)}
+        </div>
+      )}
+    </div>
+  );
+};
