@@ -5,7 +5,7 @@ use crate::models::{
     NpFormSummary, NpSpecialTarget, ServantDetail, ServantFormProfile, ServantNpDetail,
     ServantPassiveDetail, ServantSkillDetail, SkillEffectScaling, StageTraitVariant,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Local;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -14,22 +14,94 @@ use std::path::PathBuf;
 const TRAIT_NAMES_JSON: &str = include_str!("../data/trait_names.json");
 const SVT_TRUE_NAMES_JSON: &str = include_str!("../data/svt_true_names.json");
 const QUESTS_CN_JSON: &str = include_str!("../data/quests_cn.json");
+const JP_NAMES_JSON: &str = include_str!("../data/jp_names.json");
 const ATLAS_CN_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_servant.json";
 const ATLAS_CN_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_equip.json";
 const ATLAS_CN_ITEMS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_item.json";
 const ATLAS_CN_COMMAND_CODES_URL: &str =
     "https://api.atlasacademy.io/export/CN/nice_command_code.json";
 const ATLAS_CN_ENUMS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_enums.json";
+const ATLAS_CN_WARS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_war.json";
+const ATLAS_CN_SHOPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_shop.json";
+const ATLAS_JP_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_servant.json";
+const ATLAS_JP_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_equip.json";
+/// FGO uses 2145888000 (2037-12-31) as a placeholder/disabled timestamp for inactive entries.
+const PLACEHOLDER_FUTURE_TS: i64 = 2_100_000_000;
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct JpNamesCatalog {
+    #[serde(default)]
+    servants: HashMap<String, String>,
+    #[serde(default)]
+    equips: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGift {
+    #[serde(default, rename = "type")]
+    gift_type: String,
+    #[serde(default)]
+    object_id: u64,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWarQuest {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    opened_at: i64,
+    #[serde(default)]
+    gifts: Vec<RawGift>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWarSpot {
+    #[serde(default)]
+    quests: Vec<RawWarQuest>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWar {
+    #[serde(default)]
+    spots: Vec<RawWarSpot>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShop {
+    #[serde(default)]
+    shop_type: String,
+    #[serde(default)]
+    purchase_type: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    opened_at: i64,
+    #[serde(default)]
+    target_ids: Vec<u64>,
+    #[serde(default)]
+    gifts: Vec<RawGift>,
+}
+
+#[derive(Debug, Clone)]
+struct CostumeOpenInfo {
+    opened_at: i64,
+    label: Option<String>,
+}
 
 fn cache_path(app_data_dir: &PathBuf) -> PathBuf {
-    app_data_dir.join("master_cn_v10.json")
+    app_data_dir.join("master_cn_v11.json")
 }
 
 pub fn save_master_json(app_data_dir: &PathBuf, data: &MasterData) -> Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
     let path = cache_path(app_data_dir);
     let tmp_path = app_data_dir.join(format!(
-        "master_cn_v10.{}.tmp",
+        "master_cn_v11.{}.tmp",
         std::process::id()
     ));
     let serialized = serde_json::to_string(data)?;
@@ -90,6 +162,155 @@ fn load_trait_names() -> HashMap<String, String> {
 
 fn load_true_names() -> HashMap<String, String> {
     serde_json::from_str(SVT_TRUE_NAMES_JSON).unwrap_or_default()
+}
+
+fn load_jp_names() -> JpNamesCatalog {
+    serde_json::from_str(JP_NAMES_JSON).unwrap_or_default()
+}
+
+fn extract_bracket_costume_label(shop_name: &str) -> Option<String> {
+    let start = shop_name.find('「')?;
+    let rest = &shop_name[start + '「'.len_utf8()..];
+    let end = rest.find('」')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+fn record_costume_open(
+    map: &mut HashMap<(u32, u32), CostumeOpenInfo>,
+    target_id: u64,
+    opened_at: i64,
+    label: Option<String>,
+) {
+    if target_id < 10_000_000 || opened_at <= 0 {
+        return;
+    }
+    let svt_id = (target_id / 100) as u32;
+    let costume_id = (target_id % 100) as u32;
+    let key = (svt_id, costume_id);
+    match map.get_mut(&key) {
+        Some(existing) => {
+            if opened_at < existing.opened_at {
+                existing.opened_at = opened_at;
+            }
+            if existing.label.is_none() && label.is_some() {
+                existing.label = label;
+            }
+        }
+        None => {
+            map.insert(key, CostumeOpenInfo { opened_at, label });
+        }
+    }
+}
+
+fn build_open_timestamp_maps(
+    wars_opt: Option<Vec<RawWar>>,
+    shops_opt: Option<Vec<RawShop>>,
+) -> (HashMap<u32, i64>, HashMap<(u32, u32), CostumeOpenInfo>) {
+    let mut quest_open_map: HashMap<u32, i64> = HashMap::new();
+    let mut costume_open_map: HashMap<(u32, u32), CostumeOpenInfo> = HashMap::new();
+
+    if let Some(wars) = wars_opt {
+        for w in wars {
+            for sp in w.spots {
+                for q in sp.quests {
+                    if q.id > 0 && q.opened_at > 0 {
+                        quest_open_map
+                            .entry(q.id)
+                            .and_modify(|prev| {
+                                if q.opened_at < *prev {
+                                    *prev = q.opened_at;
+                                }
+                            })
+                            .or_insert(q.opened_at);
+                    }
+                    for g in q.gifts {
+                        if g.gift_type == "costumeRelease" {
+                            record_costume_open(&mut costume_open_map, g.object_id, q.opened_at, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shops) = shops_opt {
+        for sh in shops {
+            let lbl = extract_bracket_costume_label(&sh.name);
+            if sh.purchase_type == "costumeRelease" || sh.shop_type == "svtCostume" {
+                for tid in &sh.target_ids {
+                    record_costume_open(&mut costume_open_map, *tid, sh.opened_at, lbl.clone());
+                }
+            }
+            for g in &sh.gifts {
+                if g.gift_type == "costumeRelease" {
+                    record_costume_open(&mut costume_open_map, g.object_id, sh.opened_at, lbl.clone());
+                }
+            }
+        }
+    }
+
+    (quest_open_map, costume_open_map)
+}
+
+fn resolve_costume_id(
+    svt_id: u32,
+    cid_str: &str,
+    costume_meta: Option<&serde_json::Map<String, Value>>,
+) -> Option<u32> {
+    if let Some(id) = costume_meta
+        .and_then(|m| m.get(cid_str))
+        .and_then(|c| c.get("id"))
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+    {
+        return Some(id as u32);
+    }
+    let cid_int = cid_str.parse::<u32>().ok()?;
+    if cid_int > 0 && cid_int < 100 {
+        return Some(cid_int);
+    }
+    if cid_int >= svt_id + 30 && (cid_int - svt_id) % 10 == 0 {
+        return Some(((cid_int - svt_id) / 10) + 8);
+    }
+    None
+}
+
+fn raw_has_costume_trait(raw: &Value) -> bool {
+    raw.get("traits")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter().any(|t| {
+                let tid = val_u32(t.get("id"));
+                let tn = val_str(t.get("name"));
+                tn == "hasCostume" || tid == 2780 || tid == 2690
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn classify_quest_availability(
+    cond_quest_id: u32,
+    quest_open_map: &HashMap<u32, i64>,
+    now_ts: i64,
+) -> (String, Option<i64>) {
+    if cond_quest_id > 0 {
+        if let Some(&opened_at) = quest_open_map.get(&cond_quest_id) {
+            if opened_at > now_ts {
+                let open_at = if opened_at < PLACEHOLDER_FUTURE_TS {
+                    Some(opened_at)
+                } else {
+                    None
+                };
+                return ("cn_upcoming".to_string(), open_at);
+            }
+        }
+    }
+    ("cn".to_string(), None)
 }
 
 fn val_u32(v: Option<&Value>) -> u32 {
@@ -527,108 +748,103 @@ fn extract_np_special_oc_values(func: &Value) -> Vec<u32> {
     oc_vals
 }
 
-fn parse_servant_nps(
-    raw: &Value,
+fn parse_single_np_detail(
+    np: &Value,
     trait_id_map: &HashMap<u32, String>,
     trait_names: &HashMap<String, String>,
-) -> (Vec<NpFormSummary>, Vec<ServantNpDetail>) {
-    let Some(nps) = raw.get("noblePhantasms").and_then(|v| v.as_array()) else {
-        return (vec![], vec![]);
-    };
+    availability: String,
+    cond_quest_id: u32,
+    open_at: Option<i64>,
+) -> ServantNpDetail {
+    let id = val_u32(np.get("id"));
+    let num = val_u32(np.get("num"));
+    let priority = val_u32(np.get("priority"));
+    let strength_status = val_u32(np.get("strengthStatus"));
+    let name = val_str(np.get("name"));
+    let ruby = val_str(np.get("ruby"));
+    let rank = val_str(np.get("rank"));
+    let np_type = val_str(np.get("type"));
+    let detail = val_str(np.get("detail"));
+    let card = normalize_card(np.get("card")).to_string();
+    let hits = np
+        .get("npDistribution")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len() as u32)
+        .unwrap_or(0);
 
-    let mut all_details: Vec<ServantNpDetail> = Vec::new();
-    let mut num_counts: HashMap<u32, usize> = HashMap::new();
-    for np in nps {
-        *num_counts.entry(val_u32(np.get("num"))).or_insert(0) += 1;
-    }
+    let mut target_type = "support".to_string();
+    let mut np_damage_values: Vec<u32> = Vec::new();
+    let mut special_oc_values: Vec<u32> = Vec::new();
+    let mut special_targets: Vec<NpSpecialTarget> = Vec::new();
+    let mut seen_targets: HashSet<(String, String)> = HashSet::new();
+    let mut oc_scalings: Vec<SkillEffectScaling> = Vec::new();
 
-    for np in nps {
-        let id = val_u32(np.get("id"));
-        let num = val_u32(np.get("num"));
-        let priority = val_u32(np.get("priority"));
-        let strength_status = val_u32(np.get("strengthStatus"));
-        let name = val_str(np.get("name"));
-        let ruby = val_str(np.get("ruby"));
-        let rank = val_str(np.get("rank"));
-        let np_type = val_str(np.get("type"));
-        let detail = val_str(np.get("detail"));
-        let card = normalize_card(np.get("card")).to_string();
-        let hits = np
-            .get("npDistribution")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len() as u32)
-            .unwrap_or(0);
-
-        let mut target_type = "support".to_string();
-        let mut np_damage_values: Vec<u32> = Vec::new();
-        let mut special_oc_values: Vec<u32> = Vec::new();
-        let mut special_targets: Vec<NpSpecialTarget> = Vec::new();
-        let mut seen_targets: HashSet<(String, String)> = HashSet::new();
-        let mut oc_scalings: Vec<SkillEffectScaling> = Vec::new();
-
-        if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
-            for f in fns {
-                let ft = val_str(f.get("funcType"));
-                if ft.starts_with("damageNp") {
-                    let tgt = val_str(f.get("funcTargetType"));
-                    target_type = match tgt.as_str() {
-                        "enemyAll" | "enemyFull" | "enemyAllIndiv" => "aoe".to_string(),
-                        _ => "single".to_string(),
-                    };
-                    if let Some(svals) = f.get("svals").and_then(|v| v.as_array()) {
-                        let vals: Vec<u32> = svals
-                            .iter()
-                            .take(5)
-                            .filter_map(|s| s.get("Value").and_then(|n| n.as_u64()).map(|n| n as u32))
-                            .collect();
-                        if !vals.is_empty() {
-                            np_damage_values = vals;
-                        }
-                    }
-                    let oc = extract_np_special_oc_values(f);
-                    if !oc.is_empty() {
-                        special_oc_values = oc;
+    if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
+        for f in fns {
+            let ft = val_str(f.get("funcType"));
+            if ft.starts_with("damageNp") {
+                let tgt = val_str(f.get("funcTargetType"));
+                target_type = match tgt.as_str() {
+                    "enemyAll" | "enemyFull" | "enemyAllIndiv" => "aoe".to_string(),
+                    _ => "single".to_string(),
+                };
+                if let Some(svals) = f.get("svals").and_then(|v| v.as_array()) {
+                    let vals: Vec<u32> = svals
+                        .iter()
+                        .take(5)
+                        .filter_map(|s| s.get("Value").and_then(|n| n.as_u64()).map(|n| n as u32))
+                        .collect();
+                    if !vals.is_empty() {
+                        np_damage_values = vals;
                     }
                 }
-                extract_func_special_targets(
-                    f,
-                    None,
-                    trait_id_map,
-                    trait_names,
-                    &mut special_targets,
-                    &mut seen_targets,
-                );
+                let oc = extract_np_special_oc_values(f);
+                if !oc.is_empty() {
+                    special_oc_values = oc;
+                }
             }
-            oc_scalings = extract_np_oc_scalings(fns, trait_names);
+            extract_func_special_targets(
+                f,
+                None,
+                trait_id_map,
+                trait_names,
+                &mut special_targets,
+                &mut seen_targets,
+            );
         }
-
-        let is_strengthened = strength_status >= 2 || detail.contains('▲');
-        let is_switchable = num >= 90;
-
-        all_details.push(ServantNpDetail {
-            id,
-            num,
-            priority,
-            is_strengthened,
-            is_switchable,
-            name,
-            ruby,
-            rank,
-            np_type,
-            card,
-            target_type,
-            hits,
-            detail,
-            special_targets,
-            np_damage_values,
-            special_oc_values,
-            oc_scalings,
-        });
+        oc_scalings = extract_np_oc_scalings(fns, trait_names);
     }
 
-    // Group by (card, target_type) to pick the best/latest upgraded NP per distinct form
+    let is_strengthened = strength_status >= 2 || detail.contains('▲');
+    let is_switchable = num >= 90;
+
+    ServantNpDetail {
+        id,
+        num,
+        priority,
+        is_strengthened,
+        is_switchable,
+        name,
+        ruby,
+        rank,
+        np_type,
+        card,
+        target_type,
+        hits,
+        detail,
+        special_targets,
+        np_damage_values,
+        special_oc_values,
+        oc_scalings,
+        availability,
+        cond_quest_id,
+        open_at,
+    }
+}
+
+fn select_best_np_forms(details: &[ServantNpDetail]) -> Vec<NpFormSummary> {
     let mut best_by_form: HashMap<(String, String), (usize, ServantNpDetail)> = HashMap::new();
-    for (idx, d) in all_details.iter().enumerate() {
+    for (idx, d) in details.iter().enumerate() {
         let key = (d.card.clone(), d.target_type.clone());
         let dmg_score = d.np_damage_values.first().copied().unwrap_or(0);
         match best_by_form.get(&key) {
@@ -654,10 +870,9 @@ fn parse_servant_nps(
     }
 
     let mut chosen: Vec<(usize, ServantNpDetail)> = best_by_form.into_values().collect();
-    // Primary (num == 1, non-switchable) first, then switchable forms in original order
     chosen.sort_by_key(|(idx, d)| (if d.is_switchable { 1 } else { 0 }, *idx));
 
-    let np_forms: Vec<NpFormSummary> = chosen
+    chosen
         .into_iter()
         .enumerate()
         .map(|(i, (_, d))| NpFormSummary {
@@ -671,9 +886,63 @@ fn parse_servant_nps(
             np_damage_values: d.np_damage_values,
             special_oc_values: d.special_oc_values,
         })
-        .collect();
+        .collect()
+}
 
-    // Sort detail list: primary latest first, then switchable latest, then older pre-upgrade versions
+fn parse_servant_nps_with_availability(
+    raw: &Value,
+    trait_id_map: &HashMap<u32, String>,
+    trait_names: &HashMap<String, String>,
+    quest_open_map: &HashMap<u32, i64>,
+    now_ts: i64,
+    forced_availability: Option<&str>,
+) -> (Vec<NpFormSummary>, Vec<ServantNpDetail>, bool) {
+    let Some(nps) = raw.get("noblePhantasms").and_then(|v| v.as_array()) else {
+        return (vec![], vec![], false);
+    };
+
+    let mut all_details: Vec<ServantNpDetail> = Vec::new();
+    let mut has_upcoming = false;
+
+    for np in nps {
+        let cond_quest_id = val_u32(np.get("condQuestId"));
+        let (availability, open_at) = if let Some(forced) = forced_availability {
+            (forced.to_string(), None)
+        } else {
+            let (av, oa) = classify_quest_availability(cond_quest_id, quest_open_map, now_ts);
+            if av == "cn_upcoming" {
+                has_upcoming = true;
+            }
+            (av, oa)
+        };
+        all_details.push(parse_single_np_detail(
+            np,
+            trait_id_map,
+            trait_names,
+            availability,
+            cond_quest_id,
+            open_at,
+        ));
+    }
+
+    // For CN current active forms, exclude cn_upcoming NPs (unless ALL NPs are upcoming)
+    let active_pool: Vec<ServantNpDetail> = if forced_availability.is_none() {
+        let open_only: Vec<ServantNpDetail> = all_details
+            .iter()
+            .filter(|d| d.availability == "cn")
+            .cloned()
+            .collect();
+        if open_only.is_empty() {
+            all_details.clone()
+        } else {
+            open_only
+        }
+    } else {
+        all_details.clone()
+    };
+
+    let np_forms = select_best_np_forms(&active_pool);
+
     all_details.sort_by(|a, b| {
         (if a.is_switchable { 1 } else { 0 })
             .cmp(&(if b.is_switchable { 1 } else { 0 }))
@@ -682,17 +951,35 @@ fn parse_servant_nps(
             .then(b.id.cmp(&a.id))
     });
 
-    (np_forms, all_details)
+    (np_forms, all_details, has_upcoming)
+}
+
+#[cfg(test)]
+fn parse_servant_nps(
+    raw: &Value,
+    trait_id_map: &HashMap<u32, String>,
+    trait_names: &HashMap<String, String>,
+) -> (Vec<NpFormSummary>, Vec<ServantNpDetail>) {
+    let empty = HashMap::new();
+    let (forms, details, _) =
+        parse_servant_nps_with_availability(raw, trait_id_map, trait_names, &empty, 0, Some("cn"));
+    (forms, details)
 }
 
 fn map_target(raw_target: &str) -> &'static str {
     match raw_target {
         "self" => "self",
-        "ptAll" | "ptFull" | "ptAllIndiv" => "pt_all",
-        "ptOne" | "ptOneOther" | "ptOneHpLowestValue" | "ptOneHpLowestRate" => "pt_one",
+        "ptAll" | "ptFull" | "ptAllIndiv" | "ptAllNoRes" | "ptFullNoRes" => "pt_all",
+        "ptOne"
+        | "ptOneOther"
+        | "ptOneHpLowestValue"
+        | "ptOneHpLowestRate"
+        | "ptselectOneSub"
+        | "ptOneAnotherRandom" => "pt_one",
         "ptOther" | "ptOtherFull" => "pt_other",
-        "enemyAll" | "enemyFull" | "enemyAllIndiv" => "enemy_all",
+        "enemyAll" | "enemyFull" | "enemyAllIndiv" | "enemyAllNoRes" => "enemy_all",
         "enemy" | "enemyOne" | "enemyRandom" => "enemy_one",
+        "field" => "field",
         _ => "self",
     }
 }
@@ -1174,7 +1461,8 @@ fn parse_equip(equip: &Value) -> Option<MasterEquip> {
                             "pt_all"
                         };
                         let support_invalid = apply_support_svt == Some(0)
-                            || det.contains("作为助战时无效");
+                            || det.contains("作为助战时无效")
+                            || det.contains("サポート時は無効");
 
                         if normal_rate > 0.0 || follower_rate > 0.0 || flat_val > 0 {
                             effect_set.insert("bond_up".to_string());
@@ -1196,7 +1484,12 @@ fn parse_equip(equip: &Value) -> Option<MasterEquip> {
                             if acc.trigger_trait_groups.is_empty() && !groups.is_empty() {
                                 acc.trigger_trait_groups = groups;
                             }
-                            if ev_lim && (det.contains("主线关卡") || det.contains("团体战")) {
+                            if ev_lim
+                                && (det.contains("主线关卡")
+                                    || det.contains("团体战")
+                                    || det.contains("メインクエスト")
+                                    || det.contains("レイド"))
+                            {
                                 acc.quest_scope = "event_main_or_raid".to_string();
                             } else if acc.quest_scope.is_empty() {
                                 acc.quest_scope = "any".to_string();
@@ -1309,7 +1602,7 @@ fn parse_equip(equip: &Value) -> Option<MasterEquip> {
     if main_detail.contains("必中") {
         effect_set.insert("sure_hit".to_string());
     }
-    if main_detail.contains("无敌贯通") {
+    if main_detail.contains("无敌贯通") || main_detail.contains("無敵貫通") {
         effect_set.insert("invul_pierce".to_string());
     }
     if main_detail.contains("特攻") {
@@ -1429,6 +1722,7 @@ fn parse_equip(equip: &Value) -> Option<MasterEquip> {
         trigger_trait_groups: best_groups,
         effect_tags,
         initial_np,
+        server_status: "cn".to_string(),
     })
 }
 
@@ -1490,67 +1784,1585 @@ fn classify_item_category(id: u32, item_type: &str, background: &str) -> Option<
     None
 }
 
-pub async fn fetch_and_build_cn_master(
-    _app_data_dir: &PathBuf,
-) -> Result<(MasterData, Vec<ServantDetail>)> {
-    let client = reqwest::Client::builder()
-        .user_agent("FGOBondTool/0.7")
-        .timeout(std::time::Duration::from_secs(90))
-        .build()?;
+fn extract_skill_self_np(sk: &Value) -> u32 {
+    let mut max_np: u32 = 0;
+    if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+        for f in fns {
+            if val_str(f.get("funcType")) == "gainNp" {
+                let tgt = val_str(f.get("funcTargetType"));
+                if matches!(
+                    tgt.as_str(),
+                    "self" | "ptAll" | "ptFull" | "ptAllIndiv" | "ptOne"
+                ) {
+                    let sv = extract_sval_value(f);
+                    if sv > 0 {
+                        let np = ((sv as f64) / 100.0).round() as u32;
+                        if np > max_np {
+                            max_np = np;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    max_np
+}
 
-    let svt_fut = async {
-        client
-            .get(ATLAS_CN_SERVANTS_URL)
-            .send()
-            .await
-            .context("拉取国服从者数据失败")?
-            .json::<Vec<Value>>()
-            .await
-            .context("解析国服从者 JSON 失败")
-    };
-    let equip_fut = async {
-        client
-            .get(ATLAS_CN_EQUIPS_URL)
-            .send()
-            .await
-            .context("拉取国服礼装数据失败")?
-            .json::<Vec<Value>>()
-            .await
-            .context("解析国服礼装 JSON 失败")
-    };
-    let item_fut = async {
-        client
-            .get(ATLAS_CN_ITEMS_URL)
-            .send()
-            .await
-            .context("拉取国服道具数据失败")?
-            .json::<Vec<Value>>()
-            .await
-            .context("解析国服道具 JSON 失败")
-    };
-    let cc_fut = async {
-        client
-            .get(ATLAS_CN_COMMAND_CODES_URL)
-            .send()
-            .await
-            .context("拉取国服指令纹章数据失败")?
-            .json::<Vec<Value>>()
-            .await
-            .context("解析国服指令纹章 JSON 失败")
-    };
-    let enums_fut = async {
-        match client.get(ATLAS_CN_ENUMS_URL).send().await {
-            Ok(resp) => resp.json::<Value>().await.ok(),
-            Err(_) => None,
+fn compute_traits_and_stages(
+    id: u32,
+    raw: &Value,
+    extra_raw_for_costumes: Option<&Value>,
+    allowed_costume_keys: Option<&HashSet<String>>,
+    include_has_costume: bool,
+    costume_labels: &HashMap<String, String>,
+) -> (Vec<String>, Vec<StageTraitVariant>) {
+    let mut base_trait_set: HashSet<String> = HashSet::new();
+    base_trait_set.insert(format!("svt:{}", id));
+    if let Some(tarr) = raw.get("traits").and_then(|v| v.as_array()) {
+        for t in tarr {
+            let tn = val_str(t.get("name"));
+            if !tn.is_empty() && tn != "unknown" {
+                base_trait_set.insert(tn);
+            }
+        }
+    }
+    if include_has_costume {
+        base_trait_set.insert("hasCostume".to_string());
+    } else {
+        base_trait_set.remove("hasCostume");
+    }
+
+    let mut base_vec: Vec<String> = base_trait_set.iter().cloned().collect();
+    base_vec.sort();
+
+    let mut trait_set: HashSet<String> = base_trait_set.clone();
+    let mut stage_traits: Vec<StageTraitVariant> = Vec::new();
+    let mut has_diff = false;
+    let mut asc_sets: Vec<(&str, Vec<String>)> = Vec::new();
+
+    if let Some(asc_add) = raw.get("ascensionAdd").and_then(|v| v.get("individuality")) {
+        let asc_obj = asc_add.get("ascension").and_then(|v| v.as_object());
+        for (k, lbl) in [("0", "初始"), ("1", "一破"), ("2", "二破"), ("3", "三破")] {
+            let ov: Vec<String> = asc_obj
+                .and_then(|o| o.get(k))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let mut s: HashSet<String> = HashSet::new();
+                    s.insert(format!("svt:{}", id));
+                    for t in arr {
+                        let tn = val_str(t.get("name"));
+                        if !tn.is_empty() && tn != "unknown" {
+                            s.insert(tn);
+                        }
+                    }
+                    if include_has_costume {
+                        s.insert("hasCostume".to_string());
+                    } else {
+                        s.remove("hasCostume");
+                    }
+                    let mut v: Vec<String> = s.into_iter().collect();
+                    v.sort();
+                    v
+                })
+                .unwrap_or_default();
+
+            if ov.len() > 2 {
+                for tn in &ov {
+                    trait_set.insert(tn.clone());
+                }
+                if ov != base_vec {
+                    has_diff = true;
+                }
+                asc_sets.push((lbl, ov));
+            } else {
+                asc_sets.push((lbl, base_vec.clone()));
+            }
+        }
+    }
+
+    let mut costume_variants: Vec<(String, Vec<String>)> = Vec::new();
+    let mut seen_costume_cids: HashSet<String> = HashSet::new();
+    let collect_costume_variants = |src: &Value,
+                                    seen_cids: &mut HashSet<String>,
+                                    trait_set: &mut HashSet<String>,
+                                    has_diff: &mut bool,
+                                    costume_variants: &mut Vec<(String, Vec<String>)>| {
+        let costume_meta = src
+            .get("profile")
+            .and_then(|p| p.get("costume"))
+            .and_then(|c| c.as_object());
+        if let Some(c_obj) = src
+            .get("ascensionAdd")
+            .and_then(|v| v.get("individuality"))
+            .and_then(|v| v.get("costume"))
+            .and_then(|v| v.as_object())
+        {
+            let mut cids: Vec<&String> = c_obj.keys().collect();
+            cids.sort();
+            for cid in cids {
+                if let Some(allowed) = allowed_costume_keys {
+                    if !allowed.contains(cid) {
+                        continue;
+                    }
+                }
+                if !seen_cids.insert(cid.clone()) {
+                    continue;
+                }
+                if let Some(items_arr) = c_obj.get(cid).and_then(|v| v.as_array()) {
+                    if items_arr.is_empty() {
+                        continue;
+                    }
+                    let mut s: HashSet<String> = HashSet::new();
+                    s.insert(format!("svt:{}", id));
+                    for t in items_arr {
+                        let tn = val_str(t.get("name"));
+                        if !tn.is_empty() && tn != "unknown" {
+                            s.insert(tn.clone());
+                            if tn != "hasCostume" || include_has_costume {
+                                trait_set.insert(tn);
+                            }
+                        }
+                    }
+                    if include_has_costume {
+                        s.insert("hasCostume".to_string());
+                    } else {
+                        s.remove("hasCostume");
+                    }
+                    let mut v: Vec<String> = s.into_iter().collect();
+                    v.sort();
+                    if v != base_vec {
+                        *has_diff = true;
+                    }
+                    let cname = costume_labels
+                        .get(cid)
+                        .cloned()
+                        .or_else(|| {
+                            costume_meta
+                                .and_then(|m| m.get(cid))
+                                .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
+                                .and_then(|n| n.as_str())
+                                .map(|s| format!("灵衣·{}", s))
+                        })
+                        .unwrap_or_else(|| "灵衣".to_string());
+                    costume_variants.push((cname, v));
+                }
+            }
         }
     };
 
-    let (svt_res, equip_res, item_res, cc_res, enums_opt) =
-        tokio::join!(svt_fut, equip_fut, item_fut, cc_fut, enums_fut);
-    let (svt_resp, equip_resp, item_resp, cc_resp) =
-        (svt_res?, equip_res?, item_res?, cc_res?);
+    collect_costume_variants(
+        raw,
+        &mut seen_costume_cids,
+        &mut trait_set,
+        &mut has_diff,
+        &mut costume_variants,
+    );
+    if let Some(extra) = extra_raw_for_costumes {
+        collect_costume_variants(
+            extra,
+            &mut seen_costume_cids,
+            &mut trait_set,
+            &mut has_diff,
+            &mut costume_variants,
+        );
+    }
 
+    if !include_has_costume {
+        trait_set.remove("hasCostume");
+    }
+
+    if has_diff {
+        if asc_sets.is_empty() {
+            asc_sets.push(("默认", base_vec));
+        }
+        for (lbl, tvec) in asc_sets {
+            if let Some(existing) = stage_traits.iter_mut().find(|x| x.traits == tvec) {
+                existing.label = format!("{}/{}", existing.label, lbl);
+            } else {
+                stage_traits.push(StageTraitVariant {
+                    label: lbl.to_string(),
+                    traits: tvec,
+                });
+            }
+        }
+        for (clbl, tvec) in costume_variants {
+            if let Some(existing) = stage_traits.iter_mut().find(|x| x.traits == tvec) {
+                existing.label = format!("{}/{}", existing.label, clbl);
+            } else {
+                stage_traits.push(StageTraitVariant {
+                    label: clbl,
+                    traits: tvec,
+                });
+            }
+        }
+    }
+
+    let mut traits: Vec<String> = trait_set.into_iter().collect();
+    traits.sort();
+    (traits, stage_traits)
+}
+
+struct SkillSummaryResult {
+    buff_tags: Vec<BuffTag>,
+    seen_buffs: HashSet<String>,
+    bond_aura_bonus: f64,
+    skill_special_targets: Vec<NpSpecialTarget>,
+    self_np_charge: u32,
+    conditional_self_np_charge: u32,
+    conditional_slot_hints: Vec<String>,
+}
+
+fn compute_skill_summary(
+    skills: &[&Value],
+    trait_id_map: &HashMap<u32, String>,
+    trait_names: &HashMap<String, String>,
+) -> SkillSummaryResult {
+    let mut latest_skills: HashMap<u32, &Value> = HashMap::new();
+    for sk in skills {
+        let num = val_u32(sk.get("num"));
+        if num == 0 {
+            continue;
+        }
+        let prio = val_u32(sk.get("priority"));
+        let sid = val_u32(sk.get("id"));
+        match latest_skills.get(&num) {
+            Some(prev) => {
+                let pp = val_u32(prev.get("priority"));
+                let pid = val_u32(prev.get("id"));
+                if prio > pp || (prio == pp && sid > pid) {
+                    latest_skills.insert(num, sk);
+                }
+            }
+            None => {
+                latest_skills.insert(num, sk);
+            }
+        }
+    }
+
+    let mut buff_tags: Vec<BuffTag> = Vec::new();
+    let mut seen_buffs: HashSet<String> = HashSet::new();
+    let mut bond_aura_bonus = 0.0_f64;
+    let mut skill_special_targets: Vec<NpSpecialTarget> = Vec::new();
+    let mut seen_skill_sp: HashSet<(String, String)> = HashSet::new();
+    let mut self_np_charge: u32 = 0;
+    let mut conditional_self_np_charge: u32 = 0;
+    let mut conditional_slot_hints: Vec<String> = Vec::new();
+
+    for num in [1u32, 2, 3] {
+        let mut slot_latest_np: u32 = 0;
+        if let Some(sk) = latest_skills.get(&num) {
+            let sname = val_str(sk.get("name"));
+            if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+                bond_aura_bonus += parse_functions_into_buffs(
+                    fns,
+                    "skill",
+                    Some(num),
+                    &sname,
+                    trait_names,
+                    &mut buff_tags,
+                    &mut seen_buffs,
+                );
+                for f in fns {
+                    extract_func_special_targets(
+                        f,
+                        Some("skill_buff"),
+                        trait_id_map,
+                        trait_names,
+                        &mut skill_special_targets,
+                        &mut seen_skill_sp,
+                    );
+                }
+                slot_latest_np = extract_skill_self_np(sk);
+            }
+        }
+        // Check alternate/stage-specific skill variants in the same slot (e.g. Melusine S3 1~2破 100% charge)
+        let mut slot_branch_max_np = slot_latest_np;
+        let mut slot_branch_name = String::new();
+        for sk in skills {
+            if val_u32(sk.get("num")) != num {
+                continue;
+            }
+            let np = extract_skill_self_np(sk);
+            if np > slot_branch_max_np {
+                slot_branch_max_np = np;
+                slot_branch_name = val_str(sk.get("name"));
+            }
+        }
+        self_np_charge = self_np_charge.saturating_add(slot_latest_np);
+        conditional_self_np_charge = conditional_self_np_charge.saturating_add(slot_branch_max_np);
+        if slot_branch_max_np > slot_latest_np {
+            conditional_slot_hints.push(format!(
+                "技能{}({})分支 {}%",
+                num, slot_branch_name, slot_branch_max_np
+            ));
+        }
+    }
+
+    SkillSummaryResult {
+        buff_tags,
+        seen_buffs,
+        bond_aura_bonus,
+        skill_special_targets,
+        self_np_charge,
+        conditional_self_np_charge,
+        conditional_slot_hints,
+    }
+}
+
+struct BuildContext<'a> {
+    now_ts: i64,
+    true_names: &'a HashMap<String, String>,
+    jp_names: &'a JpNamesCatalog,
+    trait_names: &'a HashMap<String, String>,
+    trait_id_map: &'a HashMap<u32, String>,
+    quest_open_map: &'a HashMap<u32, i64>,
+    costume_open_map: &'a HashMap<(u32, u32), CostumeOpenInfo>,
+    equip_by_id: &'a HashMap<u32, &'a Value>,
+    parsed_equip_by_id: &'a HashMap<u32, MasterEquip>,
+    jp_equip_by_id: &'a HashMap<u32, &'a Value>,
+    jp_parsed_equip_by_id: &'a HashMap<u32, MasterEquip>,
+    transform_raw_map: &'a HashMap<u32, &'a Value>,
+}
+
+fn build_single_servant(
+    raw: &Value,
+    jp_raw_opt: Option<&Value>,
+    is_jp_only_servant: bool,
+    ctx: &BuildContext<'_>,
+    valentine_owner: &mut HashMap<u32, u32>,
+    event_bonus_map: &mut HashMap<u32, (String, HashMap<u32, (f64, bool)>)>,
+) -> (MasterServant, ServantDetail) {
+    let id = val_u32(raw.get("id"));
+    let collection_no = val_u32(raw.get("collectionNo"));
+    let cn_name = val_str(raw.get("name"));
+    let name = if is_jp_only_servant {
+        ctx.jp_names
+            .servants
+            .get(&id.to_string())
+            .cloned()
+            .or_else(|| ctx.true_names.get(&id.to_string()).cloned())
+            .unwrap_or_else(|| cn_name.clone())
+    } else {
+        ctx.true_names
+            .get(&id.to_string())
+            .cloned()
+            .unwrap_or_else(|| cn_name.clone())
+    };
+    let class_name = val_str(raw.get("className"));
+    let rarity = val_u32(raw.get("rarity"));
+    let cost = val_u32(raw.get("cost"));
+    let atk_base = val_u32(raw.get("atkBase"));
+    let atk_max = val_u32(raw.get("atkMax"));
+    let hp_base = val_u32(raw.get("hpBase"));
+    let hp_max = val_u32(raw.get("hpMax"));
+    let attribute = val_str(raw.get("attribute"));
+    let gender = val_str(raw.get("gender"));
+    let star_absorb = val_u32(raw.get("starAbsorb"));
+    let star_gen = val_u32(raw.get("starGen"));
+    let instant_death_chance = val_u32(raw.get("instantDeathChance"));
+    let cards: Vec<String> = raw
+        .get("cards")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|c| normalize_card(Some(c)).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let atk_growth: Vec<u32> = raw
+        .get("atkGrowth")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
+        .unwrap_or_default();
+    let hp_growth: Vec<u32> = raw
+        .get("hpGrowth")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
+        .unwrap_or_default();
+    let atk_lv90 = atk_growth.get(89).copied().unwrap_or(atk_max);
+    let hp_lv90 = hp_growth.get(89).copied().unwrap_or(hp_max);
+    let atk_lv100 = atk_growth.get(99).copied().unwrap_or(atk_lv90);
+    let hp_lv100 = hp_growth.get(99).copied().unwrap_or(hp_lv90);
+    let atk_lv120 = atk_growth.get(119).copied().unwrap_or(atk_lv100);
+    let hp_lv120 = hp_growth.get(119).copied().unwrap_or(hp_lv100);
+
+    let mut hits: HashMap<String, u32> = HashMap::new();
+    if let Some(hd) = raw.get("hitsDistribution").and_then(|v| v.as_object()) {
+        for (k, arr) in hd {
+            let cname = match k.as_str() {
+                "1" | "arts" => "arts",
+                "2" | "buster" => "buster",
+                "3" | "quick" => "quick",
+                "4" | "extra" => "extra",
+                _ => continue,
+            };
+            let cnt = arr.as_array().map(|a| a.len() as u32).unwrap_or(0);
+            hits.insert(cname.to_string(), cnt);
+        }
+    }
+
+    let mut np_rate: HashMap<String, f64> = HashMap::new();
+    if let Some(first_np) = raw
+        .get("noblePhantasms")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+    {
+        if let Some(ng) = first_np.get("npGain").and_then(|v| v.as_object()) {
+            for (k, arr) in ng {
+                let key_norm = if k == "defence" { "def" } else { k.as_str() };
+                if let Some(v0) = arr
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_f64())
+                {
+                    np_rate.insert(key_norm.to_string(), v0 / 100.0);
+                }
+            }
+        }
+    }
+
+    let illustrator = raw
+        .get("profile")
+        .and_then(|p| p.get("illustrator"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cv = raw
+        .get("profile")
+        .and_then(|p| p.get("cv"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let default_avail = if is_jp_only_servant { "jp_only" } else { "cn" };
+    let mut has_upcoming_cn_content = false;
+    let mut has_jp_upgrade = false;
+    let mut upcoming_costume_open_at: Option<i64> = None;
+
+    // --- Costume classification ---
+    let raw_has_hc = raw_has_costume_trait(raw);
+    let cmeta = raw
+        .get("profile")
+        .and_then(|p| p.get("costume"))
+        .and_then(|c| c.as_object());
+    let jp_cmeta = jp_raw_opt
+        .and_then(|j| j.get("profile"))
+        .and_then(|p| p.get("costume"))
+        .and_then(|c| c.as_object());
+
+    // Collect all costume keys declared on primary raw (charaGraph.costume, profile.costume, ascensionAdd.costume)
+    let mut all_primary_costume_keys: Vec<String> = Vec::new();
+    let mut primary_costume_key_set: HashSet<String> = HashSet::new();
+    let mut push_ckey = |k: &String| {
+        if primary_costume_key_set.insert(k.clone()) {
+            all_primary_costume_keys.push(k.clone());
+        }
+    };
+    if let Some(costumes) = raw
+        .get("extraAssets")
+        .and_then(|ea| ea.get("charaGraph"))
+        .and_then(|cg| cg.get("costume"))
+        .and_then(|v| v.as_object())
+    {
+        let mut keys: Vec<&String> = costumes.keys().collect();
+        keys.sort();
+        for k in keys {
+            push_ckey(k);
+        }
+    }
+    if let Some(m) = cmeta {
+        let mut keys: Vec<&String> = m.keys().collect();
+        keys.sort();
+        for k in keys {
+            push_ckey(k);
+        }
+    }
+    if let Some(c_obj) = raw
+        .get("ascensionAdd")
+        .and_then(|v| v.get("individuality"))
+        .and_then(|v| v.get("costume"))
+        .and_then(|v| v.as_object())
+    {
+        let mut keys: Vec<&String> = c_obj.keys().collect();
+        keys.sort();
+        for k in keys {
+            push_ckey(k);
+        }
+    }
+
+    let mut costume_status: HashMap<String, (String, Option<i64>)> = HashMap::new();
+    let mut costume_labels: HashMap<String, String> = HashMap::new();
+    let mut cn_open_costume_keys: HashSet<String> = HashSet::new();
+
+    for cid in &all_primary_costume_keys {
+        let cid_num = resolve_costume_id(id, cid, cmeta);
+        let open_info = cid_num.and_then(|cn| ctx.costume_open_map.get(&(id, cn)));
+        let label = cmeta
+            .and_then(|m| m.get(cid))
+            .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("灵衣·{}", s))
+            .or_else(|| {
+                open_info
+                    .and_then(|info| info.label.as_ref())
+                    .map(|s| format!("灵衣·{}", s))
+            })
+            .or_else(|| {
+                jp_cmeta
+                    .and_then(|m| m.get(cid))
+                    .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("灵衣·{}", s))
+            })
+            .unwrap_or_else(|| "灵衣".to_string());
+        costume_labels.insert(cid.clone(), label);
+
+        if is_jp_only_servant {
+            costume_status.insert(cid.clone(), ("jp_only".to_string(), None));
+            cn_open_costume_keys.insert(cid.clone());
+            continue;
+        }
+
+        // Determine CN costume openedAt from: profile.costume.openedAt -> profile.costume.condQuestId -> nice_shop/nice_war map
+        let direct_opened = cmeta
+            .and_then(|m| m.get(cid))
+            .and_then(|c| c.get("openedAt"))
+            .and_then(|v| v.as_i64())
+            .filter(|&t| t > 0);
+        let quest_opened = cmeta
+            .and_then(|m| m.get(cid))
+            .and_then(|c| c.get("condQuestId"))
+            .and_then(|v| v.as_u64())
+            .filter(|&q| q > 0)
+            .and_then(|q| ctx.quest_open_map.get(&(q as u32)).copied());
+        let map_opened = open_info.map(|info| info.opened_at);
+        let ts_opt = direct_opened.or(quest_opened).or(map_opened);
+
+        let (av, open_at) = match ts_opt {
+            Some(ts) if ts > ctx.now_ts => {
+                let oa = if ts < PLACEHOLDER_FUTURE_TS {
+                    Some(ts)
+                } else {
+                    None
+                };
+                has_upcoming_cn_content = true;
+                if let Some(t) = oa {
+                    upcoming_costume_open_at = Some(match upcoming_costume_open_at {
+                        Some(prev) => prev.min(t),
+                        None => t,
+                    });
+                }
+                ("cn_upcoming".to_string(), oa)
+            }
+            Some(_) => ("cn".to_string(), None),
+            None => {
+                if !raw_has_hc {
+                    // Preloaded asset in CN (e.g. Olga Marie 4000100 costume 4000130) without hasCostume trait in CN!
+                    has_upcoming_cn_content = true;
+                    ("cn_upcoming".to_string(), None)
+                } else {
+                    ("cn".to_string(), None)
+                }
+            }
+        };
+
+        if av == "cn" {
+            cn_open_costume_keys.insert(cid.clone());
+        }
+        costume_status.insert(cid.clone(), (av, open_at));
+    }
+
+    // Build chara_graphs (ascension + CN/upcoming costumes + JP-only extra costumes)
+    let mut chara_graphs: Vec<CharaGraphEntry> = Vec::new();
+    let mut added_costume_graphs: HashSet<String> = HashSet::new();
+    if let Some(cg) = raw.get("extraAssets").and_then(|ea| ea.get("charaGraph")) {
+        if let Some(asc) = cg.get("ascension").and_then(|v| v.as_object()) {
+            for (st, lbl) in [("1", "初始"), ("2", "一破"), ("3", "三破"), ("4", "满破")] {
+                if let Some(url) = asc.get(st).and_then(|x| x.as_str()) {
+                    if !url.is_empty() {
+                        chara_graphs.push(CharaGraphEntry {
+                            stage: st.to_string(),
+                            label: lbl.to_string(),
+                            url: url.to_string(),
+                            availability: default_avail.to_string(),
+                            open_at: None,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(costumes) = cg.get("costume").and_then(|v| v.as_object()) {
+            let mut cids: Vec<&String> = costumes.keys().collect();
+            cids.sort();
+            for cid in cids {
+                if let Some(url) = costumes.get(cid).and_then(|x| x.as_str()) {
+                    if !url.is_empty() {
+                        let (av, oa) = costume_status
+                            .get(cid)
+                            .cloned()
+                            .unwrap_or_else(|| (default_avail.to_string(), None));
+                        let lbl = costume_labels
+                            .get(cid)
+                            .cloned()
+                            .unwrap_or_else(|| "灵衣".to_string());
+                        chara_graphs.push(CharaGraphEntry {
+                            stage: format!("costume:{}", cid),
+                            label: lbl,
+                            url: url.to_string(),
+                            availability: av,
+                            open_at: oa,
+                        });
+                        added_costume_graphs.insert(cid.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge JP-only extra costumes on CN servants
+    let mut has_jp_only_costume = false;
+    if !is_jp_only_servant {
+        if let Some(jp_raw) = jp_raw_opt {
+            if let Some(jp_costumes) = jp_raw
+                .get("extraAssets")
+                .and_then(|ea| ea.get("charaGraph"))
+                .and_then(|cg| cg.get("costume"))
+                .and_then(|v| v.as_object())
+            {
+                let mut jp_cids: Vec<&String> = jp_costumes.keys().collect();
+                jp_cids.sort();
+                for cid in jp_cids {
+                    if primary_costume_key_set.contains(cid) || added_costume_graphs.contains(cid) {
+                        continue;
+                    }
+                    if let Some(url) = jp_costumes.get(cid).and_then(|x| x.as_str()) {
+                        if !url.is_empty() {
+                            let lbl = jp_cmeta
+                                .and_then(|m| m.get(cid))
+                                .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
+                                .and_then(|n| n.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("灵衣·{}", s))
+                                .unwrap_or_else(|| "灵衣".to_string());
+                            costume_labels.entry(cid.clone()).or_insert_with(|| lbl.clone());
+                            chara_graphs.push(CharaGraphEntry {
+                                stage: format!("costume:{}", cid),
+                                label: lbl,
+                                url: url.to_string(),
+                                availability: "jp_only".to_string(),
+                                open_at: None,
+                            });
+                            added_costume_graphs.insert(cid.clone());
+                            has_jp_only_costume = true;
+                            has_jp_upgrade = true;
+                        }
+                    }
+                }
+            }
+            if let Some(jp_c_obj) = jp_raw
+                .get("ascensionAdd")
+                .and_then(|v| v.get("individuality"))
+                .and_then(|v| v.get("costume"))
+                .and_then(|v| v.as_object())
+            {
+                for cid in jp_c_obj.keys() {
+                    if !primary_costume_key_set.contains(cid) {
+                        has_jp_only_costume = true;
+                        has_jp_upgrade = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(veq) = raw.get("valentineEquip").and_then(|v| v.as_array()) {
+        for x in veq {
+            let ce_id = val_u32(Some(x));
+            if ce_id > 0 {
+                valentine_owner.entry(ce_id).or_insert(id);
+            }
+        }
+    }
+
+    // Extract event-specific servant bond bonuses from extraPassive (CN servants only)
+    if !is_jp_only_servant {
+        if let Some(eps) = raw.get("extraPassive").and_then(|v| v.as_array()) {
+            for ep in eps {
+                let ep_name = val_str(ep.get("name"));
+                let det = val_str(ep.get("detail"));
+                if det.contains("梦火") || ep_name == "梦火的引导" {
+                    continue;
+                }
+                let event_id = ep
+                    .get("extraPassive")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("eventId"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as u32;
+                if event_id == 0 {
+                    continue;
+                }
+                let mut best_bonus = 0.0_f64;
+                let mut is_party_aura = false;
+                if let Some(fns) = ep.get("functions").and_then(|v| v.as_array()) {
+                    for f in fns {
+                        if val_str(f.get("funcType")) != "servantFriendshipUp" {
+                            continue;
+                        }
+                        let rate = f
+                            .get("svals")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|x| x.get("RateCount"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.0);
+                        if rate > 0.0 {
+                            let ratio = rate / 1000.0;
+                            let t = val_str(f.get("funcTargetType"));
+                            let party =
+                                t == "ptAll" || t == "ptFull" || t == "ptAllIndiv";
+                            if ratio > best_bonus {
+                                best_bonus = ratio;
+                                is_party_aura = party;
+                            }
+                        }
+                    }
+                }
+                if best_bonus > 0.0 {
+                    let ev_name = extract_event_title_from_detail(&det)
+                        .unwrap_or_else(|| format!("活动 #{}", event_id));
+                    let entry = event_bonus_map
+                        .entry(event_id)
+                        .or_insert_with(|| (ev_name, HashMap::new()));
+                    let prev = entry.1.entry(id).or_insert((0.0, false));
+                    if best_bonus > prev.0 {
+                        *prev = (best_bonus, is_party_aura);
+                    }
+                }
+            }
+        }
+    }
+
+    let face = raw
+        .get("extraAssets")
+        .and_then(|ea| ea.get("faces"))
+        .and_then(|f| f.get("ascension"))
+        .and_then(|a| a.as_object())
+        .and_then(|obj| obj.get("4").or_else(|| obj.values().next()))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let bond_growth: Vec<u64> = raw
+        .get("bondGrowth")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(|x| val_u64(Some(x))).collect())
+        .unwrap_or_default();
+
+    // --- Traits & Stage Traits (CN-current vs JP/future) ---
+    let has_costume = if is_jp_only_servant {
+        raw_has_hc || !all_primary_costume_keys.is_empty()
+    } else if !all_primary_costume_keys.is_empty() {
+        !cn_open_costume_keys.is_empty()
+    } else {
+        raw_has_hc
+    };
+
+    let jp_raw_has_hc = jp_raw_opt.map(raw_has_costume_trait).unwrap_or(false);
+    if !is_jp_only_servant && !has_costume && jp_raw_has_hc {
+        has_jp_upgrade = true;
+    }
+
+    let (traits, stage_traits) = compute_traits_and_stages(
+        id,
+        raw,
+        None,
+        if is_jp_only_servant {
+            None
+        } else {
+            Some(&cn_open_costume_keys)
+        },
+        has_costume,
+        &costume_labels,
+    );
+
+    // --- Skills (CN-open, CN-upcoming, and JP-only additions) ---
+    let primary_raw_skills: Vec<&Value> = raw
+        .get("skills")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+
+    let mut primary_skill_ids: HashSet<u32> = HashSet::new();
+    let mut cn_open_raw_skills: Vec<&Value> = Vec::new();
+    let mut all_future_raw_skills: Vec<&Value> = Vec::new();
+
+    // Precompute min priority per skill num across primary + JP skills so is_strengthened is accurate
+    let mut skill_num_min_prio: HashMap<u32, u32> = HashMap::new();
+    for sk in &primary_raw_skills {
+        let num = val_u32(sk.get("num"));
+        let prio = val_u32(sk.get("priority"));
+        if num > 0 {
+            skill_num_min_prio
+                .entry(num)
+                .and_modify(|m| {
+                    if prio < *m {
+                        *m = prio;
+                    }
+                })
+                .or_insert(prio);
+        }
+    }
+
+    let mut jp_extra_raw_skills: Vec<&Value> = Vec::new();
+    if !is_jp_only_servant {
+        for sk in &primary_raw_skills {
+            primary_skill_ids.insert(val_u32(sk.get("id")));
+        }
+        if let Some(jp_raw) = jp_raw_opt {
+            if let Some(jp_skills) = jp_raw.get("skills").and_then(|v| v.as_array()) {
+                for sk in jp_skills {
+                    let sid = val_u32(sk.get("id"));
+                    let num = val_u32(sk.get("num"));
+                    if sid > 0 && num > 0 && !primary_skill_ids.contains(&sid) {
+                        jp_extra_raw_skills.push(sk);
+                        has_jp_upgrade = true;
+                        let prio = val_u32(sk.get("priority"));
+                        skill_num_min_prio
+                            .entry(num)
+                            .and_modify(|m| {
+                                if prio < *m {
+                                    *m = prio;
+                                }
+                            })
+                            .or_insert(prio);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut skill_details: Vec<ServantSkillDetail> = Vec::new();
+    let push_skill_detail = |sk: &Value,
+                             availability: String,
+                             cond_quest_id: u32,
+                             open_at: Option<i64>,
+                             out: &mut Vec<ServantSkillDetail>| {
+        let num = val_u32(sk.get("num"));
+        if num == 0 {
+            return;
+        }
+        let prio = val_u32(sk.get("priority"));
+        let strength_status = val_u32(sk.get("strengthStatus"));
+        let detail_str = val_str(sk.get("detail"));
+        let min_p = skill_num_min_prio.get(&num).copied().unwrap_or(prio);
+        let is_strengthened =
+            prio > min_p || strength_status >= 2 || detail_str.contains('▲');
+        let cool_down: Vec<u32> = sk
+            .get("coolDown")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
+            .unwrap_or_default();
+        let scalings = sk
+            .get("functions")
+            .and_then(|v| v.as_array())
+            .map(|fns| extract_skill_scalings(fns, ctx.trait_names))
+            .unwrap_or_default();
+        out.push(ServantSkillDetail {
+            id: val_u32(sk.get("id")),
+            num,
+            priority: prio,
+            is_strengthened,
+            name: val_str(sk.get("name")),
+            icon: val_str(sk.get("icon")),
+            detail: detail_str,
+            cool_down,
+            scalings,
+            availability,
+            cond_quest_id,
+            open_at,
+        });
+    };
+
+    for sk in &primary_raw_skills {
+        let cond_quest_id = val_u32(sk.get("condQuestId"));
+        let (av, open_at) = if is_jp_only_servant {
+            ("jp_only".to_string(), None)
+        } else {
+            let (a, oa) = classify_quest_availability(cond_quest_id, ctx.quest_open_map, ctx.now_ts);
+            if a == "cn_upcoming" {
+                has_upcoming_cn_content = true;
+            }
+            (a, oa)
+        };
+        if is_jp_only_servant || av == "cn" {
+            cn_open_raw_skills.push(sk);
+        }
+        all_future_raw_skills.push(sk);
+        push_skill_detail(sk, av, cond_quest_id, open_at, &mut skill_details);
+    }
+
+    for sk in &jp_extra_raw_skills {
+        let cond_quest_id = val_u32(sk.get("condQuestId"));
+        all_future_raw_skills.push(sk);
+        push_skill_detail(sk, "jp_only".to_string(), cond_quest_id, None, &mut skill_details);
+    }
+
+    skill_details.sort_by(|a, b| {
+        a.num
+            .cmp(&b.num)
+            .then(b.priority.cmp(&a.priority))
+            .then(b.id.cmp(&a.id))
+    });
+
+    let mut cn_skill_sum =
+        compute_skill_summary(&cn_open_raw_skills, ctx.trait_id_map, ctx.trait_names);
+
+    // --- Noble Phantasms (CN-open, CN-upcoming, and JP-only additions) ---
+    let (mut np_forms, mut np_details, np_has_upcoming) = parse_servant_nps_with_availability(
+        raw,
+        ctx.trait_id_map,
+        ctx.trait_names,
+        ctx.quest_open_map,
+        ctx.now_ts,
+        if is_jp_only_servant { Some("jp_only") } else { None },
+    );
+    if np_has_upcoming {
+        has_upcoming_cn_content = true;
+    }
+
+    let mut jp_extra_raw_nps: Vec<&Value> = Vec::new();
+    if !is_jp_only_servant {
+        let cn_np_ids: HashSet<u32> = np_details.iter().map(|n| n.id).collect();
+        if let Some(jp_raw) = jp_raw_opt {
+            if let Some(jp_nps) = jp_raw.get("noblePhantasms").and_then(|v| v.as_array()) {
+                for np in jp_nps {
+                    let np_id = val_u32(np.get("id"));
+                    if np_id > 0 && !cn_np_ids.contains(&np_id) {
+                        let cond_quest_id = val_u32(np.get("condQuestId"));
+                        np_details.push(parse_single_np_detail(
+                            np,
+                            ctx.trait_id_map,
+                            ctx.trait_names,
+                            "jp_only".to_string(),
+                            cond_quest_id,
+                            None,
+                        ));
+                        jp_extra_raw_nps.push(np);
+                        has_jp_upgrade = true;
+                    }
+                }
+            }
+        }
+        if !jp_extra_raw_nps.is_empty() {
+            np_details.sort_by(|a, b| {
+                (if a.is_switchable { 1 } else { 0 })
+                    .cmp(&(if b.is_switchable { 1 } else { 0 }))
+                    .then(b.priority.cmp(&a.priority))
+                    .then(b.is_strengthened.cmp(&a.is_strengthened))
+                    .then(b.id.cmp(&a.id))
+            });
+        }
+    }
+
+    // Build multi-form / costume / transform profiles for ServantDetail
+    let mut forms: Vec<ServantFormProfile> = Vec::new();
+    let existing_sk_ids: HashSet<u32> = skill_details.iter().map(|s| s.id).collect();
+    let existing_np_ids: HashSet<u32> = np_details.iter().map(|n| n.id).collect();
+    let filter_ids = |ids: &[u32], set: &HashSet<u32>| -> Vec<u32> {
+        ids.iter().copied().filter(|x| set.contains(x)).collect()
+    };
+
+    let mut alt_total_np_bonus: Option<u32> = None;
+    let mut alt_np_forms_extra: Vec<NpFormSummary> = Vec::new();
+
+    if id == 800100 {
+        // Mash Kyrielight: 3 distinct story/costume forms (Paladin / Ortinax / Classic Part 1)
+        let paladin_sk = filter_ids(&[2476450, 970660, 133550], &existing_sk_ids);
+        let paladin_np = filter_ids(&[800197, 800107, 800108], &existing_np_ids);
+        if !paladin_sk.is_empty() || !paladin_np.is_empty() {
+            forms.push(ServantFormProfile {
+                key: "paladin".to_string(),
+                label: "圣骑士·帕拉丁".to_string(),
+                subtitle: "奏章Ⅳ（盾/剑双宝具）".to_string(),
+                class_name: class_name.clone(),
+                skill_ids: paladin_sk,
+                np_ids: paladin_np,
+            });
+        }
+        let ortinax_sk =
+            filter_ids(&[744450, 460250, 2162350, 459550, 457000], &existing_sk_ids);
+        let ortinax_np = filter_ids(&[800196, 800106, 800105], &existing_np_ids);
+        if !ortinax_sk.is_empty() || !ortinax_np.is_empty() {
+            forms.push(ServantFormProfile {
+                key: "ortinax".to_string(),
+                label: "奥尔特瑙斯（灵衣）".to_string(),
+                subtitle: "第二部异闻带灵衣".to_string(),
+                class_name: class_name.clone(),
+                skill_ids: ortinax_sk,
+                np_ids: ortinax_np,
+            });
+        }
+        let classic_sk = filter_ids(&[236000, 2000, 133000, 1000], &existing_sk_ids);
+        let classic_np = filter_ids(&[800104, 800101], &existing_np_ids);
+        if !classic_sk.is_empty() || !classic_np.is_empty() {
+            forms.push(ServantFormProfile {
+                key: "classic".to_string(),
+                label: "常规形态（第一部）".to_string(),
+                subtitle: "第一部默认灵基".to_string(),
+                class_name: class_name.clone(),
+                skill_ids: classic_sk,
+                np_ids: classic_np,
+            });
+        }
+    } else if id == 205000 {
+        // Ptolemaios: dynamically derive card & target labels from bound NP data so labels never drift
+        let day_sk = filter_ids(&[2282550, 2283550, 2281650], &existing_sk_ids);
+        let day_np = filter_ids(&[205001], &existing_np_ids);
+        let night_sk = filter_ids(&[2282550, 2283550, 2281675], &existing_sk_ids);
+        let night_np = filter_ids(&[205002], &existing_np_ids);
+        let np_desc = |np_id: u32| -> (&'static str, &'static str, &'static str) {
+            if let Some(np) = np_details.iter().find(|n| n.id == np_id) {
+                let card_s = match np.card.as_str() {
+                    "buster" => "红",
+                    "arts" => "蓝",
+                    "quick" => "绿",
+                    _ => "",
+                };
+                let tgt_short = match np.target_type.as_str() {
+                    "single" => "单",
+                    "aoe" => "群",
+                    _ => "辅",
+                };
+                let tgt_long = match np.target_type.as_str() {
+                    "single" => "单体",
+                    "aoe" => "全体",
+                    _ => "辅助",
+                };
+                (card_s, tgt_short, tgt_long)
+            } else {
+                ("", "", "")
+            }
+        };
+        if !day_np.is_empty() && !night_np.is_empty() {
+            let (dc, dts, dtl) = np_desc(day_np[0]);
+            let (nc, nts, ntl) = np_desc(night_np[0]);
+            forms.push(ServantFormProfile {
+                key: "day".to_string(),
+                label: format!("青年·{}{}(1~2破)", dc, dts),
+                subtitle: format!("昼形态 / {}{}宝具", dtl, dc),
+                class_name: class_name.clone(),
+                skill_ids: day_sk,
+                np_ids: day_np,
+            });
+            forms.push(ServantFormProfile {
+                key: "night".to_string(),
+                label: format!("老年·{}{}(3破)", nc, nts),
+                subtitle: format!("夜形态 / {}{}宝具", ntl, nc),
+                class_name: class_name.clone(),
+                skill_ids: night_sk,
+                np_ids: night_np,
+            });
+        }
+    } else if let Some(alt_raw) = ctx.transform_raw_map.get(&id) {
+        // Cross-ID transformation (Jekyll <-> Hyde, Aoko <-> Super Aoko)
+        let base_sk_ids: Vec<u32> = skill_details.iter().map(|s| s.id).collect();
+        let base_np_ids: Vec<u32> = np_details.iter().map(|n| n.id).collect();
+        let alt_class = val_str(alt_raw.get("className"));
+        let mut alt_sk_ids: Vec<u32> = Vec::new();
+        let mut alt_slot_max_np: HashMap<u32, u32> = HashMap::new();
+        if let Some(alt_skills) = alt_raw.get("skills").and_then(|v| v.as_array()) {
+            for sk in alt_skills {
+                let num = val_u32(sk.get("num"));
+                if num == 0 {
+                    continue;
+                }
+                let sid = val_u32(sk.get("id"));
+                let prio = val_u32(sk.get("priority"));
+                let detail_str = val_str(sk.get("detail"));
+                let cool_down: Vec<u32> = sk
+                    .get("coolDown")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
+                    .unwrap_or_default();
+                let scalings = sk
+                    .get("functions")
+                    .and_then(|v| v.as_array())
+                    .map(|fns| extract_skill_scalings(fns, ctx.trait_names))
+                    .unwrap_or_default();
+                let np_val = extract_skill_self_np(sk);
+                let e = alt_slot_max_np.entry(num).or_insert(0);
+                if np_val > *e {
+                    *e = np_val;
+                }
+                if !skill_details.iter().any(|x| x.id == sid) {
+                    skill_details.push(ServantSkillDetail {
+                        id: sid,
+                        num,
+                        priority: prio,
+                        is_strengthened: detail_str.contains('▲'),
+                        name: val_str(sk.get("name")),
+                        icon: val_str(sk.get("icon")),
+                        detail: detail_str,
+                        cool_down,
+                        scalings,
+                        availability: default_avail.to_string(),
+                        cond_quest_id: val_u32(sk.get("condQuestId")),
+                        open_at: None,
+                    });
+                }
+                alt_sk_ids.push(sid);
+            }
+        }
+        let alt_total_np: u32 = alt_slot_max_np.values().copied().sum();
+        alt_total_np_bonus = Some(alt_total_np);
+        if alt_total_np > cn_skill_sum.conditional_self_np_charge {
+            cn_skill_sum.conditional_self_np_charge = alt_total_np;
+            cn_skill_sum
+                .conditional_slot_hints
+                .push(format!("变身形态可达 {}%", alt_total_np));
+        }
+        let (alt_forms, alt_nps, _) = parse_servant_nps_with_availability(
+            alt_raw,
+            ctx.trait_id_map,
+            ctx.trait_names,
+            ctx.quest_open_map,
+            ctx.now_ts,
+            Some(default_avail),
+        );
+        for mut af in alt_forms {
+            af.is_switchable = true;
+            if !np_forms.iter().any(|x| x.id == af.id) {
+                alt_np_forms_extra.push(af.clone());
+                np_forms.push(af);
+            }
+        }
+        let mut alt_np_ids: Vec<u32> = Vec::new();
+        for np in alt_nps {
+            alt_np_ids.push(np.id);
+            if !np_details.iter().any(|x| x.id == np.id) {
+                np_details.push(np);
+            }
+        }
+        let (alt_label, alt_sub) = if id == 600700 {
+            ("海德形态（狂阶变身）", "宝具变身后形态")
+        } else {
+            ("超级青子（宝具变身）", "宝具变身后形态")
+        };
+        forms.push(ServantFormProfile {
+            key: "normal".to_string(),
+            label: "通常形态".to_string(),
+            subtitle: "初始灵基状态".to_string(),
+            class_name: class_name.clone(),
+            skill_ids: base_sk_ids,
+            np_ids: base_np_ids,
+        });
+        forms.push(ServantFormProfile {
+            key: "transformed".to_string(),
+            label: alt_label.to_string(),
+            subtitle: alt_sub.to_string(),
+            class_name: if alt_class.is_empty() {
+                class_name.clone()
+            } else {
+                alt_class
+            },
+            skill_ids: alt_sk_ids,
+            np_ids: alt_np_ids,
+        });
+    } else if np_forms.len() > 1 {
+        for (idx, f) in np_forms.iter().enumerate() {
+            let card_cn = match f.card.as_str() {
+                "buster" => "红",
+                "arts" => "蓝",
+                "quick" => "绿",
+                _ => "",
+            };
+            let tgt_cn = match f.target_type.as_str() {
+                "single" => "单体",
+                "aoe" => "群体",
+                _ => "辅助",
+            };
+            forms.push(ServantFormProfile {
+                key: format!("np_{}", f.id),
+                label: format!(
+                    "{}·{}{}",
+                    card_cn,
+                    tgt_cn,
+                    if idx == 0 { "（默认）" } else { "（切换）" }
+                ),
+                subtitle: f.name.clone(),
+                class_name: class_name.clone(),
+                skill_ids: vec![],
+                np_ids: vec![f.id],
+            });
+        }
+    }
+
+    // Parse buff tags from CN-active NP forms
+    if let Some(nps) = raw.get("noblePhantasms").and_then(|v| v.as_array()) {
+        let active_np_ids: HashSet<u32> = np_forms.iter().map(|f| f.id).collect();
+        for np in nps {
+            let np_id = val_u32(np.get("id"));
+            if !active_np_ids.is_empty() && !active_np_ids.contains(&np_id) {
+                continue;
+            }
+            let np_name = val_str(np.get("name"));
+            if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
+                cn_skill_sum.bond_aura_bonus += parse_functions_into_buffs(
+                    fns,
+                    "np",
+                    None,
+                    &np_name,
+                    ctx.trait_names,
+                    &mut cn_skill_sum.buff_tags,
+                    &mut cn_skill_sum.seen_buffs,
+                );
+            }
+        }
+    }
+
+    let mut class_passives: Vec<ServantPassiveDetail> = Vec::new();
+    if let Some(passives) = raw.get("classPassive").and_then(|v| v.as_array()) {
+        for p in passives {
+            let pname = val_str(p.get("name"));
+            class_passives.push(ServantPassiveDetail {
+                id: val_u32(p.get("id")),
+                name: pname.clone(),
+                icon: val_str(p.get("icon")),
+                detail: val_str(p.get("detail")),
+            });
+            if let Some(fns) = p.get("functions").and_then(|v| v.as_array()) {
+                cn_skill_sum.bond_aura_bonus += parse_functions_into_buffs(
+                    fns,
+                    "passive",
+                    None,
+                    &pname,
+                    ctx.trait_names,
+                    &mut cn_skill_sum.buff_tags,
+                    &mut cn_skill_sum.seen_buffs,
+                );
+            }
+        }
+    }
+
+    let mut append_passives: Vec<ServantPassiveDetail> = Vec::new();
+    if let Some(appends) = raw.get("appendPassive").and_then(|v| v.as_array()) {
+        for ap in appends {
+            if let Some(sk) = ap.get("skill") {
+                append_passives.push(ServantPassiveDetail {
+                    id: val_u32(sk.get("id")),
+                    name: val_str(sk.get("name")),
+                    icon: val_str(sk.get("icon")),
+                    detail: val_str(sk.get("detail")),
+                });
+            }
+        }
+    }
+
+    let bond_equip_id_raw = val_u32(raw.get("bondEquip"));
+    let mut bond_equip_name = String::new();
+    let mut bond_equip_detail = String::new();
+    let mut bond_equip_face = String::new();
+    let primary_beq_raw: Option<&Value> = if bond_equip_id_raw > 0 {
+        let parsed_opt = if is_jp_only_servant {
+            ctx.jp_parsed_equip_by_id
+                .get(&bond_equip_id_raw)
+                .or_else(|| ctx.parsed_equip_by_id.get(&bond_equip_id_raw))
+        } else {
+            ctx.parsed_equip_by_id
+                .get(&bond_equip_id_raw)
+                .or_else(|| ctx.jp_parsed_equip_by_id.get(&bond_equip_id_raw))
+        };
+        if let Some(beq_parsed) = parsed_opt {
+            bond_equip_name = beq_parsed.name.clone();
+            bond_equip_detail = beq_parsed.detail.clone();
+            bond_equip_face = beq_parsed.face.clone();
+        }
+        let raw_opt = if is_jp_only_servant {
+            ctx.jp_equip_by_id
+                .get(&bond_equip_id_raw)
+                .copied()
+                .or_else(|| ctx.equip_by_id.get(&bond_equip_id_raw).copied())
+        } else {
+            ctx.equip_by_id
+                .get(&bond_equip_id_raw)
+                .copied()
+                .or_else(|| ctx.jp_equip_by_id.get(&bond_equip_id_raw).copied())
+        };
+        if let Some(beq) = raw_opt {
+            let bname = val_str(beq.get("name"));
+            if let Some(skills) = beq.get("skills").and_then(|v| v.as_array()) {
+                for sk in skills {
+                    if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+                        parse_functions_into_buffs(
+                            fns,
+                            "bond_ce",
+                            None,
+                            &bname,
+                            ctx.trait_names,
+                            &mut cn_skill_sum.buff_tags,
+                            &mut cn_skill_sum.seen_buffs,
+                        );
+                    }
+                }
+            }
+        }
+        raw_opt
+    } else {
+        None
+    };
+
+    let (cond_charge_final, cond_hint_final) =
+        if cn_skill_sum.conditional_self_np_charge > cn_skill_sum.self_np_charge {
+            (
+                cn_skill_sum.conditional_self_np_charge,
+                cn_skill_sum.conditional_slot_hints.join(" / "),
+            )
+        } else {
+            (0, String::new())
+        };
+
+    // --- Compute JP/future-sight shadow fields ---
+    let (
+        jp_traits,
+        jp_stage_traits,
+        jp_buff_tags,
+        jp_np_forms,
+        jp_self_np_charge,
+        jp_conditional_self_np_charge,
+        jp_conditional_charge_hint,
+        jp_skill_special_targets,
+    ) = if is_jp_only_servant {
+        (
+            traits.clone(),
+            stage_traits.clone(),
+            cn_skill_sum.buff_tags.clone(),
+            np_forms.clone(),
+            cn_skill_sum.self_np_charge,
+            cond_charge_final,
+            cond_hint_final.clone(),
+            cn_skill_sum.skill_special_targets.clone(),
+        )
+    } else if has_upcoming_cn_content || has_jp_upgrade {
+        let jp_has_costume = has_costume
+            || !all_primary_costume_keys.is_empty()
+            || has_jp_only_costume
+            || jp_raw_has_hc;
+        let (jt, jst) = compute_traits_and_stages(
+            id,
+            jp_raw_opt.unwrap_or(raw),
+            if jp_raw_opt.is_some() { Some(raw) } else { None },
+            None,
+            jp_has_costume,
+            &costume_labels,
+        );
+
+        let mut jp_skill_sum =
+            compute_skill_summary(&all_future_raw_skills, ctx.trait_id_map, ctx.trait_names);
+        if let Some(alt_np) = alt_total_np_bonus {
+            if alt_np > jp_skill_sum.conditional_self_np_charge {
+                jp_skill_sum.conditional_self_np_charge = alt_np;
+                jp_skill_sum
+                    .conditional_slot_hints
+                    .push(format!("变身形态可达 {}%", alt_np));
+            }
+        }
+
+        // Best NP forms across CN (open + upcoming) + JP-only NPs
+        let mut j_np_forms = select_best_np_forms(&np_details);
+        for af in &alt_np_forms_extra {
+            if !j_np_forms.iter().any(|x| x.id == af.id) {
+                j_np_forms.push(af.clone());
+            }
+        }
+        let active_jp_np_ids: HashSet<u32> = j_np_forms.iter().map(|f| f.id).collect();
+        let mut seen_jp_np_raw: HashSet<u32> = HashSet::new();
+        // Parse NP buffs from JP-only NPs first (preferring JP upgraded text) then CN NPs
+        for np in jp_extra_raw_nps.iter().copied().chain(
+            raw.get("noblePhantasms")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+        ) {
+            let np_id = val_u32(np.get("id"));
+            if (!active_jp_np_ids.is_empty() && !active_jp_np_ids.contains(&np_id))
+                || !seen_jp_np_raw.insert(np_id)
+            {
+                continue;
+            }
+            let np_name = val_str(np.get("name"));
+            if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
+                parse_functions_into_buffs(
+                    fns,
+                    "np",
+                    None,
+                    &np_name,
+                    ctx.trait_names,
+                    &mut jp_skill_sum.buff_tags,
+                    &mut jp_skill_sum.seen_buffs,
+                );
+            }
+        }
+        if let Some(passives) = raw.get("classPassive").and_then(|v| v.as_array()) {
+            for p in passives {
+                let pname = val_str(p.get("name"));
+                if let Some(fns) = p.get("functions").and_then(|v| v.as_array()) {
+                    parse_functions_into_buffs(
+                        fns,
+                        "passive",
+                        None,
+                        &pname,
+                        ctx.trait_names,
+                        &mut jp_skill_sum.buff_tags,
+                        &mut jp_skill_sum.seen_buffs,
+                    );
+                }
+            }
+        }
+        if let Some(beq) = primary_beq_raw {
+            let bname = val_str(beq.get("name"));
+            if let Some(skills) = beq.get("skills").and_then(|v| v.as_array()) {
+                for sk in skills {
+                    if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+                        parse_functions_into_buffs(
+                            fns,
+                            "bond_ce",
+                            None,
+                            &bname,
+                            ctx.trait_names,
+                            &mut jp_skill_sum.buff_tags,
+                            &mut jp_skill_sum.seen_buffs,
+                        );
+                    }
+                }
+            }
+        }
+
+        let (jp_cond_final, jp_cond_hint) =
+            if jp_skill_sum.conditional_self_np_charge > jp_skill_sum.self_np_charge {
+                (
+                    jp_skill_sum.conditional_self_np_charge,
+                    jp_skill_sum.conditional_slot_hints.join(" / "),
+                )
+            } else {
+                (0, String::new())
+            };
+
+        (
+            jt,
+            jst,
+            jp_skill_sum.buff_tags,
+            j_np_forms,
+            jp_skill_sum.self_np_charge,
+            jp_cond_final,
+            jp_cond_hint,
+            jp_skill_sum.skill_special_targets,
+        )
+    } else {
+        (vec![], vec![], vec![], vec![], 0, 0, String::new(), vec![])
+    };
+
+    let detail = ServantDetail {
+        id,
+        atk_base,
+        atk_max,
+        hp_base,
+        hp_max,
+        atk_lv90,
+        hp_lv90,
+        atk_lv100,
+        hp_lv100,
+        atk_lv120,
+        hp_lv120,
+        atk_growth,
+        hp_growth,
+        star_absorb,
+        star_gen,
+        instant_death_chance,
+        attribute: attribute.clone(),
+        gender: gender.clone(),
+        cards: cards.clone(),
+        hits,
+        np_rate,
+        illustrator,
+        cv,
+        chara_graphs,
+        forms,
+        skills: skill_details,
+        noble_phantasms: np_details,
+        class_passives,
+        append_passives,
+    };
+
+    let servant = MasterServant {
+        id,
+        collection_no,
+        name,
+        cn_name,
+        class_name,
+        rarity,
+        cost,
+        face,
+        atk_max,
+        hp_max,
+        attribute,
+        gender,
+        cards,
+        np_forms,
+        skill_special_targets: cn_skill_sum.skill_special_targets,
+        self_np_charge: cn_skill_sum.self_np_charge,
+        conditional_self_np_charge: cond_charge_final,
+        conditional_self_np_hint: cond_hint_final,
+        bond_growth,
+        traits,
+        stage_traits,
+        has_costume,
+        buff_tags: cn_skill_sum.buff_tags,
+        bond_aura_bonus: cn_skill_sum.bond_aura_bonus,
+        bond_equip_id: if bond_equip_id_raw > 0 {
+            Some(bond_equip_id_raw)
+        } else {
+            None
+        },
+        bond_equip_name,
+        bond_equip_detail,
+        bond_equip_face,
+        server_status: default_avail.to_string(),
+        has_upcoming_cn_content,
+        has_jp_upgrade,
+        upcoming_costume_open_at,
+        jp_traits,
+        jp_stage_traits,
+        jp_buff_tags,
+        jp_np_forms,
+        jp_self_np_charge,
+        jp_conditional_self_np_charge,
+        jp_conditional_charge_hint,
+        jp_skill_special_targets,
+    };
+
+    (servant, detail)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_master_from_raw(
+    now_ts: i64,
+    svt_resp: &[Value],
+    equip_resp: &[Value],
+    item_resp: &[Value],
+    cc_resp: &[Value],
+    enums_opt: Option<&Value>,
+    quest_open_map: &HashMap<u32, i64>,
+    costume_open_map: &HashMap<(u32, u32), CostumeOpenInfo>,
+    jp_svt_opt: Option<&[Value]>,
+    jp_equip_opt: Option<&[Value]>,
+) -> (MasterData, Vec<ServantDetail>) {
     let true_names = load_true_names();
+    let jp_names = load_jp_names();
     let trait_names = load_trait_names();
 
     let mut trait_id_map: HashMap<u32, String> = HashMap::new();
@@ -1563,8 +3375,10 @@ pub async fn fetch_and_build_cn_master(
             }
         }
     }
-    // Supplement trait_id_map from servant traits so newly added traits are always resolved
-    for raw in &svt_resp {
+    for raw in svt_resp
+        .iter()
+        .chain(jp_svt_opt.into_iter().flatten())
+    {
         if let Some(tarr) = raw.get("traits").and_then(|v| v.as_array()) {
             for t in tarr {
                 let tid = val_u32(t.get("id"));
@@ -1576,23 +3390,50 @@ pub async fn fetch_and_build_cn_master(
         }
     }
 
+    // Parse CN equips
     let mut equip_by_id: HashMap<u32, &Value> = HashMap::new();
     let mut parsed_equip_by_id: HashMap<u32, MasterEquip> = HashMap::new();
     let mut equips: Vec<MasterEquip> = Vec::new();
-    for eq in &equip_resp {
+    let mut cn_equip_ids: HashSet<u32> = HashSet::new();
+    for eq in equip_resp {
         let eid = val_u32(eq.get("id"));
         if eid > 0 {
             equip_by_id.insert(eid, eq);
         }
         if let Some(me) = parse_equip(eq) {
+            cn_equip_ids.insert(me.id);
             parsed_equip_by_id.insert(me.id, me.clone());
             equips.push(me);
         }
     }
 
+    // Parse JP-only equips
+    let mut jp_equip_by_id: HashMap<u32, &Value> = HashMap::new();
+    let mut jp_parsed_equip_by_id: HashMap<u32, MasterEquip> = HashMap::new();
+    let mut jp_equip_count: u32 = 0;
+    if let Some(jp_equips) = jp_equip_opt {
+        for eq in jp_equips {
+            let eid = val_u32(eq.get("id"));
+            if eid > 0 {
+                jp_equip_by_id.insert(eid, eq);
+            }
+            if let Some(mut me) = parse_equip(eq) {
+                if let Some(zh_name) = jp_names.equips.get(&me.id.to_string()) {
+                    me.name = zh_name.clone();
+                }
+                jp_parsed_equip_by_id.insert(me.id, me.clone());
+                if !cn_equip_ids.contains(&me.id) {
+                    me.server_status = "jp_only".to_string();
+                    equips.push(me);
+                    jp_equip_count += 1;
+                }
+            }
+        }
+    }
+
     // Parse Master Items
     let mut items: Vec<MasterItem> = Vec::new();
-    for it in &item_resp {
+    for it in item_resp {
         let id = val_u32(it.get("id"));
         let item_type = val_str(it.get("type"));
         let bg = val_str(it.get("background"));
@@ -1611,7 +3452,7 @@ pub async fn fetch_and_build_cn_master(
 
     // Parse Master Command Codes
     let mut command_codes: Vec<MasterCommandCode> = Vec::new();
-    for cc in &cc_resp {
+    for cc in cc_resp {
         let id = val_u32(cc.get("id"));
         if id == 0 {
             continue;
@@ -1635,15 +3476,12 @@ pub async fn fetch_and_build_cn_master(
     }
     command_codes.sort_by_key(|c| c.collection_no);
 
-    // Reverse map valentineEquip -> servantId, and aggregate event servant bond bonuses from extraPassive
     let mut valentine_owner: HashMap<u32, u32> = HashMap::new();
-    // event_id -> (event_name, HashMap<svt_id, (bonus, is_party_aura)>)
     let mut event_bonus_map: HashMap<u32, (String, HashMap<u32, (f64, bool)>)> = HashMap::new();
 
     // Map battle-transformed collectionNo==0 entries onto their real playable host servant ID
-    // (600710 Hyde -> 600700 Jekyll, 2501500 Super Aoko -> 2501400 Aoko)
     let mut transform_raw_map: HashMap<u32, &Value> = HashMap::new();
-    for raw in &svt_resp {
+    for raw in svt_resp {
         let rid = val_u32(raw.get("id"));
         if rid == 600710 {
             transform_raw_map.insert(600700, raw);
@@ -1652,887 +3490,91 @@ pub async fn fetch_and_build_cn_master(
         }
     }
 
+    // Index JP playable servants by ID for O(1) diff lookup
+    let mut jp_svt_map: HashMap<u32, &Value> = HashMap::new();
+    if let Some(jp_svts) = jp_svt_opt {
+        for raw in jp_svts {
+            let stype = val_str(raw.get("type"));
+            if stype != "normal" && stype != "heroine" {
+                continue;
+            }
+            let id = val_u32(raw.get("id"));
+            let col = val_u32(raw.get("collectionNo"));
+            if id > 0 && col > 0 {
+                jp_svt_map.insert(id, raw);
+            }
+        }
+    }
+
+    let ctx = BuildContext {
+        now_ts,
+        true_names: &true_names,
+        jp_names: &jp_names,
+        trait_names: &trait_names,
+        trait_id_map: &trait_id_map,
+        quest_open_map,
+        costume_open_map,
+        equip_by_id: &equip_by_id,
+        parsed_equip_by_id: &parsed_equip_by_id,
+        jp_equip_by_id: &jp_equip_by_id,
+        jp_parsed_equip_by_id: &jp_parsed_equip_by_id,
+        transform_raw_map: &transform_raw_map,
+    };
+
     let mut servants: Vec<MasterServant> = Vec::new();
     let mut servant_details: Vec<ServantDetail> = Vec::new();
-    for raw in &svt_resp {
+    let mut cn_svt_ids: HashSet<u32> = HashSet::new();
+
+    // 1. Build all CN playable servants (with CN-upcoming filtering + JP upgrade diffing)
+    for raw in svt_resp {
         let stype = val_str(raw.get("type"));
         if stype != "normal" && stype != "heroine" {
             continue;
         }
         let id = val_u32(raw.get("id"));
         let collection_no = val_u32(raw.get("collectionNo"));
-        // Skip collectionNo == 0 battle-transformed/NPC shells (Hyde 600710, Super Aoko 2501500, Flora 1002100)
         if collection_no == 0 {
             continue;
         }
-        let cn_name = val_str(raw.get("name"));
-        let name = true_names
-            .get(&id.to_string())
-            .cloned()
-            .unwrap_or_else(|| cn_name.clone());
-        let class_name = val_str(raw.get("className"));
-        let rarity = val_u32(raw.get("rarity"));
-        let cost = val_u32(raw.get("cost"));
-        let atk_base = val_u32(raw.get("atkBase"));
-        let atk_max = val_u32(raw.get("atkMax"));
-        let hp_base = val_u32(raw.get("hpBase"));
-        let hp_max = val_u32(raw.get("hpMax"));
-        let attribute = val_str(raw.get("attribute"));
-        let gender = val_str(raw.get("gender"));
-        let star_absorb = val_u32(raw.get("starAbsorb"));
-        let star_gen = val_u32(raw.get("starGen"));
-        let instant_death_chance = val_u32(raw.get("instantDeathChance"));
-        let cards: Vec<String> = raw
-            .get("cards")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().map(|c| normalize_card(Some(c)).to_string()).collect())
-            .unwrap_or_default();
+        cn_svt_ids.insert(id);
+        let jp_raw_opt = jp_svt_map.get(&id).copied();
+        let (svt, det) = build_single_servant(
+            raw,
+            jp_raw_opt,
+            false,
+            &ctx,
+            &mut valentine_owner,
+            &mut event_bonus_map,
+        );
+        servants.push(svt);
+        servant_details.push(det);
+    }
 
-        let atk_growth: Vec<u32> = raw
-            .get("atkGrowth")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
-            .unwrap_or_default();
-        let hp_growth: Vec<u32> = raw
-            .get("hpGrowth")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
-            .unwrap_or_default();
-        let atk_lv90 = atk_growth.get(89).copied().unwrap_or(atk_max);
-        let hp_lv90 = hp_growth.get(89).copied().unwrap_or(hp_max);
-        let atk_lv100 = atk_growth.get(99).copied().unwrap_or(atk_lv90);
-        let hp_lv100 = hp_growth.get(99).copied().unwrap_or(hp_lv90);
-        let atk_lv120 = atk_growth.get(119).copied().unwrap_or(atk_lv100);
-        let hp_lv120 = hp_growth.get(119).copied().unwrap_or(hp_lv100);
-
-        let mut hits: HashMap<String, u32> = HashMap::new();
-        if let Some(hd) = raw.get("hitsDistribution").and_then(|v| v.as_object()) {
-            for (k, arr) in hd {
-                let cname = match k.as_str() {
-                    "1" | "arts" => "arts",
-                    "2" | "buster" => "buster",
-                    "3" | "quick" => "quick",
-                    "4" | "extra" => "extra",
-                    _ => continue,
-                };
-                let cnt = arr.as_array().map(|a| a.len() as u32).unwrap_or(0);
-                hits.insert(cname.to_string(), cnt);
+    // 2. Append JP-only playable servants
+    let mut jp_servant_count: u32 = 0;
+    if let Some(jp_svts) = jp_svt_opt {
+        for raw in jp_svts {
+            let stype = val_str(raw.get("type"));
+            if stype != "normal" && stype != "heroine" {
+                continue;
             }
+            let id = val_u32(raw.get("id"));
+            let collection_no = val_u32(raw.get("collectionNo"));
+            if collection_no == 0 || cn_svt_ids.contains(&id) {
+                continue;
+            }
+            let (svt, det) = build_single_servant(
+                raw,
+                None,
+                true,
+                &ctx,
+                &mut valentine_owner,
+                &mut event_bonus_map,
+            );
+            servants.push(svt);
+            servant_details.push(det);
+            jp_servant_count += 1;
         }
-
-        let mut np_rate: HashMap<String, f64> = HashMap::new();
-        if let Some(first_np) = raw
-            .get("noblePhantasms")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        {
-            if let Some(ng) = first_np.get("npGain").and_then(|v| v.as_object()) {
-                for (k, arr) in ng {
-                    let key_norm = if k == "defence" { "def" } else { k.as_str() };
-                    if let Some(v0) = arr
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|x| x.as_f64())
-                    {
-                        np_rate.insert(key_norm.to_string(), v0 / 100.0);
-                    }
-                }
-            }
-        }
-
-        let illustrator = raw
-            .get("profile")
-            .and_then(|p| p.get("illustrator"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let cv = raw
-            .get("profile")
-            .and_then(|p| p.get("cv"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let mut chara_graphs: Vec<CharaGraphEntry> = Vec::new();
-        if let Some(cg) = raw.get("extraAssets").and_then(|ea| ea.get("charaGraph")) {
-            if let Some(asc) = cg.get("ascension").and_then(|v| v.as_object()) {
-                for (st, lbl) in [("1", "初始"), ("2", "一破"), ("3", "三破"), ("4", "满破")] {
-                    if let Some(url) = asc.get(st).and_then(|x| x.as_str()) {
-                        if !url.is_empty() {
-                            chara_graphs.push(CharaGraphEntry {
-                                stage: st.to_string(),
-                                label: lbl.to_string(),
-                                url: url.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-            if let Some(costumes) = cg.get("costume").and_then(|v| v.as_object()) {
-                let cmeta = raw
-                    .get("profile")
-                    .and_then(|p| p.get("costume"))
-                    .and_then(|c| c.as_object());
-                for (cid, url_val) in costumes {
-                    if let Some(url) = url_val.as_str() {
-                        if !url.is_empty() {
-                            let lbl = cmeta
-                                .and_then(|m| m.get(cid))
-                                .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
-                                .and_then(|n| n.as_str())
-                                .map(|s| format!("灵衣·{}", s))
-                                .unwrap_or_else(|| "灵衣".to_string());
-                            chara_graphs.push(CharaGraphEntry {
-                                stage: format!("costume:{}", cid),
-                                label: lbl,
-                                url: url.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(veq) = raw.get("valentineEquip").and_then(|v| v.as_array()) {
-            for x in veq {
-                let ce_id = val_u32(Some(x));
-                if ce_id > 0 {
-                    valentine_owner.entry(ce_id).or_insert(id);
-                }
-            }
-        }
-
-        // Extract event-specific servant bond bonuses from extraPassive
-        // Keep Mash's +5% party auras (which also say 作为助战时无效); only skip 15-bond 梦火的引导.
-        if let Some(eps) = raw.get("extraPassive").and_then(|v| v.as_array()) {
-            for ep in eps {
-                let ep_name = val_str(ep.get("name"));
-                let det = val_str(ep.get("detail"));
-                if det.contains("梦火") || ep_name == "梦火的引导" {
-                    continue;
-                }
-                let event_id = ep
-                    .get("extraPassive")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|x| x.get("eventId"))
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as u32;
-                if event_id == 0 {
-                    continue;
-                }
-                let mut best_bonus = 0.0_f64;
-                let mut is_party_aura = false;
-                if let Some(fns) = ep.get("functions").and_then(|v| v.as_array()) {
-                    for f in fns {
-                        if val_str(f.get("funcType")) == "servantFriendshipUp" {
-                            let rate = f
-                                .get("svals")
-                                .and_then(|v| v.as_array())
-                                .and_then(|a| a.first())
-                                .and_then(|x| x.get("RateCount"))
-                                .and_then(|x| x.as_f64())
-                                .unwrap_or(0.0);
-                            if rate > 0.0 {
-                                let ratio = rate / 1000.0;
-                                let t = val_str(f.get("funcTargetType"));
-                                let party = t == "ptAll" || t == "ptFull" || t == "ptAllIndiv";
-                                if ratio > best_bonus {
-                                    best_bonus = ratio;
-                                    is_party_aura = party;
-                                }
-                            }
-                        }
-                    }
-                }
-                if best_bonus > 0.0 {
-                    let ev_name = extract_event_title_from_detail(&det)
-                        .unwrap_or_else(|| format!("活动 #{}", event_id));
-                    let entry = event_bonus_map
-                        .entry(event_id)
-                        .or_insert_with(|| (ev_name, HashMap::new()));
-                    let prev = entry.1.entry(id).or_insert((0.0, false));
-                    if best_bonus > prev.0 {
-                        *prev = (best_bonus, is_party_aura);
-                    }
-                }
-            }
-        }
-
-        let face = raw
-            .get("extraAssets")
-            .and_then(|ea| ea.get("faces"))
-            .and_then(|f| f.get("ascension"))
-            .and_then(|a| a.as_object())
-            .and_then(|obj| obj.get("4").or_else(|| obj.values().next()))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let bond_growth: Vec<u64> = raw
-            .get("bondGrowth")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().map(|x| val_u64(Some(x))).collect())
-            .unwrap_or_default();
-
-        let mut base_trait_set: HashSet<String> = HashSet::new();
-        base_trait_set.insert(format!("svt:{}", id));
-        if let Some(tarr) = raw.get("traits").and_then(|v| v.as_array()) {
-            for t in tarr {
-                let tn = val_str(t.get("name"));
-                if !tn.is_empty() && tn != "unknown" {
-                    base_trait_set.insert(tn);
-                }
-            }
-        }
-
-        let costume_meta = raw
-            .get("profile")
-            .and_then(|p| p.get("costume"))
-            .and_then(|c| c.as_object());
-        let has_costume = base_trait_set.contains("hasCostume")
-            || costume_meta.map(|m| !m.is_empty()).unwrap_or(false);
-        if has_costume {
-            base_trait_set.insert("hasCostume".to_string());
-        }
-
-        let mut trait_set: HashSet<String> = base_trait_set.clone();
-        let mut stage_traits: Vec<StageTraitVariant> = Vec::new();
-
-        if let Some(asc_add) = raw.get("ascensionAdd").and_then(|v| v.get("individuality")) {
-            let mut has_diff = false;
-            let mut asc_sets: Vec<(&str, Vec<String>)> = Vec::new();
-            let asc_obj = asc_add.get("ascension").and_then(|v| v.as_object());
-            for (k, lbl) in [("0", "初始"), ("1", "一破"), ("2", "二破"), ("3", "三破")] {
-                let ov: Vec<String> = asc_obj
-                    .and_then(|o| o.get(k))
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        let mut s: HashSet<String> = HashSet::new();
-                        s.insert(format!("svt:{}", id));
-                        if has_costume {
-                            s.insert("hasCostume".to_string());
-                        }
-                        for t in arr {
-                            let tn = val_str(t.get("name"));
-                            if !tn.is_empty() && tn != "unknown" {
-                                s.insert(tn);
-                            }
-                        }
-                        let mut v: Vec<String> = s.into_iter().collect();
-                        v.sort();
-                        v
-                    })
-                    .unwrap_or_default();
-
-                if ov.len() > 2 {
-                    for tn in &ov {
-                        trait_set.insert(tn.clone());
-                    }
-                    let mut base_vec: Vec<String> = base_trait_set.iter().cloned().collect();
-                    base_vec.sort();
-                    if ov != base_vec {
-                        has_diff = true;
-                    }
-                    asc_sets.push((lbl, ov));
-                } else {
-                    let mut base_vec: Vec<String> = base_trait_set.iter().cloned().collect();
-                    base_vec.sort();
-                    asc_sets.push((lbl, base_vec));
-                }
-            }
-
-            let mut costume_variants: Vec<(String, Vec<String>)> = Vec::new();
-            if let Some(c_obj) = asc_add.get("costume").and_then(|v| v.as_object()) {
-                for (cid, arr_val) in c_obj {
-                    if let Some(items_arr) = arr_val.as_array() {
-                        if items_arr.is_empty() {
-                            continue;
-                        }
-                        let mut s: HashSet<String> = HashSet::new();
-                        s.insert(format!("svt:{}", id));
-                        s.insert("hasCostume".to_string());
-                        for t in items_arr {
-                            let tn = val_str(t.get("name"));
-                            if !tn.is_empty() && tn != "unknown" {
-                                s.insert(tn.clone());
-                                trait_set.insert(tn);
-                            }
-                        }
-                        let mut v: Vec<String> = s.into_iter().collect();
-                        v.sort();
-                        let mut base_vec: Vec<String> = base_trait_set.iter().cloned().collect();
-                        base_vec.sort();
-                        if v != base_vec {
-                            has_diff = true;
-                        }
-                        let cname = costume_meta
-                            .and_then(|m| m.get(cid))
-                            .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
-                            .and_then(|n| n.as_str())
-                            .map(|s| format!("灵衣·{}", s))
-                            .unwrap_or_else(|| "灵衣".to_string());
-                        costume_variants.push((cname, v));
-                    }
-                }
-            }
-
-            if has_diff {
-                // Merge identical ascension stages (e.g. "初始/一破/二破" vs "三破")
-                for (lbl, tvec) in asc_sets {
-                    if let Some(existing) = stage_traits.iter_mut().find(|x| x.traits == tvec) {
-                        existing.label = format!("{}/{}", existing.label, lbl);
-                    } else {
-                        stage_traits.push(StageTraitVariant {
-                            label: lbl.to_string(),
-                            traits: tvec,
-                        });
-                    }
-                }
-                for (clbl, tvec) in costume_variants {
-                    if let Some(existing) = stage_traits.iter_mut().find(|x| x.traits == tvec) {
-                        existing.label = format!("{}/{}", existing.label, clbl);
-                    } else {
-                        stage_traits.push(StageTraitVariant {
-                            label: clbl,
-                            traits: tvec,
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut traits: Vec<String> = trait_set.into_iter().collect();
-        traits.sort();
-
-        let mut buff_tags: Vec<BuffTag> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut bond_aura_bonus = 0.0_f64;
-
-        let mut latest_skills: HashMap<u32, &Value> = HashMap::new();
-        let mut skill_details: Vec<ServantSkillDetail> = Vec::new();
-        let mut skill_num_max_prio: HashMap<u32, u32> = HashMap::new();
-        let mut skill_num_counts: HashMap<u32, usize> = HashMap::new();
-
-        if let Some(skills) = raw.get("skills").and_then(|v| v.as_array()) {
-            for sk in skills {
-                let num = val_u32(sk.get("num"));
-                let prio = val_u32(sk.get("priority"));
-                *skill_num_counts.entry(num).or_insert(0) += 1;
-                let max_p = skill_num_max_prio.entry(num).or_insert(0);
-                if prio > *max_p {
-                    *max_p = prio;
-                }
-                match latest_skills.get(&num) {
-                    Some(prev) if val_u32(prev.get("priority")) > prio => {}
-                    _ => {
-                        latest_skills.insert(num, sk);
-                    }
-                }
-            }
-            for sk in skills {
-                let num = val_u32(sk.get("num"));
-                if num == 0 {
-                    continue;
-                }
-                let prio = val_u32(sk.get("priority"));
-                let strength_status = val_u32(sk.get("strengthStatus"));
-                let detail_str = val_str(sk.get("detail"));
-                let has_multi = skill_num_counts.get(&num).copied().unwrap_or(0) > 1;
-                let is_latest = prio >= skill_num_max_prio.get(&num).copied().unwrap_or(0);
-                let is_strengthened =
-                    (has_multi && is_latest) || strength_status >= 2 || detail_str.contains('▲');
-                let cool_down: Vec<u32> = sk
-                    .get("coolDown")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
-                    .unwrap_or_default();
-                let scalings = sk
-                    .get("functions")
-                    .and_then(|v| v.as_array())
-                    .map(|fns| extract_skill_scalings(fns, &trait_names))
-                    .unwrap_or_default();
-                skill_details.push(ServantSkillDetail {
-                    id: val_u32(sk.get("id")),
-                    num,
-                    priority: prio,
-                    is_strengthened,
-                    name: val_str(sk.get("name")),
-                    icon: val_str(sk.get("icon")),
-                    detail: detail_str,
-                    cool_down,
-                    scalings,
-                });
-            }
-            skill_details.sort_by(|a, b| a.num.cmp(&b.num).then(b.priority.cmp(&a.priority)));
-        }
-
-        let mut skill_special_targets: Vec<NpSpecialTarget> = Vec::new();
-        let mut seen_skill_sp: HashSet<(String, String)> = HashSet::new();
-        let mut self_np_charge: u32 = 0;
-        let mut conditional_self_np_charge: u32 = 0;
-        let mut conditional_slot_hints: Vec<String> = Vec::new();
-
-        let extract_skill_self_np = |sk: &Value| -> u32 {
-            let mut max_np: u32 = 0;
-            if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
-                for f in fns {
-                    if val_str(f.get("funcType")) == "gainNp" {
-                        let tgt = val_str(f.get("funcTargetType"));
-                        if matches!(
-                            tgt.as_str(),
-                            "self" | "ptAll" | "ptFull" | "ptAllIndiv" | "ptOne"
-                        ) {
-                            let sv = extract_sval_value(f);
-                            if sv > 0 {
-                                let np = ((sv as f64) / 100.0).round() as u32;
-                                if np > max_np {
-                                    max_np = np;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            max_np
-        };
-
-        let all_raw_skills: Vec<&Value> = raw
-            .get("skills")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().collect())
-            .unwrap_or_default();
-
-        for num in [1u32, 2, 3] {
-            let mut slot_latest_np: u32 = 0;
-            if let Some(sk) = latest_skills.get(&num) {
-                let sname = val_str(sk.get("name"));
-                if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
-                    bond_aura_bonus += parse_functions_into_buffs(
-                        fns,
-                        "skill",
-                        Some(num),
-                        &sname,
-                        &trait_names,
-                        &mut buff_tags,
-                        &mut seen,
-                    );
-                    for f in fns {
-                        extract_func_special_targets(
-                            f,
-                            Some("skill_buff"),
-                            &trait_id_map,
-                            &trait_names,
-                            &mut skill_special_targets,
-                            &mut seen_skill_sp,
-                        );
-                    }
-                    slot_latest_np = extract_skill_self_np(sk);
-                }
-            }
-            // Check alternate/stage-specific skill variants in the same slot (e.g. Melusine S3 1~2破 100% charge)
-            let mut slot_branch_max_np = slot_latest_np;
-            let mut slot_branch_name = String::new();
-            for sk in &all_raw_skills {
-                if val_u32(sk.get("num")) != num {
-                    continue;
-                }
-                let np = extract_skill_self_np(sk);
-                if np > slot_branch_max_np {
-                    slot_branch_max_np = np;
-                    slot_branch_name = val_str(sk.get("name"));
-                }
-            }
-            self_np_charge = self_np_charge.saturating_add(slot_latest_np);
-            conditional_self_np_charge =
-                conditional_self_np_charge.saturating_add(slot_branch_max_np);
-            if slot_branch_max_np > slot_latest_np {
-                conditional_slot_hints.push(format!(
-                    "技能{}({})分支 {}%",
-                    num, slot_branch_name, slot_branch_max_np
-                ));
-            }
-        }
-
-        let (mut np_forms, mut np_details) = parse_servant_nps(raw, &trait_id_map, &trait_names);
-
-        // Build multi-form / costume / transform profiles for ServantDetail
-        let mut forms: Vec<ServantFormProfile> = Vec::new();
-        let existing_sk_ids: HashSet<u32> = skill_details.iter().map(|s| s.id).collect();
-        let existing_np_ids: HashSet<u32> = np_details.iter().map(|n| n.id).collect();
-        let filter_ids = |ids: &[u32], set: &HashSet<u32>| -> Vec<u32> {
-            ids.iter().copied().filter(|x| set.contains(x)).collect()
-        };
-
-        if id == 800100 {
-            // Mash Kyrielight: 3 distinct story/costume forms (Paladin / Ortinax / Classic Part 1)
-            let paladin_sk = filter_ids(&[2476450, 970660, 133550], &existing_sk_ids);
-            let paladin_np = filter_ids(&[800197, 800107, 800108], &existing_np_ids);
-            if !paladin_sk.is_empty() || !paladin_np.is_empty() {
-                forms.push(ServantFormProfile {
-                    key: "paladin".to_string(),
-                    label: "圣骑士·帕拉丁".to_string(),
-                    subtitle: "奏章Ⅳ（盾/剑双宝具）".to_string(),
-                    class_name: class_name.clone(),
-                    skill_ids: paladin_sk,
-                    np_ids: paladin_np,
-                });
-            }
-            let ortinax_sk = filter_ids(&[744450, 460250, 2162350, 459550, 457000], &existing_sk_ids);
-            let ortinax_np = filter_ids(&[800196, 800106, 800105], &existing_np_ids);
-            if !ortinax_sk.is_empty() || !ortinax_np.is_empty() {
-                forms.push(ServantFormProfile {
-                    key: "ortinax".to_string(),
-                    label: "奥尔特瑙斯（灵衣）".to_string(),
-                    subtitle: "第二部异闻带灵衣".to_string(),
-                    class_name: class_name.clone(),
-                    skill_ids: ortinax_sk,
-                    np_ids: ortinax_np,
-                });
-            }
-            let classic_sk = filter_ids(&[236000, 2000, 133000, 1000], &existing_sk_ids);
-            let classic_np = filter_ids(&[800104, 800101], &existing_np_ids);
-            if !classic_sk.is_empty() || !classic_np.is_empty() {
-                forms.push(ServantFormProfile {
-                    key: "classic".to_string(),
-                    label: "常规形态（第一部）".to_string(),
-                    subtitle: "第一部默认灵基".to_string(),
-                    class_name: class_name.clone(),
-                    skill_ids: classic_sk,
-                    np_ids: classic_np,
-                });
-            }
-        } else if id == 205000 {
-            // Ptolemaios: dynamically derive card & target labels from bound NP data so labels never drift
-            let day_sk = filter_ids(&[2282550, 2283550, 2281650], &existing_sk_ids);
-            let day_np = filter_ids(&[205001], &existing_np_ids);
-            let night_sk = filter_ids(&[2282550, 2283550, 2281675], &existing_sk_ids);
-            let night_np = filter_ids(&[205002], &existing_np_ids);
-            let np_desc = |np_id: u32| -> (&'static str, &'static str, &'static str) {
-                if let Some(np) = np_details.iter().find(|n| n.id == np_id) {
-                    let card_s = match np.card.as_str() {
-                        "buster" => "红",
-                        "arts" => "蓝",
-                        "quick" => "绿",
-                        _ => "",
-                    };
-                    let tgt_short = match np.target_type.as_str() {
-                        "single" => "单",
-                        "aoe" => "群",
-                        _ => "辅",
-                    };
-                    let tgt_long = match np.target_type.as_str() {
-                        "single" => "单体",
-                        "aoe" => "全体",
-                        _ => "辅助",
-                    };
-                    (card_s, tgt_short, tgt_long)
-                } else {
-                    ("", "", "")
-                }
-            };
-            if !day_np.is_empty() && !night_np.is_empty() {
-                let (dc, dts, dtl) = np_desc(day_np[0]);
-                let (nc, nts, ntl) = np_desc(night_np[0]);
-                forms.push(ServantFormProfile {
-                    key: "day".to_string(),
-                    label: format!("青年·{}{}(1~2破)", dc, dts),
-                    subtitle: format!("昼形态 / {}{}宝具", dtl, dc),
-                    class_name: class_name.clone(),
-                    skill_ids: day_sk,
-                    np_ids: day_np,
-                });
-                forms.push(ServantFormProfile {
-                    key: "night".to_string(),
-                    label: format!("老年·{}{}(3破)", nc, nts),
-                    subtitle: format!("夜形态 / {}{}宝具", ntl, nc),
-                    class_name: class_name.clone(),
-                    skill_ids: night_sk,
-                    np_ids: night_np,
-                });
-            }
-        } else if let Some(alt_raw) = transform_raw_map.get(&id) {
-            // Cross-ID transformation (Jekyll <-> Hyde, Aoko <-> Super Aoko)
-            let base_sk_ids: Vec<u32> = skill_details.iter().map(|s| s.id).collect();
-            let base_np_ids: Vec<u32> = np_details.iter().map(|n| n.id).collect();
-            let alt_class = val_str(alt_raw.get("className"));
-            let mut alt_sk_ids: Vec<u32> = Vec::new();
-            let mut alt_slot_max_np: HashMap<u32, u32> = HashMap::new();
-            if let Some(alt_skills) = alt_raw.get("skills").and_then(|v| v.as_array()) {
-                for sk in alt_skills {
-                    let num = val_u32(sk.get("num"));
-                    if num == 0 {
-                        continue;
-                    }
-                    let sid = val_u32(sk.get("id"));
-                    let prio = val_u32(sk.get("priority"));
-                    let detail_str = val_str(sk.get("detail"));
-                    let cool_down: Vec<u32> = sk
-                        .get("coolDown")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().map(|x| val_u32(Some(x))).collect())
-                        .unwrap_or_default();
-                    let scalings = sk
-                        .get("functions")
-                        .and_then(|v| v.as_array())
-                        .map(|fns| extract_skill_scalings(fns, &trait_names))
-                        .unwrap_or_default();
-                    let np_val = extract_skill_self_np(sk);
-                    let e = alt_slot_max_np.entry(num).or_insert(0);
-                    if np_val > *e {
-                        *e = np_val;
-                    }
-                    if !skill_details.iter().any(|x| x.id == sid) {
-                        skill_details.push(ServantSkillDetail {
-                            id: sid,
-                            num,
-                            priority: prio,
-                            is_strengthened: detail_str.contains('▲'),
-                            name: val_str(sk.get("name")),
-                            icon: val_str(sk.get("icon")),
-                            detail: detail_str,
-                            cool_down,
-                            scalings,
-                        });
-                    }
-                    alt_sk_ids.push(sid);
-                }
-            }
-            let alt_total_np: u32 = alt_slot_max_np.values().copied().sum();
-            if alt_total_np > conditional_self_np_charge {
-                conditional_self_np_charge = alt_total_np;
-                conditional_slot_hints.push(format!("变身形态可达 {}%", alt_total_np));
-            }
-            let (alt_forms, alt_nps) = parse_servant_nps(alt_raw, &trait_id_map, &trait_names);
-            for mut af in alt_forms {
-                af.is_switchable = true;
-                if !np_forms.iter().any(|x| x.id == af.id) {
-                    np_forms.push(af);
-                }
-            }
-            let mut alt_np_ids: Vec<u32> = Vec::new();
-            for np in alt_nps {
-                alt_np_ids.push(np.id);
-                if !np_details.iter().any(|x| x.id == np.id) {
-                    np_details.push(np);
-                }
-            }
-            let (alt_label, alt_sub) = if id == 600700 {
-                ("海德形态（狂阶变身）", "宝具变身后形态")
-            } else {
-                ("超级青子（宝具变身）", "宝具变身后形态")
-            };
-            forms.push(ServantFormProfile {
-                key: "normal".to_string(),
-                label: "通常形态".to_string(),
-                subtitle: "初始灵基状态".to_string(),
-                class_name: class_name.clone(),
-                skill_ids: base_sk_ids,
-                np_ids: base_np_ids,
-            });
-            forms.push(ServantFormProfile {
-                key: "transformed".to_string(),
-                label: alt_label.to_string(),
-                subtitle: alt_sub.to_string(),
-                class_name: if alt_class.is_empty() {
-                    class_name.clone()
-                } else {
-                    alt_class
-                },
-                skill_ids: alt_sk_ids,
-                np_ids: alt_np_ids,
-            });
-        } else if np_forms.len() > 1 {
-            // Multi-NP switchable servants (Melusine, Space Ishtar, EMIYA, UDK-Barghest, etc.)
-            for (idx, f) in np_forms.iter().enumerate() {
-                let card_cn = match f.card.as_str() {
-                    "buster" => "红",
-                    "arts" => "蓝",
-                    "quick" => "绿",
-                    _ => "",
-                };
-                let tgt_cn = match f.target_type.as_str() {
-                    "single" => "单体",
-                    "aoe" => "群体",
-                    _ => "辅助",
-                };
-                forms.push(ServantFormProfile {
-                    key: format!("np_{}", f.id),
-                    label: format!("{}·{}{}", card_cn, tgt_cn, if idx == 0 { "（默认）" } else { "（切换）" }),
-                    subtitle: f.name.clone(),
-                    class_name: class_name.clone(),
-                    skill_ids: vec![],
-                    np_ids: vec![f.id],
-                });
-            }
-        }
-
-        if let Some(nps) = raw.get("noblePhantasms").and_then(|v| v.as_array()) {
-            // Parse buff tags from all selected active NP forms
-            let active_np_ids: HashSet<u32> = np_forms.iter().map(|f| f.id).collect();
-            for np in nps {
-                let np_id = val_u32(np.get("id"));
-                if !active_np_ids.is_empty() && !active_np_ids.contains(&np_id) {
-                    continue;
-                }
-                let np_name = val_str(np.get("name"));
-                if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
-                    bond_aura_bonus += parse_functions_into_buffs(
-                        fns,
-                        "np",
-                        None,
-                        &np_name,
-                        &trait_names,
-                        &mut buff_tags,
-                        &mut seen,
-                    );
-                }
-            }
-        }
-
-        let mut class_passives: Vec<ServantPassiveDetail> = Vec::new();
-        if let Some(passives) = raw.get("classPassive").and_then(|v| v.as_array()) {
-            for p in passives {
-                let pname = val_str(p.get("name"));
-                class_passives.push(ServantPassiveDetail {
-                    id: val_u32(p.get("id")),
-                    name: pname.clone(),
-                    icon: val_str(p.get("icon")),
-                    detail: val_str(p.get("detail")),
-                });
-                if let Some(fns) = p.get("functions").and_then(|v| v.as_array()) {
-                    bond_aura_bonus += parse_functions_into_buffs(
-                        fns,
-                        "passive",
-                        None,
-                        &pname,
-                        &trait_names,
-                        &mut buff_tags,
-                        &mut seen,
-                    );
-                }
-            }
-        }
-
-        let mut append_passives: Vec<ServantPassiveDetail> = Vec::new();
-        if let Some(appends) = raw.get("appendPassive").and_then(|v| v.as_array()) {
-            for ap in appends {
-                if let Some(sk) = ap.get("skill") {
-                    append_passives.push(ServantPassiveDetail {
-                        id: val_u32(sk.get("id")),
-                        name: val_str(sk.get("name")),
-                        icon: val_str(sk.get("icon")),
-                        detail: val_str(sk.get("detail")),
-                    });
-                }
-            }
-        }
-
-        let bond_equip_id_raw = val_u32(raw.get("bondEquip"));
-        let mut bond_equip_name = String::new();
-        let mut bond_equip_detail = String::new();
-        let mut bond_equip_face = String::new();
-        if bond_equip_id_raw > 0 {
-            if let Some(beq_parsed) = parsed_equip_by_id.get(&bond_equip_id_raw) {
-                bond_equip_name = beq_parsed.name.clone();
-                bond_equip_detail = beq_parsed.detail.clone();
-                bond_equip_face = beq_parsed.face.clone();
-            }
-            if let Some(beq) = equip_by_id.get(&bond_equip_id_raw) {
-                let bname = val_str(beq.get("name"));
-                if let Some(skills) = beq.get("skills").and_then(|v| v.as_array()) {
-                    for sk in skills {
-                        if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
-                            parse_functions_into_buffs(
-                                fns,
-                                "bond_ce",
-                                None,
-                                &bname,
-                                &trait_names,
-                                &mut buff_tags,
-                                &mut seen,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        servant_details.push(ServantDetail {
-            id,
-            atk_base,
-            atk_max,
-            hp_base,
-            hp_max,
-            atk_lv90,
-            hp_lv90,
-            atk_lv100,
-            hp_lv100,
-            atk_lv120,
-            hp_lv120,
-            atk_growth,
-            hp_growth,
-            star_absorb,
-            star_gen,
-            instant_death_chance,
-            attribute: attribute.clone(),
-            gender: gender.clone(),
-            cards: cards.clone(),
-            hits,
-            np_rate,
-            illustrator,
-            cv,
-            chara_graphs,
-            forms,
-            skills: skill_details,
-            noble_phantasms: np_details,
-            class_passives,
-            append_passives,
-        });
-
-        let (cond_charge_final, cond_hint_final) = if conditional_self_np_charge > self_np_charge {
-            (
-                conditional_self_np_charge,
-                conditional_slot_hints.join(" / "),
-            )
-        } else {
-            (0, String::new())
-        };
-
-        servants.push(MasterServant {
-            id,
-            collection_no,
-            name,
-            cn_name,
-            class_name,
-            rarity,
-            cost,
-            face,
-            atk_max,
-            hp_max,
-            attribute,
-            gender,
-            cards,
-            np_forms,
-            skill_special_targets,
-            self_np_charge,
-            conditional_self_np_charge: cond_charge_final,
-            conditional_self_np_hint: cond_hint_final,
-            bond_growth,
-            traits,
-            stage_traits,
-            has_costume,
-            buff_tags,
-            bond_aura_bonus,
-            bond_equip_id: if bond_equip_id_raw > 0 {
-                Some(bond_equip_id_raw)
-            } else {
-                None
-            },
-            bond_equip_name,
-            bond_equip_detail,
-            bond_equip_face,
-        });
     }
 
     // Apply valentine_svt_id back onto equips AND ensure CE-only bond events (e.g. 80273) appear in event_bonus_map
@@ -2540,13 +3582,15 @@ pub async fn fetch_and_build_cn_master(
         if let Some(&svt_id) = valentine_owner.get(&eq.id) {
             eq.valentine_svt_id = Some(svt_id);
         }
-        for rule in &eq.bond_rules {
-            if let Some(eid) = rule.event_id {
-                if !event_bonus_map.contains_key(&eid) {
-                    let ev_name = extract_event_title_from_detail(&eq.event_detail)
-                        .or_else(|| extract_event_title_from_detail(&eq.detail))
-                        .unwrap_or_else(|| format!("活动 #{}", eid));
-                    event_bonus_map.insert(eid, (ev_name, HashMap::new()));
+        if eq.server_status == "cn" {
+            for rule in &eq.bond_rules {
+                if let Some(eid) = rule.event_id {
+                    if !event_bonus_map.contains_key(&eid) {
+                        let ev_name = extract_event_title_from_detail(&eq.event_detail)
+                            .or_else(|| extract_event_title_from_detail(&eq.detail))
+                            .unwrap_or_else(|| format!("活动 #{}", eid));
+                        event_bonus_map.insert(eid, (ev_name, HashMap::new()));
+                    }
                 }
             }
         }
@@ -2608,7 +3652,7 @@ pub async fn fetch_and_build_cn_master(
     // Most recent CN events first
     event_bonuses.sort_by(|a, b| b.event_id.cmp(&a.event_id));
 
-    let revision = format!("v10-{}", Local::now().timestamp_millis());
+    let revision = format!("v11_{}", Local::now().timestamp_millis());
     let data = MasterData {
         revision,
         updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -2620,7 +3664,192 @@ pub async fn fetch_and_build_cn_master(
         command_codes,
         event_bonuses,
         trait_names,
+        has_jp_data: jp_svt_opt.is_some(),
+        jp_servant_count,
+        jp_equip_count,
     };
+
+    (data, servant_details)
+}
+
+async fn fetch_required_json_with_retry<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    err_ctx: &str,
+) -> Result<T> {
+    let max_attempts = 2usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=max_attempts {
+        match client.get(url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => match ok_resp.json::<T>().await {
+                    Ok(parsed) => return Ok(parsed),
+                    Err(e) => {
+                        eprintln!(
+                            "[master] {} parse failed (attempt {}/{}): {}",
+                            label, attempt, max_attempts, e
+                        );
+                        last_err = Some(anyhow::Error::new(e).context(err_ctx.to_string()));
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "[master] {} HTTP status error (attempt {}/{}): {}",
+                        label, attempt, max_attempts, e
+                    );
+                    last_err = Some(anyhow::Error::new(e).context(err_ctx.to_string()));
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "[master] {} request failed (attempt {}/{}): {}",
+                    label, attempt, max_attempts, e
+                );
+                last_err = Some(anyhow::Error::new(e).context(err_ctx.to_string()));
+            }
+        }
+        if attempt < max_attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", err_ctx)))
+}
+
+async fn fetch_optional_json_with_retry<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    max_attempts: usize,
+) -> Option<T> {
+    for attempt in 1..=max_attempts {
+        match client.get(url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => match ok_resp.json::<T>().await {
+                    Ok(parsed) => return Some(parsed),
+                    Err(e) => {
+                        eprintln!(
+                            "[master] optional {} parse failed (attempt {}/{}): {}",
+                            label, attempt, max_attempts, e
+                        );
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "[master] optional {} HTTP status error (attempt {}/{}): {}",
+                        label, attempt, max_attempts, e
+                    );
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "[master] optional {} request failed (attempt {}/{}): {}",
+                    label, attempt, max_attempts, e
+                );
+            }
+        }
+        if attempt < max_attempts {
+            let backoff_ms = 800 * (attempt as u64);
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        }
+    }
+    None
+}
+
+pub async fn fetch_and_build_cn_master(
+    _app_data_dir: &PathBuf,
+) -> Result<(MasterData, Vec<ServantDetail>)> {
+    let client = reqwest::Client::builder()
+        .user_agent("FGOBondTool/0.8")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(150))
+        .build()?;
+
+    // Wave 1: CN core endpoints + enums (reduces simultaneous connection contention on api.atlasacademy.io)
+    let svt_fut = fetch_required_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_CN_SERVANTS_URL,
+        "CN/nice_servant",
+        "拉取或解析国服从者数据失败",
+    );
+    let equip_fut = fetch_required_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_CN_EQUIPS_URL,
+        "CN/nice_equip",
+        "拉取或解析国服礼装数据失败",
+    );
+    let item_fut = fetch_required_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_CN_ITEMS_URL,
+        "CN/nice_item",
+        "拉取或解析国服道具数据失败",
+    );
+    let cc_fut = fetch_required_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_CN_COMMAND_CODES_URL,
+        "CN/nice_command_code",
+        "拉取或解析国服指令纹章数据失败",
+    );
+    let enums_fut = fetch_optional_json_with_retry::<Value>(
+        &client,
+        ATLAS_CN_ENUMS_URL,
+        "CN/nice_enums",
+        2,
+    );
+
+    let (svt_res, equip_res, item_res, cc_res, enums_opt) =
+        tokio::join!(svt_fut, equip_fut, item_fut, cc_fut, enums_fut);
+    let (svt_resp, equip_resp, item_resp, cc_resp) = (svt_res?, equip_res?, item_res?, cc_res?);
+
+    // Wave 2: Auxiliary CN release timestamps + JP future-sight (graceful degradation with retries)
+    let wars_fut = fetch_optional_json_with_retry::<Vec<RawWar>>(
+        &client,
+        ATLAS_CN_WARS_URL,
+        "CN/nice_war",
+        2,
+    );
+    let shops_fut = fetch_optional_json_with_retry::<Vec<RawShop>>(
+        &client,
+        ATLAS_CN_SHOPS_URL,
+        "CN/nice_shop",
+        2,
+    );
+    let jp_svt_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_JP_SERVANTS_URL,
+        "JP/nice_servant",
+        3,
+    );
+    let jp_equip_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+        &client,
+        ATLAS_JP_EQUIPS_URL,
+        "JP/nice_equip",
+        3,
+    );
+
+    let (wars_opt, shops_opt, jp_svt_opt, jp_equip_opt) =
+        tokio::join!(wars_fut, shops_fut, jp_svt_fut, jp_equip_fut);
+    let effective_jp_equips = if jp_svt_opt.is_some() {
+        jp_equip_opt.as_deref()
+    } else {
+        None
+    };
+    let (quest_open_map, costume_open_map) = build_open_timestamp_maps(wars_opt, shops_opt);
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let (data, servant_details) = build_master_from_raw(
+        now_ts,
+        &svt_resp,
+        &equip_resp,
+        &item_resp,
+        &cc_resp,
+        enums_opt.as_ref(),
+        &quest_open_map,
+        &costume_open_map,
+        jp_svt_opt.as_deref(),
+        effective_jp_equips,
+    );
 
     // Note: Caller writes SQLite servant_details with `data.revision` FIRST, then calls `save_master_json`
     // so summary JSON and SQLite details never get stuck on mismatched revisions!
@@ -2820,6 +4049,9 @@ mod tests {
             command_codes: vec![],
             event_bonuses: vec![],
             trait_names: HashMap::new(),
+            has_jp_data: false,
+            jp_servant_count: 0,
+            jp_equip_count: 0,
         };
         let mk_detail = |atk: u32| ServantDetail {
             id: 100100,
@@ -2862,7 +4094,7 @@ mod tests {
         );
 
         // 2. Inject JSON write failure by creating a directory at tmp JSON path
-        let blocking_tmp = tmp_dir.join(format!("master_cn_v10.{}.tmp", std::process::id()));
+        let blocking_tmp = tmp_dir.join(format!("master_cn_v11.{}.tmp", std::process::id()));
         std::fs::create_dir_all(&blocking_tmp).unwrap();
         let err = commit_master_update(&db, &tmp_dir, &mk_master("rev-2"), &[mk_detail(123456)]);
         assert!(err.is_err());
@@ -2878,5 +4110,461 @@ mod tests {
         assert!(db.get_servant_detail(100100, Some("rev-2")).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_cn_upcoming_skill_excluded_from_current_and_present_in_jp_shadow() {
+        let now_ts: i64 = 1_798_310_000;
+        let future_ts: i64 = now_ts + 86_400 * 7;
+        let mut quest_open_map = HashMap::new();
+        quest_open_map.insert(91009999, future_ts);
+        let costume_open_map = HashMap::new();
+
+        let cn_svts = vec![json!({
+            "type": "normal",
+            "id": 100100,
+            "collectionNo": 2,
+            "name": "阿尔托莉雅·潘德拉贡",
+            "className": "saber",
+            "rarity": 5,
+            "cost": 16,
+            "traits": [{"id": 2, "name": "genderFemale"}],
+            "skills": [
+                {
+                    "id": 1001, "num": 1, "priority": 1, "condQuestId": 0,
+                    "name": "直感 A", "detail": "获得暴击星",
+                    "functions": [{
+                        "funcType": "gainNp", "funcTargetType": "self",
+                        "svals": [{"Value": 2000}]
+                    }]
+                },
+                {
+                    "id": 1002, "num": 1, "priority": 2, "condQuestId": 91009999,
+                    "name": "理想乡之骑士 EX", "detail": "自身NP增加50% & 攻击力提升▲",
+                    "functions": [
+                        {
+                            "funcType": "gainNp", "funcTargetType": "self",
+                            "svals": [{"Value": 5000}]
+                        },
+                        {
+                            "funcType": "addState", "funcTargetType": "ptAll",
+                            "svals": [{"Value": 200}],
+                            "buffs": [{"type": "upAtk"}]
+                        }
+                    ]
+                }
+            ],
+            "noblePhantasms": [{
+                "id": 100101, "num": 1, "priority": 101, "card": "buster", "name": "誓约胜利之剑",
+                "functions": [{"funcType": "damageNp", "funcTargetType": "enemyAll", "svals": [{"Value": 4000}]}]
+            }]
+        })];
+
+        let (master, details) = build_master_from_raw(
+            now_ts,
+            &cn_svts,
+            &[],
+            &[],
+            &[],
+            None,
+            &quest_open_map,
+            &costume_open_map,
+            None,
+            None,
+        );
+
+        assert_eq!(master.servants.len(), 1);
+        let svt = &master.servants[0];
+        assert_eq!(svt.server_status, "cn");
+        assert!(svt.has_upcoming_cn_content);
+        assert!(!svt.has_jp_upgrade);
+        // CN-current MUST exclude future skill 1002 (50% charge + atk_up)
+        assert_eq!(svt.self_np_charge, 20);
+        assert!(!svt.buff_tags.iter().any(|b| b.category == "atk_up"));
+        // JP/future shadow MUST include future skill 1002
+        assert_eq!(svt.jp_self_np_charge, 50);
+        assert!(svt.jp_buff_tags.iter().any(|b| b.category == "atk_up"));
+
+        let det = &details[0];
+        let sk_open = det.skills.iter().find(|s| s.id == 1001).unwrap();
+        let sk_future = det.skills.iter().find(|s| s.id == 1002).unwrap();
+        assert_eq!(sk_open.availability, "cn");
+        assert_eq!(sk_open.open_at, None);
+        assert_eq!(sk_future.availability, "cn_upcoming");
+        assert_eq!(sk_future.cond_quest_id, 91009999);
+        assert_eq!(sk_future.open_at, Some(future_ts));
+        assert!(sk_future.is_strengthened);
+    }
+
+    #[test]
+    fn test_cn_unopened_costume_strips_has_costume_from_cn_and_keeps_in_jp_traits() {
+        let now_ts: i64 = 1_798_310_000;
+        let future_ts: i64 = now_ts + 86_400 * 3;
+        let quest_open_map = HashMap::new();
+        let mut costume_open_map = HashMap::new();
+        costume_open_map.insert(
+            (4000100, 11),
+            CostumeOpenInfo {
+                opened_at: future_ts,
+                label: Some("地球总统".to_string()),
+            },
+        );
+
+        // Even if Atlas pre-baked `hasCostume` (2780/2690) into CN raw traits, when ALL costumes have openedAt > now_ts,
+        // CN-current MUST NOT grant `hasCostume`, while jp_traits MUST keep `hasCostume`.
+        let cn_svts = vec![json!({
+            "type": "normal",
+            "id": 4000100,
+            "collectionNo": 444,
+            "name": "Ｕ－奥尔加玛丽",
+            "className": "unBeast",
+            "rarity": 5,
+            "cost": 16,
+            "traits": [
+                {"id": 2, "name": "genderFemale"},
+                {"id": 2780, "name": "hasCostume"}
+            ],
+            "extraAssets": {
+                "charaGraph": {
+                    "ascension": {"1": "https://example.com/1.png"},
+                    "costume": {"4000130": "https://example.com/4000130a.png"}
+                }
+            },
+            "ascensionAdd": {
+                "individuality": {
+                    "costume": {
+                        "4000130": [
+                            {"id": 2, "name": "genderFemale"},
+                            {"id": 2076, "name": "superGiant"}
+                        ]
+                    }
+                }
+            },
+            "skills": [],
+            "noblePhantasms": []
+        })];
+
+        let (master, details) = build_master_from_raw(
+            now_ts,
+            &cn_svts,
+            &[],
+            &[],
+            &[],
+            None,
+            &quest_open_map,
+            &costume_open_map,
+            None,
+            None,
+        );
+
+        let svt = &master.servants[0];
+        assert!(svt.has_upcoming_cn_content);
+        assert_eq!(svt.upcoming_costume_open_at, Some(future_ts));
+        assert!(!svt.has_costume);
+        assert!(!svt.traits.iter().any(|t| t == "hasCostume"));
+        assert!(!svt.traits.iter().any(|t| t == "superGiant"));
+        assert!(svt.jp_traits.iter().any(|t| t == "hasCostume"));
+        assert!(svt.jp_traits.iter().any(|t| t == "superGiant"));
+
+        let cg_costume = details[0]
+            .chara_graphs
+            .iter()
+            .find(|c| c.stage == "costume:4000130")
+            .unwrap();
+        assert_eq!(cg_costume.availability, "cn_upcoming");
+        assert_eq!(cg_costume.open_at, Some(future_ts));
+        assert_eq!(cg_costume.label, "灵衣·地球总统");
+    }
+
+    #[test]
+    fn test_jp_merge_jp_only_servant_equip_and_cn_servant_jp_upgrade() {
+        let now_ts: i64 = 1_798_310_000;
+        let quest_open_map = HashMap::new();
+        let costume_open_map = HashMap::new();
+
+        let cn_svts = vec![json!({
+            "type": "normal",
+            "id": 100100,
+            "collectionNo": 2,
+            "name": "阿尔托莉雅·潘德拉贡",
+            "className": "saber",
+            "rarity": 5,
+            "cost": 16,
+            "traits": [{"id": 2, "name": "genderFemale"}],
+            "skills": [{
+                "id": 1001, "num": 1, "priority": 1, "condQuestId": 0,
+                "name": "领导力 B", "detail": "己方全体攻击力提升",
+                "functions": [{
+                    "funcType": "addState", "funcTargetType": "ptAll",
+                    "svals": [{"Value": 180}],
+                    "buffs": [{"type": "upAtk"}]
+                }]
+            }],
+            "noblePhantasms": [{
+                "id": 100101, "num": 1, "priority": 101, "card": "buster", "name": "誓约胜利之剑",
+                "functions": [{"funcType": "damageNp", "funcTargetType": "enemyAll", "svals": [{"Value": 4000}]}]
+            }]
+        })];
+
+        let jp_svts = vec![
+            // Same CN servant 100100 with extra JP-only skill upgrade (id 2695650 adding 30% NP charge)
+            json!({
+                "type": "normal",
+                "id": 100100,
+                "collectionNo": 2,
+                "name": "アルトリア・ペンドラゴン",
+                "className": "saber",
+                "rarity": 5,
+                "cost": 16,
+                "traits": [{"id": 2, "name": "genderFemale"}],
+                "skills": [
+                    {
+                        "id": 1001, "num": 1, "priority": 1, "condQuestId": 0,
+                        "name": "カリスマ B", "detail": "味方全体の攻撃力をアップ",
+                        "functions": [{
+                            "funcType": "addState", "funcTargetType": "ptAll",
+                            "svals": [{"Value": 180}],
+                            "buffs": [{"type": "upAtk"}]
+                        }]
+                    },
+                    {
+                        "id": 2695650, "num": 1, "priority": 2, "condQuestId": 91019999,
+                        "name": "理想郷の騎士 EX", "detail": "攻撃力アップ & NP30%チャージ▲",
+                        "functions": [
+                            {
+                                "funcType": "addState", "funcTargetType": "ptAll",
+                                "svals": [{"Value": 200}],
+                                "buffs": [{"type": "upAtk"}]
+                            },
+                            {
+                                "funcType": "gainNp", "funcTargetType": "self",
+                                "svals": [{"Value": 3000}]
+                            }
+                        ]
+                    }
+                ],
+                "noblePhantasms": [{
+                    "id": 100101, "num": 1, "priority": 101, "card": "buster", "name": "約束された勝利の剣",
+                    "functions": [{"funcType": "damageNp", "funcTargetType": "enemyAll", "svals": [{"Value": 4000}]}]
+                }]
+            }),
+            // JP-only servant #461 Lord Logres (106500) mapped in jp_names.json
+            json!({
+                "type": "normal",
+                "id": 106500,
+                "collectionNo": 461,
+                "name": "ロード・ログレス",
+                "className": "saber",
+                "rarity": 5,
+                "cost": 16,
+                "traits": [{"id": 2, "name": "genderFemale"}],
+                "skills": [{
+                    "id": 2600001, "num": 1, "priority": 1, "condQuestId": 0,
+                    "name": "ログレスの加護 EX", "detail": "自身NP50%増加",
+                    "functions": [{
+                        "funcType": "gainNp", "funcTargetType": "self",
+                        "svals": [{"Value": 5000}]
+                    }]
+                }],
+                "noblePhantasms": [{
+                    "id": 106501, "num": 1, "priority": 101, "card": "buster", "name": "ロンゴミニアド",
+                    "functions": [{"funcType": "damageNp", "funcTargetType": "enemyAll", "svals": [{"Value": 3000}]}]
+                }]
+            }),
+        ];
+
+        let jp_equips = vec![json!({
+            "type": "servantEquip",
+            "id": 9409210,
+            "collectionNo": 2583,
+            "name": "記憶の大図書館",
+            "rarity": 5,
+            "cost": 12,
+            "skills": [{
+                "num": 1, "condLimitCount": 4,
+                "detail": "クエストクリア時に得られる〔中立〕特性の絆を20%増やす[最大解放]",
+                "functions": [{
+                    "funcType": "servantFriendshipUp", "funcTargetType": "ptFull",
+                    "functvals": [{"id": 302, "name": "alignmentNeutral"}],
+                    "svals": [{"RateCount": 200}]
+                }]
+            }]
+        })];
+
+        let (master, details) = build_master_from_raw(
+            now_ts,
+            &cn_svts,
+            &[],
+            &[],
+            &[],
+            None,
+            &quest_open_map,
+            &costume_open_map,
+            Some(&jp_svts),
+            Some(&jp_equips),
+        );
+
+        assert!(master.has_jp_data);
+        assert_eq!(master.jp_servant_count, 1);
+        assert_eq!(master.jp_equip_count, 1);
+        assert_eq!(master.servants.len(), 2);
+
+        // Check CN servant with JP upgrade
+        let artoria = master.servants.iter().find(|s| s.id == 100100).unwrap();
+        assert_eq!(artoria.server_status, "cn");
+        assert!(artoria.has_jp_upgrade);
+        assert_eq!(artoria.self_np_charge, 0);
+        assert_eq!(artoria.jp_self_np_charge, 30);
+        let artoria_det = details.iter().find(|d| d.id == 100100).unwrap();
+        let jp_sk = artoria_det.skills.iter().find(|s| s.id == 2695650).unwrap();
+        assert_eq!(jp_sk.availability, "jp_only");
+        assert!(jp_sk.is_strengthened);
+
+        // Check JP-only servant
+        let logres = master.servants.iter().find(|s| s.id == 106500).unwrap();
+        assert_eq!(logres.server_status, "jp_only");
+        assert_eq!(logres.name, "洛格雷斯之主");
+        assert_eq!(logres.cn_name, "ロード・ログレス");
+        assert_eq!(logres.self_np_charge, 50);
+        assert_eq!(logres.jp_self_np_charge, 50);
+        let logres_det = details.iter().find(|d| d.id == 106500).unwrap();
+        assert_eq!(logres_det.skills[0].availability, "jp_only");
+        assert_eq!(logres_det.noble_phantasms[0].availability, "jp_only");
+
+        // Check JP-only CE
+        let ce = master.equips.iter().find(|e| e.id == 9409210).unwrap();
+        assert_eq!(ce.server_status, "jp_only");
+        assert_eq!(ce.name, "记忆的大图书馆");
+        assert!(ce.is_bond_ce);
+        assert_eq!(ce.bonus_type, "trait");
+        assert!((ce.bonus_value - 0.20).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_olga_marie_preloaded_cn_costume_without_trait_and_backward_compat() {
+        let now_ts: i64 = 1_798_310_000;
+        let quest_open_map = HashMap::new();
+        let costume_open_map = HashMap::new();
+
+        // Exact schema observed on Atlas Academy CN for Olga Marie (4000100):
+        // CN preloaded charaGraph.costume["4000130"] + ascensionAdd.costume["4000130"],
+        // WITHOUT hasCostume in CN traits and WITHOUT any shop/quest unlock yet; JP HAS hasCostume (2780).
+        let cn_svts = vec![json!({
+            "type": "normal",
+            "id": 4000100,
+            "collectionNo": 444,
+            "name": "Ｕ－奥尔加玛丽",
+            "className": "unBeast",
+            "rarity": 5,
+            "cost": 16,
+            "traits": [{"id": 2, "name": "genderFemale"}],
+            "extraAssets": {
+                "charaGraph": {
+                    "ascension": {"1": "https://static.atlasacademy.io/CN/CharaGraph/4000100/4000100a.png"},
+                    "costume": {"4000130": "https://static.atlasacademy.io/CN/CharaGraph/4000130/4000130a.png"}
+                }
+            },
+            "ascensionAdd": {
+                "individuality": {
+                    "costume": {
+                        "4000130": [{"id": 2, "name": "genderFemale"}, {"id": 2076, "name": "superGiant"}]
+                    }
+                }
+            },
+            "skills": [],
+            "noblePhantasms": []
+        })];
+        let jp_svts = vec![json!({
+            "type": "normal",
+            "id": 4000100,
+            "collectionNo": 444,
+            "name": "Ｕ－オルガマリー",
+            "className": "unBeast",
+            "rarity": 5,
+            "cost": 16,
+            "traits": [{"id": 2, "name": "genderFemale"}, {"id": 2780, "name": "hasCostume"}],
+            "extraAssets": {
+                "charaGraph": {
+                    "costume": {"4000130": "https://static.atlasacademy.io/JP/CharaGraph/4000130/4000130a.png"}
+                }
+            },
+            "ascensionAdd": {
+                "individuality": {
+                    "costume": {
+                        "4000130": [
+                            {"id": 2, "name": "genderFemale"},
+                            {"id": 2076, "name": "superGiant"},
+                            {"id": 2780, "name": "hasCostume"}
+                        ]
+                    }
+                }
+            },
+            "skills": [],
+            "noblePhantasms": []
+        })];
+
+        let (master, details) = build_master_from_raw(
+            now_ts,
+            &cn_svts,
+            &[],
+            &[],
+            &[],
+            None,
+            &quest_open_map,
+            &costume_open_map,
+            Some(&jp_svts),
+            None,
+        );
+
+        let olga = &master.servants[0];
+        assert!(!olga.has_costume);
+        assert!(!olga.traits.iter().any(|t| t == "hasCostume"));
+        assert!(olga.has_upcoming_cn_content);
+        assert!(olga.has_jp_upgrade);
+        assert!(olga.jp_traits.iter().any(|t| t == "hasCostume"));
+        assert!(olga.jp_traits.iter().any(|t| t == "superGiant"));
+        let cg = details[0]
+            .chara_graphs
+            .iter()
+            .find(|c| c.stage == "costume:4000130")
+            .unwrap();
+        assert_eq!(cg.availability, "cn_upcoming");
+
+        // Verify backward compatibility: deserializing legacy v10 MasterData JSON missing all Batch 3 fields
+        let legacy_json = json!({
+            "revision": "v10-123",
+            "updatedAt": "2026-12-25",
+            "region": "CN",
+            "servants": [],
+            "equips": [],
+            "traitNames": {}
+        });
+        let parsed: MasterData = serde_json::from_value(legacy_json).unwrap();
+        assert!(!parsed.has_jp_data);
+        assert_eq!(parsed.jp_servant_count, 0);
+        assert_eq!(parsed.jp_equip_count, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "Live network test against Atlas Academy CN/JP; run with -- --ignored --nocapture"]
+    async fn test_live_fetch_and_build_cn_master() {
+        let tmp = std::env::temp_dir();
+        let (master, details) = fetch_and_build_cn_master(&tmp).await.unwrap();
+        println!(
+            "Live master: rev={} has_jp={} cn_svts={} jp_svts={} jp_eqs={} details={}",
+            master.revision,
+            master.has_jp_data,
+            master.servants.iter().filter(|s| s.server_status == "cn").count(),
+            master.jp_servant_count,
+            master.jp_equip_count,
+            details.len()
+        );
+        assert!(master.has_jp_data, "JP nice_servant should succeed live");
+        assert!(master.jp_servant_count >= 20);
+        assert!(master.jp_equip_count >= 100);
+        let olga = master.servants.iter().find(|s| s.id == 4000100).unwrap();
+        assert!(!olga.has_costume);
+        assert!(!olga.traits.iter().any(|t| t == "hasCostume"));
+        assert!(olga.jp_traits.iter().any(|t| t == "hasCostume"));
     }
 }

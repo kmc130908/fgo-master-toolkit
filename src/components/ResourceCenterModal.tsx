@@ -6,9 +6,12 @@ import {
   Database,
   Download,
   ExternalLink,
+  Feather,
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Minimize2,
+  Power,
   RefreshCw,
   Sparkles,
   Square,
@@ -23,6 +26,7 @@ import {
   UpdateDownloadProgress,
 } from "../types";
 import { formatBytes } from "../utils/imageUrl";
+import { CloseBehavior } from "./LightweightButton";
 
 const GITHUB_RELEASES_URL =
   "https://github.com/kmc130908/fgo-master-toolkit/releases";
@@ -57,18 +61,30 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateDl, setUpdateDl] = useState<UpdateDownloadProgress | null>(null);
 
+  const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("exit");
+  const [savingCloseBehavior, setSavingCloseBehavior] = useState(false);
+  const [closeBehaviorError, setCloseBehaviorError] = useState<string | null>(
+    null
+  );
+
   const loadStats = async () => {
     try {
-      const [st, pr, dlPr, cachedUpd] = await Promise.all([
+      const [st, pr, dlPr, cachedUpd, cb] = await Promise.all([
         invoke<ImageCacheStats>("get_image_cache_stats"),
         invoke<OfflineDownloadProgress>("get_offline_download_progress"),
         invoke<UpdateDownloadProgress>("get_app_update_download_progress"),
         invoke<UpdateCheckResult | null>("get_cached_app_update"),
+        invoke<CloseBehavior>("get_close_behavior").catch(
+          () => "exit" as CloseBehavior
+        ),
       ]);
       setStats(st);
       if (pr.total > 0) setProgress(pr);
       if (dlPr.running || dlPr.finished || dlPr.error) setUpdateDl(dlPr);
       if (cachedUpd && !updateInfo) onUpdateInfoChange(cachedUpd);
+      if (cb === "exit" || cb === "tray" || cb === "lightweight") {
+        setCloseBehavior(cb);
+      }
     } catch (e) {
       console.error(e);
     }
@@ -77,6 +93,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setUpdateError(null);
+    setCloseBehaviorError(null);
     loadStats();
     const unlistenImg = listen<OfflineDownloadProgress>(
       "offline-download-progress",
@@ -197,6 +214,22 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
     }
   };
 
+  const handleChangeCloseBehavior = async (next: CloseBehavior) => {
+    if (savingCloseBehavior) return;
+    setSavingCloseBehavior(true);
+    setCloseBehaviorError(null);
+    try {
+      const saved = await invoke<CloseBehavior>("set_close_behavior", {
+        behavior: next,
+      });
+      setCloseBehavior(saved);
+    } catch (e) {
+      setCloseBehaviorError(String(e));
+    } finally {
+      setSavingCloseBehavior(false);
+    }
+  };
+
   const pct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
@@ -260,7 +293,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      v{updateInfo?.currentVersion || "0.7.3"}
+                      v{updateInfo?.currentVersion || "0.8.0"}
                     </span>
                     {updateInfo?.hasUpdate && (
                       <span
@@ -720,6 +753,137 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 }}
               >
                 {errorMsg}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Background Residency & Window Close Behavior */}
+          <div
+            className="rounded-xl border p-3.5 space-y-3"
+            style={{
+              background: "var(--bg-control)",
+              borderColor: "var(--border-subtle)",
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Feather
+                className="w-4 h-4 shrink-0"
+                style={{ color: "var(--accent-cyan)" }}
+              />
+              <div className="min-w-0">
+                <div
+                  className="font-semibold"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  后台驻留与关闭窗口行为
+                </div>
+                <div
+                  className="text-[11px] mt-0.5"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  设置点击窗口右上角「×」时的默认动作
+                </div>
+              </div>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="关闭窗口行为"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+            >
+              {(
+                [
+                  {
+                    value: "exit" as CloseBehavior,
+                    title: "直接退出",
+                    desc: "自动停代理并恢复直连",
+                    Icon: Power,
+                  },
+                  {
+                    value: "tray" as CloseBehavior,
+                    title: "最小化到托盘",
+                    desc: "热保留界面，瞬开",
+                    Icon: Minimize2,
+                  },
+                  {
+                    value: "lightweight" as CloseBehavior,
+                    title: "轻量模式",
+                    desc: "销毁界面释放 WebView2 内存，后台继续抓包",
+                    Icon: Feather,
+                  },
+                ] as const
+              ).map(({ value, title, desc, Icon }) => {
+                const selected = closeBehavior === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={savingCloseBehavior}
+                    onClick={() => handleChangeCloseBehavior(value)}
+                    className="text-left rounded-xl p-2.5 border transition-colors cursor-pointer disabled:opacity-60"
+                    style={
+                      selected
+                        ? {
+                            background: "var(--accent-gold-bg)",
+                            borderColor: "var(--accent-gold-border)",
+                          }
+                        : {
+                            background: "var(--bg-card)",
+                            borderColor: "var(--border-subtle)",
+                          }
+                    }
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className="font-semibold flex items-center gap-1.5"
+                        style={{
+                          color: selected
+                            ? "var(--accent-gold)"
+                            : "var(--text-primary)",
+                        }}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        {title}
+                      </span>
+                      <span
+                        className="w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0"
+                        style={{
+                          borderColor: selected
+                            ? "var(--accent-gold)"
+                            : "var(--border-strong)",
+                        }}
+                      >
+                        {selected && (
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ background: "var(--accent-gold)" }}
+                          />
+                        )}
+                      </span>
+                    </div>
+                    <div
+                      className="text-[10px] mt-1 leading-snug"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {closeBehaviorError && (
+              <div
+                className="text-xs rounded-lg p-2 border"
+                style={{
+                  background: "var(--status-danger-bg)",
+                  borderColor: "var(--status-danger)",
+                  color: "var(--status-danger)",
+                }}
+              >
+                {closeBehaviorError}
               </div>
             )}
           </div>

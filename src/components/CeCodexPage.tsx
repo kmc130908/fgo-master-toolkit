@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   Check,
   GripVertical,
   Heart,
@@ -21,6 +23,7 @@ import {
   EnrichedServant,
   MasterEquip,
   ParsedAccount,
+  ServerProgressMode,
 } from "../types";
 import { CE_EFFECT_LABELS, formatPercent } from "../utils/bondCalc";
 import { matchesCeSearch } from "../utils/fgoAliases";
@@ -33,9 +36,83 @@ import { useAppDrag } from "../utils/dragContext";
 
 type CeCodexMode = "filter" | "event" | "exp" | "valentine";
 
+type CeSortKey =
+  | "collectionNo"
+  | "rarity"
+  | "bestLv"
+  | "limitCount"
+  | "atk"
+  | "hp"
+  | "cost"
+  | "initialNp"
+  | "ownedCount";
+
+type SortDir = "asc" | "desc";
+
+interface CeSortState {
+  key: CeSortKey;
+  dir: SortDir;
+}
+
+const CE_SORT_STORAGE_KEY = "fgo-codex-ce-sort";
+
+const CE_SORT_OPTIONS: ReadonlyArray<{
+  key: CeSortKey;
+  label: string;
+  defaultDir: SortDir;
+}> = [
+  { key: "collectionNo", label: "编号", defaultDir: "asc" },
+  { key: "rarity", label: "稀有度", defaultDir: "desc" },
+  { key: "bestLv", label: "当前最高等级", defaultDir: "desc" },
+  { key: "limitCount", label: "突破数（满破优先）", defaultDir: "desc" },
+  { key: "atk", label: "当前 ATK", defaultDir: "desc" },
+  { key: "hp", label: "当前 HP", defaultDir: "desc" },
+  { key: "cost", label: "Cost", defaultDir: "desc" },
+  { key: "initialNp", label: "初始 NP", defaultDir: "desc" },
+  { key: "ownedCount", label: "持有总数", defaultDir: "desc" },
+];
+
+function loadStoredCeSort(): CeSortState {
+  try {
+    const raw = window.localStorage.getItem(CE_SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<CeSortState>;
+      const validKey = CE_SORT_OPTIONS.some((o) => o.key === parsed.key);
+      const validDir = parsed.dir === "asc" || parsed.dir === "desc";
+      if (validKey && validDir) {
+        return { key: parsed.key as CeSortKey, dir: parsed.dir as SortDir };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { key: "collectionNo", dir: "asc" };
+}
+
+function hasCurrentHoldingStats(
+  hasAccount: boolean,
+  holding?: CeHolding
+): holding is CeHolding {
+  if (!hasAccount || !holding) return false;
+  return (
+    (holding.bestLv ?? 0) > 0 ||
+    (holding.bestAtk ?? 0) + (holding.bestHp ?? 0) > 0
+  );
+}
+
+function getCeOwnedTotal(holding?: CeHolding): number {
+  if (!holding) return 0;
+  return (
+    (holding.warehouseTotal ?? 0) +
+    (holding.storageTotal ?? 0) +
+    (holding.presentBox ?? 0)
+  );
+}
+
 interface CeCodexPageProps {
   equips: MasterEquip[];
   account: ParsedAccount | null;
+  serverMode?: ServerProgressMode;
   servantMap: Map<number, EnrichedServant>;
   ownedCeIds: Set<number>;
   favoriteCeIds: number[];
@@ -59,6 +136,7 @@ function rarityBorderVar(rarity: number): string {
 export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   equips,
   account,
+  serverMode = "cn",
   servantMap,
   ownedCeIds,
   favoriteCeIds,
@@ -83,9 +161,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
   const [selectedRarities, setSelectedRarities] = useState<number[]>([]);
   const [onlyOwned, setOnlyOwned] = useState(true);
-  const [hideEventLimited, setHideEventLimited] = useState(false);
+  const [hideEventLimited, setHideEventLimited] = useState(true);
   const [hideServantBondCe, setHideServantBondCe] = useState(true);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [onlyJpUnimplemented, setOnlyJpUnimplemented] = useState(false);
+  const [sortState, setSortState] = useState<CeSortState>(() =>
+    loadStoredCeSort()
+  );
   const [displayLimit, setDisplayLimit] = useState(160);
   const [detailCe, setDetailCe] = useState<MasterEquip | null>(null);
   const [detailImgLoaded, setDetailImgLoaded] = useState(false);
@@ -126,6 +208,21 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   }, [detailCe]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(CE_SORT_STORAGE_KEY, JSON.stringify(sortState));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sortState]);
+
+  useEffect(() => {
+    if (serverMode !== "jp") {
+      if (onlyJpUnimplemented) setOnlyJpUnimplemented(false);
+      if (detailCe?.serverStatus === "jp_only") setDetailCe(null);
+    }
+  }, [serverMode, onlyJpUnimplemented, detailCe]);
+
+  useEffect(() => {
     setDisplayLimit(160);
   }, [
     search,
@@ -137,6 +234,8 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     hideEventLimited,
     hideServantBondCe,
     onlyFavorites,
+    onlyJpUnimplemented,
+    sortState,
   ]);
 
   useEffect(() => {
@@ -178,12 +277,28 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     set(arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val]);
   };
 
+  const handleSortKeyChange = (key: CeSortKey) => {
+    const opt = CE_SORT_OPTIONS.find((o) => o.key === key);
+    setSortState({ key, dir: opt?.defaultDir ?? "desc" });
+  };
+
+  const toggleSortDir = () => {
+    setSortState((prev) => ({
+      ...prev,
+      dir: prev.dir === "asc" ? "desc" : "asc",
+    }));
+  };
+
   const filtered = useMemo(() => {
-    return equips.filter((ce) => {
+    const jpFilterActive = serverMode === "jp" && onlyJpUnimplemented;
+    const matched = equips.filter((ce) => {
+      if (jpFilterActive && ce.serverStatus !== "jp_only") return false;
       if (hideServantBondCe && ce.isServantBondCe) return false;
       if (hideEventLimited && ce.isEventLimited) return false;
       if (onlyFavorites && !favSet.has(ce.id)) return false;
-      if (onlyOwned && hasAccount && !ownedCeIds.has(ce.id)) return false;
+      if (onlyOwned && !jpFilterActive && hasAccount && !ownedCeIds.has(ce.id)) {
+        return false;
+      }
       if (selectedRarities.length > 0 && !selectedRarities.includes(ce.rarity)) {
         return false;
       }
@@ -199,8 +314,75 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
       }
       return true;
     });
+
+    const { key, dir } = sortState;
+    const mult = dir === "asc" ? 1 : -1;
+
+    return [...matched].sort((a, b) => {
+      const ha = holdingMap.get(a.id);
+      const hb = holdingMap.get(b.id);
+      const aHeldStats = hasCurrentHoldingStats(hasAccount, ha);
+      const bHeldStats = hasCurrentHoldingStats(hasAccount, hb);
+
+      // Ownership-dependent sorting always places unheld entries last
+      if (key === "bestLv" || key === "limitCount" || key === "ownedCount") {
+        const aHas =
+          key === "ownedCount" ? getCeOwnedTotal(ha) > 0 : aHeldStats;
+        const bHas =
+          key === "ownedCount" ? getCeOwnedTotal(hb) > 0 : bHeldStats;
+        if (!aHas && !bHas) return a.collectionNo - b.collectionNo;
+        if (!aHas) return 1;
+        if (!bHas) return -1;
+      }
+
+      let cmp = 0;
+      switch (key) {
+        case "collectionNo":
+          cmp = (a.collectionNo - b.collectionNo) * mult;
+          break;
+        case "rarity":
+          cmp = (a.rarity - b.rarity) * mult;
+          break;
+        case "bestLv":
+          cmp = ((ha?.bestLv ?? 0) - (hb?.bestLv ?? 0)) * mult;
+          break;
+        case "limitCount": {
+          cmp = ((ha?.bestLimitCount ?? 0) - (hb?.bestLimitCount ?? 0)) * mult;
+          if (cmp === 0) {
+            cmp = ((ha?.bestLv ?? 0) - (hb?.bestLv ?? 0)) * mult;
+          }
+          break;
+        }
+        case "atk": {
+          const atkA = aHeldStats ? (ha?.bestAtk ?? 0) : (a.atkMax ?? 0);
+          const atkB = bHeldStats ? (hb?.bestAtk ?? 0) : (b.atkMax ?? 0);
+          cmp = (atkA - atkB) * mult;
+          break;
+        }
+        case "hp": {
+          const hpA = aHeldStats ? (ha?.bestHp ?? 0) : (a.hpMax ?? 0);
+          const hpB = bHeldStats ? (hb?.bestHp ?? 0) : (b.hpMax ?? 0);
+          cmp = (hpA - hpB) * mult;
+          break;
+        }
+        case "cost":
+          cmp = (a.cost - b.cost) * mult;
+          break;
+        case "initialNp":
+          cmp = (a.initialNp - b.initialNp) * mult;
+          break;
+        case "ownedCount":
+          cmp = (getCeOwnedTotal(ha) - getCeOwnedTotal(hb)) * mult;
+          break;
+      }
+
+      if (cmp !== 0) return cmp;
+      return a.collectionNo - b.collectionNo;
+    });
   }, [
     equips,
+    serverMode,
+    onlyJpUnimplemented,
     hideServantBondCe,
     hideEventLimited,
     onlyFavorites,
@@ -213,6 +395,8 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     lockedEffects,
     optionalEffects,
     optionalMin,
+    sortState,
+    holdingMap,
   ]);
 
   const totalEffectSelected = lockedEffects.length + optionalEffects.length;
@@ -220,7 +404,8 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     totalEffectSelected +
     selectedRarities.length +
     (search.trim() ? 1 : 0) +
-    (onlyFavorites ? 1 : 0);
+    (onlyFavorites ? 1 : 0) +
+    (onlyJpUnimplemented ? 1 : 0);
 
   const resetFilters = () => {
     setSearch("");
@@ -229,19 +414,21 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     setOptionalMin(1);
     setSelectedRarities([]);
     setOnlyFavorites(false);
+    setOnlyJpUnimplemented(false);
   };
 
   const detailHolding = detailCe ? holdingMap.get(detailCe.id) : undefined;
+  const detailHasCurrentStats = hasCurrentHoldingStats(hasAccount, detailHolding);
   const detailGraphUrl = detailCe
     ? resolveFgoImageUrl(detailCe.charaGraph || detailCe.face)
     : "";
 
   return (
-    <div className="h-[calc(100vh-54px)] flex overflow-hidden anim-page-enter">
-      {/* Left Collapsible CE Codex Sidebar */}
+    <div className="h-[calc(100vh-var(--app-header-h,54px))] flex overflow-hidden anim-page-enter">
+      {/* Left Collapsible CE Codex Sidebar (widened to 340px / 21.25rem) */}
       {sidebarOpen && (
         <aside
-          className="w-[320px] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
+          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
           style={{ background: "var(--bg-panel)" }}
         >
           {/* Sidebar Header + Search */}
@@ -251,10 +438,10 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
           >
             <div className="flex items-center justify-between gap-1.5">
               <div
-                className="flex items-center gap-1.5 text-xs font-bold"
+                className="flex items-center gap-1.5 text-[0.8125rem] font-bold"
                 style={{ color: "var(--accent-gold)" }}
               >
-                <Layers className="w-3.5 h-3.5" />
+                <Layers className="w-4 h-4" />
                 礼装图鉴
               </div>
               <div className="flex items-center gap-1">
@@ -262,7 +449,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[11px] cursor-pointer hover:bg-[var(--bg-subtle)]"
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)]"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
@@ -291,7 +478,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
             <div className="relative">
               <Search
-                className="w-3.5 h-3.5 absolute left-2.5 top-2"
+                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
                 style={{ color: "var(--text-muted)" }}
               />
               <input
@@ -305,7 +492,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setSearch("")}
-                  className="absolute right-2 top-2 cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
                   style={{ color: "var(--text-muted)" }}
                 >
                   <X className="w-3.5 h-3.5" />
@@ -319,7 +506,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             {/* Sub-View Mode Switcher (Unifies CE Filter + CE Inventory!) */}
             <div className="space-y-1.5">
               <div
-                className="text-[11px] font-semibold"
+                className="text-xs font-semibold"
                 style={{ color: "var(--text-secondary)" }}
               >
                 图鉴视图模式
@@ -339,7 +526,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       key={k}
                       type="button"
                       onClick={() => setMode(k)}
-                      className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors"
+                      className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors"
                       style={
                         active
                           ? { background: bg, borderColor: bd, color: clr, fontWeight: 600 }
@@ -363,12 +550,12 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 {/* Quick Toggles */}
                 <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
                   <div
-                    className="text-[11px] font-semibold"
+                    className="text-xs font-semibold"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     范围与常用池
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <div className="grid grid-cols-2 gap-1.5 text-xs">
                     {hasAccount && (
                       <label
                         className="inline-flex items-center gap-1.5 cursor-pointer"
@@ -415,13 +602,32 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       />
                       隐藏活动限定
                     </label>
+                    {serverMode === "jp" && (
+                      <label
+                        className="inline-flex items-center gap-1.5 cursor-pointer font-medium col-span-2"
+                        style={{ color: "var(--status-np)" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={onlyJpUnimplemented}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setOnlyJpUnimplemented(checked);
+                            if (checked && onlyOwned) {
+                              setOnlyOwned(false);
+                            }
+                          }}
+                        />
+                        仅看日服未实装
+                      </label>
+                    )}
                   </div>
                 </div>
 
                 {/* Rarity */}
                 <div className="space-y-1.5 pt-2.5 border-t chaldea-divider">
                   <div
-                    className="text-[11px] font-semibold"
+                    className="text-xs font-semibold"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     星级
@@ -458,7 +664,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 <div className="space-y-2 pt-2.5 border-t chaldea-divider">
                   <div className="flex items-center justify-between">
                     <span
-                      className="text-[11px] font-semibold"
+                      className="text-xs font-semibold"
                       style={{ color: "var(--accent-gold)" }}
                     >
                       效果组合筛选
@@ -470,7 +676,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           setLockedEffects([]);
                           setOptionalEffects([]);
                         }}
-                        className="text-[10px] hover:underline cursor-pointer"
+                        className="text-[0.6875rem] hover:underline cursor-pointer"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         清空 ({totalEffectSelected})
@@ -478,7 +684,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                     )}
                   </div>
                   <div
-                    className="text-[10px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--text-muted)" }}
                   >
                     左键备选 · 右键/点锁设为必选
@@ -488,14 +694,14 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5">
                       {lockedEffects.length > 0 && (
                         <span
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium border"
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
                           style={{
                             background: "var(--accent-gold-bg)",
                             borderColor: "var(--accent-gold-border)",
                             color: "var(--accent-gold)",
                           }}
                         >
-                          <Lock className="w-2.5 h-2.5" />
+                          <Lock className="w-3 h-3" />
                           必选 {lockedEffects.length}
                         </span>
                       )}
@@ -509,7 +715,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-1">
+                  <div className="grid grid-cols-2 gap-1.5">
                     {Object.entries(CE_EFFECT_LABELS).map(([key, label]) => {
                       const isLocked = lockedEffects.includes(key);
                       const isOpt = optionalEffects.includes(key);
@@ -523,7 +729,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           }}
                           role="button"
                           tabIndex={0}
-                          className="flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg border text-[11px] cursor-pointer select-none"
+                          className="flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg border text-xs cursor-pointer select-none"
                           style={
                             isLocked
                               ? {
@@ -563,9 +769,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             }}
                           >
                             {isLocked ? (
-                              <Lock className="w-2.5 h-2.5" />
+                              <Lock className="w-3 h-3" />
                             ) : (
-                              <Unlock className="w-2.5 h-2.5" />
+                              <Unlock className="w-3 h-3" />
                             )}
                           </button>
                         </div>
@@ -588,7 +794,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
           className="px-4 py-2 border-b chaldea-divider flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs"
           style={{ background: "var(--bg-panel)" }}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!sidebarOpen && (
               <button
                 type="button"
@@ -626,20 +832,74 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             )}
           </div>
 
-          {mode === "filter" && !teamDrawerOpen && (
-            <button
-              type="button"
-              onClick={onOpenTeamDrawer}
-              className="px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
-              style={{
-                background: "var(--accent-gold-bg)",
-                color: "var(--accent-gold)",
-                border: "1px solid var(--accent-gold-border)",
-              }}
-            >
-              唤出配队栏以拖入
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {mode === "filter" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={sortState.key}
+                  onChange={(e) =>
+                    handleSortKeyChange(e.target.value as CeSortKey)
+                  }
+                  aria-label="礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  {CE_SORT_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      排序：{opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={toggleSortDir}
+                  title={
+                    sortState.dir === "asc"
+                      ? "当前正序，点击切换倒序"
+                      : "当前倒序，点击切换正序"
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {sortState.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {mode === "filter" && !teamDrawerOpen && (
+              <button
+                type="button"
+                onClick={onOpenTeamDrawer}
+                className="px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  background: "var(--accent-gold-bg)",
+                  color: "var(--accent-gold)",
+                  border: "1px solid var(--accent-gold-border)",
+                }}
+              >
+                唤出配队栏以拖入
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Scrollable Content */}
@@ -668,6 +928,12 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             >
               {filtered.slice(0, displayLimit).map((ce) => {
                 const pinned = favSet.has(ce.id);
+                const holding = holdingMap.get(ce.id);
+                const showCurrentStats = hasCurrentHoldingStats(
+                  hasAccount,
+                  holding
+                );
+                const ownedTotal = getCeOwnedTotal(holding);
                 const traitSummary = ce.triggerTraitGroups
                   .map((g) => g.map(formatTraitLabel).join("且"))
                   .join(" / ");
@@ -708,7 +974,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         className="w-14 h-14 rounded-lg border-2 object-cover"
                         style={{ borderColor: rarityBorderVar(ce.rarity) }}
                       />
-                      <span className="absolute -bottom-1 -right-1 px-1 rounded bg-black/85 text-[10px] text-[#f3cb74]">
+                      <span className="absolute -bottom-1 -right-1 px-1 rounded bg-black/85 text-[0.6875rem] font-semibold text-[#f3cb74]">
                         C{ce.cost}
                       </span>
                     </div>
@@ -717,64 +983,101 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       <div className="flex items-start justify-between gap-1">
                         <div className="min-w-0">
                           <div
-                            className="text-xs font-semibold truncate flex items-center gap-1"
+                            className="text-[0.8125rem] font-semibold truncate flex items-center gap-1"
                             style={{ color: "var(--text-primary)" }}
                             title={ce.name}
                           >
                             <GripVertical className="w-3 h-3 shrink-0 opacity-45" />
                             <span className="truncate">{ce.name}</span>
+                            {ce.serverStatus === "jp_only" && (
+                              <span
+                                className="px-1 py-0 rounded border text-[0.625rem] font-semibold leading-tight shrink-0"
+                                style={{
+                                  background: "var(--status-np-bg)",
+                                  borderColor: "var(--status-np)",
+                                  color: "var(--status-np)",
+                                }}
+                                title="日服未实装概念礼装"
+                              >
+                                日服
+                              </span>
+                            )}
                           </div>
-                          <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                             <span
-                              className="text-[10px]"
+                              className="text-[0.6875rem]"
                               style={{ color: "var(--accent-gold)" }}
                             >
                               {"★".repeat(ce.rarity)}
                             </span>
-                            {((ce.atkMax ?? 0) > 0 || (ce.hpMax ?? 0) > 0) && (
+                            {showCurrentStats ? (
                               <span
-                                className="text-[10px] tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                                title={`满级满破白值：ATK ${ce.atkMax ?? 0} / HP ${ce.hpMax ?? 0}`}
+                                className="text-[0.6875rem] font-medium tabular-nums"
+                                style={{ color: "var(--text-primary)" }}
+                                title={`当前最高练度白值：ATK ${holding.bestAtk ?? 0} / HP ${holding.bestHp ?? 0}（满级 ATK ${ce.atkMax ?? 0} / HP ${ce.hpMax ?? 0}）`}
                               >
-                                ATK {ce.atkMax ?? 0} / HP {ce.hpMax ?? 0}
+                                ATK {holding.bestAtk ?? 0} / HP{" "}
+                                {holding.bestHp ?? 0}
                               </span>
+                            ) : (
+                              ((ce.atkMax ?? 0) > 0 || (ce.hpMax ?? 0) > 0) && (
+                                <span
+                                  className="text-[0.6875rem] tabular-nums"
+                                  style={{ color: "var(--text-muted)" }}
+                                  title={`满级满破白值：ATK ${ce.atkMax ?? 0} / HP ${ce.hpMax ?? 0}`}
+                                >
+                                  满级 ATK {ce.atkMax ?? 0} / HP {ce.hpMax ?? 0}
+                                </span>
+                              )
                             )}
-                            {(() => {
-                              const h = holdingMap.get(ce.id);
-                              if (!h || (h.bestLv ?? 0) <= 0) return null;
-                              const isMlb = (h.bestLimitCount ?? 0) >= 4;
-                              if (!isMlb && (h.bestLv ?? 1) <= 1 && (h.bestLimitCount ?? 0) === 0) {
-                                return null;
-                              }
+                            {showCurrentStats && (holding.bestLv ?? 0) > 0 && (() => {
+                              const isMlb = (holding.bestLimitCount ?? 0) >= 4;
+                              const lbCount = holding.bestLimitCount ?? 0;
                               return (
                                 <span
-                                  className="px-1 rounded text-[9px] font-semibold tabular-nums border"
+                                  className="px-1 rounded text-[0.6875rem] font-semibold tabular-nums border leading-tight"
                                   style={
                                     isMlb
                                       ? {
                                           background: "var(--accent-gold-bg)",
-                                          borderColor: "var(--accent-gold-border)",
+                                          borderColor:
+                                            "var(--accent-gold-border)",
                                           color: "var(--accent-gold)",
                                         }
                                       : {
                                           background: "var(--accent-cyan-bg)",
-                                          borderColor: "var(--accent-cyan-border)",
+                                          borderColor:
+                                            "var(--accent-cyan-border)",
                                           color: "var(--accent-cyan)",
                                         }
                                   }
-                                  title={`当前最高练度：Lv.${h.bestLv}${
-                                    isMlb ? " 满破" : ` ${h.bestLimitCount}破`
-                                  } · ATK ${h.bestAtk ?? 0} / HP ${h.bestHp ?? 0}`}
+                                  title={`当前最高练度：Lv.${holding.bestLv}${
+                                    isMlb ? " 满破" : ` ${lbCount}破`
+                                  } · ATK ${holding.bestAtk ?? 0} / HP ${
+                                    holding.bestHp ?? 0
+                                  }`}
                                 >
-                                  Lv.{h.bestLv}
-                                  {isMlb ? " 满破" : ` ${h.bestLimitCount}破`}
+                                  Lv.{holding.bestLv}
+                                  {isMlb
+                                    ? " 满破"
+                                    : lbCount > 0
+                                    ? ` ${lbCount}破`
+                                    : ""}
                                 </span>
                               );
                             })()}
+                            {hasAccount && ownedTotal > 0 && (
+                              <span
+                                className="text-[0.6875rem] tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                                title={`仓库 ${holding?.warehouseTotal ?? 0} · 保管室 ${holding?.storageTotal ?? 0} · 礼物箱 ${holding?.presentBox ?? 0}`}
+                              >
+                                ×{ownedTotal}
+                              </span>
+                            )}
                             {ce.isEventLimited && (
                               <span
-                                className="px-1 rounded text-[9px] font-medium"
+                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--status-danger-bg)",
                                   color: "var(--status-danger)",
@@ -785,7 +1088,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             )}
                             {ce.isBondCe && !ce.isEventLimited && (
                               <span
-                                className="px-1 rounded text-[9px] font-medium"
+                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--status-bond-bg)",
                                   color: "var(--status-bond)",
@@ -802,7 +1105,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             )}
                             {ce.initialNp > 0 && (
                               <span
-                                className="px-1 rounded text-[9px] font-medium"
+                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--accent-cyan-bg)",
                                   color: "var(--accent-cyan)",
@@ -846,7 +1149,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
                       {traitSummary && (
                         <div
-                          className="text-[10px] truncate"
+                          className="text-xs truncate"
                           style={{ color: "var(--status-safe)" }}
                         >
                           适用：{traitSummary}
@@ -854,7 +1157,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       )}
 
                       <p
-                        className="text-[11px] line-clamp-2 leading-snug"
+                        className="text-xs line-clamp-2 leading-snug"
                         style={{ color: "var(--text-secondary)" }}
                         title={ce.detail}
                       >
@@ -900,6 +1203,19 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 >
                   {detailCe.name}
                 </h3>
+                {detailCe.serverStatus === "jp_only" && (
+                  <span
+                    className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold shrink-0"
+                    style={{
+                      background: "var(--status-np-bg)",
+                      borderColor: "var(--status-np)",
+                      color: "var(--status-np)",
+                    }}
+                    title="日服未来视 · 国服尚未实装"
+                  >
+                    日服
+                  </span>
+                )}
                 <span
                   className="text-xs"
                   style={{ color: "var(--accent-gold)" }}
@@ -963,87 +1279,132 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 />
               </div>
 
-              <div className="space-y-3 text-xs">
-                <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-3 text-[0.8125rem]">
+                {/* 3-Tier Stat Breakdown: Lv.1 (Initial) / Current Highest Copy (if owned) / Max Lv MLB */}
+                <div
+                  className={`grid gap-2 ${
+                    detailHasCurrentStats
+                      ? "grid-cols-1 sm:grid-cols-3"
+                      : "grid-cols-2"
+                  }`}
+                >
                   <div
-                    className="rounded-lg p-2 border"
+                    className="rounded-lg p-2.5 border"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
                     }}
                   >
-                    <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      ATK（Lv.1 → 满级）
+                    <div
+                      className="text-xs font-medium"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      Lv.1（初始）
                     </div>
-                    <div className="font-bold mt-0.5 tabular-nums" style={{ color: "var(--text-primary)" }}>
-                      {(detailCe.atkBase ?? 0).toLocaleString()} →{" "}
-                      {(detailCe.atkMax ?? 0).toLocaleString()}
+                    <div
+                      className="font-bold mt-1 tabular-nums text-[0.8125rem]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      ATK {(detailCe.atkBase ?? 0).toLocaleString()}
+                    </div>
+                    <div
+                      className="font-semibold tabular-nums text-xs mt-0.5"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      HP {(detailCe.hpBase ?? 0).toLocaleString()}
                     </div>
                   </div>
+
+                  {detailHasCurrentStats && detailHolding && (
+                    <div
+                      className="rounded-lg p-2.5 border"
+                      style={{
+                        background: "var(--accent-gold-bg)",
+                        borderColor: "var(--accent-gold-border)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span
+                          className="text-xs font-semibold"
+                          style={{ color: "var(--accent-gold)" }}
+                        >
+                          当前最高练度
+                        </span>
+                        <span
+                          className="px-1.5 py-0 rounded text-[0.6875rem] font-semibold border tabular-nums"
+                          style={{
+                            background:
+                              (detailHolding.bestLimitCount ?? 0) >= 4
+                                ? "var(--bg-panel-solid)"
+                                : "var(--accent-cyan-bg)",
+                            borderColor:
+                              (detailHolding.bestLimitCount ?? 0) >= 4
+                                ? "var(--accent-gold-border)"
+                                : "var(--accent-cyan-border)",
+                            color:
+                              (detailHolding.bestLimitCount ?? 0) >= 4
+                                ? "var(--accent-gold)"
+                                : "var(--accent-cyan)",
+                          }}
+                        >
+                          Lv.{detailHolding.bestLv ?? 1}{" "}
+                          {(detailHolding.bestLimitCount ?? 0) >= 4
+                            ? "满破"
+                            : `${detailHolding.bestLimitCount ?? 0}破`}
+                        </span>
+                      </div>
+                      <div
+                        className="font-bold mt-1 tabular-nums text-[0.8125rem]"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        ATK {(detailHolding.bestAtk ?? 0).toLocaleString()}
+                      </div>
+                      <div
+                        className="font-semibold tabular-nums text-xs mt-0.5"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        HP {(detailHolding.bestHp ?? 0).toLocaleString()}
+                      </div>
+                    </div>
+                  )}
+
                   <div
-                    className="rounded-lg p-2 border"
+                    className="rounded-lg p-2.5 border"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
                     }}
                   >
-                    <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      HP（Lv.1 → 满级）
+                    <div
+                      className="text-xs font-medium"
+                      style={{ color: "var(--accent-cyan)" }}
+                    >
+                      满级满破
                     </div>
-                    <div className="font-bold mt-0.5 tabular-nums" style={{ color: "var(--text-primary)" }}>
-                      {(detailCe.hpBase ?? 0).toLocaleString()} →{" "}
-                      {(detailCe.hpMax ?? 0).toLocaleString()}
+                    <div
+                      className="font-bold mt-1 tabular-nums text-[0.8125rem]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      ATK {(detailCe.atkMax ?? 0).toLocaleString()}
+                    </div>
+                    <div
+                      className="font-semibold tabular-nums text-xs mt-0.5"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      HP {(detailCe.hpMax ?? 0).toLocaleString()}
                     </div>
                   </div>
                 </div>
 
                 {detailHolding && (
                   <div
-                    className="rounded-xl p-2.5 border space-y-1.5"
+                    className="rounded-xl p-2.5 border space-y-1"
                     style={{
                       background: "var(--bg-control)",
-                      borderColor: "var(--accent-gold-border)",
+                      borderColor: "var(--border-subtle)",
                     }}
                   >
-                    {(detailHolding.bestLv ?? 0) > 0 && (
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span
-                          className="font-bold flex items-center gap-1.5"
-                          style={{ color: "var(--accent-gold)" }}
-                        >
-                          当前最高练度：Lv.{detailHolding.bestLv}
-                          <span
-                            className="px-1.5 py-0.2 rounded text-[10px] border"
-                            style={{
-                              background:
-                                (detailHolding.bestLimitCount ?? 0) >= 4
-                                  ? "var(--accent-gold-bg)"
-                                  : "var(--accent-cyan-bg)",
-                              borderColor:
-                                (detailHolding.bestLimitCount ?? 0) >= 4
-                                  ? "var(--accent-gold-border)"
-                                  : "var(--accent-cyan-border)",
-                              color:
-                                (detailHolding.bestLimitCount ?? 0) >= 4
-                                  ? "var(--accent-gold)"
-                                  : "var(--accent-cyan)",
-                            }}
-                          >
-                            {(detailHolding.bestLimitCount ?? 0) >= 4
-                              ? "满破"
-                              : `${detailHolding.bestLimitCount ?? 0}破`}
-                          </span>
-                        </span>
-                        <span
-                          className="font-semibold tabular-nums"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          当前 ATK {(detailHolding.bestAtk ?? 0).toLocaleString()} / HP{" "}
-                          {(detailHolding.bestHp ?? 0).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
                       <span style={{ color: "var(--text-primary)" }}>
                         仓库 <strong>{detailHolding.warehouseTotal}</strong>（满破{" "}
                         {detailHolding.warehouseMlb} · 散{" "}
@@ -1059,6 +1420,12 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           礼物箱 <strong>{detailHolding.presentBox}</strong>
                         </span>
                       )}
+                      <span
+                        className="ml-auto font-semibold"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        合计 {getCeOwnedTotal(detailHolding)} 张
+                      </span>
                     </div>
                   </div>
                 )}
@@ -1066,13 +1433,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 {detailCe.baseDetail && detailCe.baseDetail !== detailCe.detail && (
                   <div className="space-y-1">
                     <div
-                      className="font-semibold"
+                      className="font-semibold text-xs"
                       style={{ color: "var(--text-secondary)" }}
                     >
                       未满破效果（初始）
                     </div>
                     <p
-                      className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border"
+                      className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border text-[0.8125rem]"
                       style={{
                         background: "var(--bg-control)",
                         borderColor: "var(--border-subtle)",
@@ -1085,13 +1452,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 )}
 
                 <div className="space-y-1">
-                  <div className="font-semibold" style={{ color: "var(--accent-gold)" }}>
+                  <div className="font-semibold text-xs" style={{ color: "var(--accent-gold)" }}>
                     {detailCe.baseDetail && detailCe.baseDetail !== detailCe.detail
                       ? "最大解放效果（满破）"
                       : "常驻效果"}
                   </div>
                   <p
-                    className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border"
+                    className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border text-[0.8125rem]"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
@@ -1104,11 +1471,11 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
                 {detailCe.eventDetail && (
                   <div className="space-y-1">
-                    <div className="font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                    <div className="font-semibold text-xs" style={{ color: "var(--accent-cyan)" }}>
                       活动限定效果
                     </div>
                     <p
-                      className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border"
+                      className="leading-relaxed whitespace-pre-line rounded-lg p-2.5 border text-[0.8125rem]"
                       style={{
                         background: "var(--bg-control)",
                         borderColor: "var(--border-subtle)",

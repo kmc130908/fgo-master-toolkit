@@ -12,7 +12,93 @@ import type {
   NpTargetType,
   OwnedServant,
   ParsedAccount,
+  ServerProgressMode,
 } from "../types";
+
+/**
+ * Project a MasterServant for the selected server progress mode.
+ * - "cn": returns the servant as-is (strictly CN currently-open traits, buffs, NPs, and charge).
+ * - "jp": returns a shallow copy substituting populated JP future-sight shadow fields.
+ */
+export function projectServantForProgressMode(
+  svt: MasterServant,
+  mode: ServerProgressMode
+): MasterServant {
+  if (mode === "cn") return svt;
+
+  const traits =
+    svt.jpTraits && svt.jpTraits.length > 0 ? svt.jpTraits : svt.traits;
+  const stageTraits =
+    svt.jpStageTraits && svt.jpStageTraits.length > 0
+      ? svt.jpStageTraits
+      : svt.stageTraits;
+  const buffTags =
+    svt.jpBuffTags && svt.jpBuffTags.length > 0 ? svt.jpBuffTags : svt.buffTags;
+  const npForms =
+    svt.jpNpForms && svt.jpNpForms.length > 0 ? svt.jpNpForms : svt.npForms;
+  const skillSpecialTargets =
+    svt.jpSkillSpecialTargets && svt.jpSkillSpecialTargets.length > 0
+      ? svt.jpSkillSpecialTargets
+      : svt.skillSpecialTargets;
+
+  const hasJpDelta = Boolean(
+    svt.hasUpcomingCnContent ||
+      svt.hasJpUpgrade ||
+      svt.serverStatus === "jp_only"
+  );
+
+  const hasCostume =
+    svt.hasCostume ||
+    traits.includes("hasCostume") ||
+    Boolean(stageTraits?.some((st) => st.traits.includes("hasCostume")));
+
+  return {
+    ...svt,
+    traits,
+    stageTraits,
+    hasCostume,
+    buffTags,
+    npForms,
+    skillSpecialTargets,
+    selfNpCharge: hasJpDelta
+      ? svt.jpSelfNpCharge ?? svt.selfNpCharge
+      : svt.selfNpCharge,
+    conditionalSelfNpCharge: hasJpDelta
+      ? svt.jpConditionalSelfNpCharge ?? svt.conditionalSelfNpCharge
+      : svt.conditionalSelfNpCharge,
+    conditionalSelfNpHint: hasJpDelta
+      ? svt.jpConditionalChargeHint || svt.conditionalSelfNpHint
+      : svt.conditionalSelfNpHint,
+  };
+}
+
+/**
+ * Filter equips for the selected server progress mode.
+ * - "cn": excludes JP-only equips (`serverStatus === "jp_only"`).
+ * - "jp": includes all equips.
+ */
+export function filterEquipsForProgressMode(
+  equips: MasterEquip[],
+  mode: ServerProgressMode
+): MasterEquip[] {
+  if (mode === "jp") return equips;
+  return equips.filter((e) => e.serverStatus !== "jp_only");
+}
+
+/**
+ * Filter and project servants for the selected server progress mode.
+ * - "cn": excludes JP-only servants (`serverStatus === "jp_only"`).
+ * - "jp": includes all servants and projects each via `projectServantForProgressMode`.
+ */
+export function filterServantsForProgressMode(
+  servants: MasterServant[],
+  mode: ServerProgressMode
+): MasterServant[] {
+  if (mode === "cn") {
+    return servants.filter((s) => s.serverStatus !== "jp_only");
+  }
+  return servants.map((s) => projectServantForProgressMode(s, "jp"));
+}
 
 /** Explicit migration map for legacy merged form servant IDs (e.g. Hyde -> Jekyll, Super Aoko -> Aoko). */
 export const LEGACY_SERVANT_ID_MIGRATIONS: Record<number, number> = {
@@ -23,6 +109,98 @@ export const LEGACY_SERVANT_ID_MIGRATIONS: Record<number, number> = {
 export function normalizeServantId(svtId: number | null | undefined): number | null {
   if (!svtId) return null;
   return LEGACY_SERVANT_ID_MIGRATIONS[svtId] ?? svtId;
+}
+
+/**
+ * Drop a servant from the pool onto any team slot (own or support).
+ * - Own slot: places svtId into target slot; if svtId already exists in another own slot,
+ *   clears that other own slot's svtId so own slots never have duplicate servants.
+ * - Support slot: places svtId into target slot, explicitly allowing duplicates with own slots
+ *   (e.g. double Castoria / double Koyanskaya / double Oberon).
+ * - Preserves CEs, isGrand, grandBondCeMode, isSupport, personalBonus, and auraBonus on their original slots.
+ */
+export function applyServantDropToSlots(
+  slots: CustomTeamSlot[],
+  svtId: number,
+  targetPos: number
+): CustomTeamSlot[] {
+  const targetIdx = slots.findIndex((s) => s.position === targetPos);
+  if (targetIdx < 0) return slots;
+  const normId = normalizeServantId(svtId);
+  if (!normId) return slots;
+
+  const target = slots[targetIdx];
+  if (normalizeServantId(target.svtId) === normId) return slots;
+
+  const next = slots.map((s) => ({ ...s }));
+  if (target.isSupport) {
+    next[targetIdx].svtId = normId;
+    return next;
+  }
+
+  // Own slot: prevent duplicate servant across own slots while leaving CEs & isGrand untouched
+  for (let i = 0; i < next.length; i++) {
+    if (
+      i !== targetIdx &&
+      !next[i].isSupport &&
+      normalizeServantId(next[i].svtId) === normId
+    ) {
+      next[i].svtId = null;
+    }
+  }
+  next[targetIdx].svtId = normId;
+  return next;
+}
+
+/**
+ * Layer A (Servant Row) precision swap: swaps ONLY `svtId` between two slots.
+ * `isGrand`, `ceId`, `ceMlb`, `secondCeId`, `secondCeMlb`, `grandBondCeMode`,
+ * `isSupport`, `personalBonus`, and `auraBonus` ALL remain untouched on their original slots.
+ * When swapping between an own slot and the support slot, ensures no duplicate servant remains among own slots.
+ */
+export function swapTeamServantsOnly(
+  slots: CustomTeamSlot[],
+  fromPos: number,
+  toPos: number
+): CustomTeamSlot[] {
+  if (fromPos === toPos) return slots;
+  const fromIdx = slots.findIndex((s) => s.position === fromPos);
+  const toIdx = slots.findIndex((s) => s.position === toPos);
+  if (fromIdx < 0 || toIdx < 0) return slots;
+
+  const next = slots.map((s) => ({ ...s }));
+  const fromSvt = normalizeServantId(next[fromIdx].svtId);
+  const toSvt = normalizeServantId(next[toIdx].svtId);
+
+  next[fromIdx].svtId = toSvt;
+  next[toIdx].svtId = fromSvt;
+
+  // If swapping between support and an own slot, ensure the servant entering the own slot
+  // does not duplicate another own slot.
+  const ownIdx = !next[fromIdx].isSupport
+    ? next[toIdx].isSupport
+      ? fromIdx
+      : -1
+    : !next[toIdx].isSupport
+    ? toIdx
+    : -1;
+
+  if (ownIdx >= 0) {
+    const incomingOwnSvt = normalizeServantId(next[ownIdx].svtId);
+    if (incomingOwnSvt) {
+      for (let i = 0; i < next.length; i++) {
+        if (
+          i !== ownIdx &&
+          !next[i].isSupport &&
+          normalizeServantId(next[i].svtId) === incomingOwnSvt
+        ) {
+          next[i].svtId = null;
+        }
+      }
+    }
+  }
+
+  return next;
 }
 
 /**

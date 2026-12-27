@@ -54,7 +54,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
 
   const [selectedRarities, setSelectedRarities] = useState<number[]>([]);
   const [onlyOwned, setOnlyOwned] = useState(true);
-  const [hideEventLimited, setHideEventLimited] = useState(false);
+  const [hideEventLimited, setHideEventLimited] = useState(true);
   const [hideServantBondCe, setHideServantBondCe] = useState(true);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [displayLimit, setDisplayLimit] = useState(160);
@@ -179,7 +179,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
               礼装效果筛选与常用池
             </span>
             <span
-              className="text-[11px] font-normal"
+              className="text-xs font-normal"
               style={{ color: "var(--text-muted)" }}
             >
               左键备选 · 右键/点锁设为必选 · 按住拖入配队栏
@@ -471,7 +471,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                   className="w-14 h-14 rounded-lg border-2 object-cover"
                   style={{ borderColor: rarityBorderVar(ce.rarity) }}
                 />
-                <span className="absolute -bottom-1 -right-1 px-1 rounded bg-black/85 text-[10px] text-[#f3cb74]">
+                <span className="absolute -bottom-1 -right-1 px-1 rounded bg-black/85 text-[0.6875rem] font-semibold text-[#f3cb74]">
                   C{ce.cost}
                 </span>
               </div>
@@ -480,7 +480,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                 <div className="flex items-start justify-between gap-1">
                   <div className="min-w-0">
                     <div
-                      className="text-xs font-semibold truncate flex items-center gap-1"
+                      className="text-[0.8125rem] font-semibold truncate flex items-center gap-1"
                       style={{ color: "var(--text-primary)" }}
                       title={ce.name}
                     >
@@ -489,14 +489,14 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center gap-1 mt-0.5">
                       <span
-                        className="text-[10px]"
+                        className="text-[0.6875rem]"
                         style={{ color: "var(--accent-gold)" }}
                       >
                         {"★".repeat(ce.rarity)}
                       </span>
                       {ce.isEventLimited && (
                         <span
-                          className="px-1 rounded text-[9px] font-medium"
+                          className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                           style={{
                             background: "var(--status-danger-bg)",
                             color: "var(--status-danger)",
@@ -507,7 +507,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                       )}
                       {ce.isBondCe && !ce.isEventLimited && (
                         <span
-                          className="px-1 rounded text-[9px] font-medium"
+                          className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                           style={{
                             background: "var(--status-bond-bg)",
                             color: "var(--status-bond)",
@@ -524,7 +524,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                       )}
                       {ce.initialNp > 0 && (
                         <span
-                          className="px-1 rounded text-[9px] font-medium"
+                          className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
                           style={{
                             background: "var(--accent-cyan-bg)",
                             color: "var(--accent-cyan)",
@@ -564,7 +564,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
 
                 {traitSummary && (
                   <div
-                    className="text-[10px] truncate"
+                    className="text-xs truncate"
                     style={{ color: "var(--status-safe)" }}
                   >
                     适用：{traitSummary}
@@ -572,7 +572,7 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
                 )}
 
                 <p
-                  className="text-[11px] line-clamp-2 leading-snug"
+                  className="text-xs line-clamp-2 leading-snug"
                   style={{ color: "var(--text-secondary)" }}
                   title={ce.detail}
                 >

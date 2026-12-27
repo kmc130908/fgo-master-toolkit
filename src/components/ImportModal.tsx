@@ -9,6 +9,7 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Download,
   RefreshCw,
   Copy,
@@ -18,6 +19,8 @@ import {
   Terminal,
   ShieldCheck,
   RotateCcw,
+  Feather,
+  Zap,
 } from "lucide-react";
 import {
   AccountSnapshotSummary,
@@ -28,6 +31,25 @@ import {
   ProxyStatus,
   WatcherStatus,
 } from "../types";
+
+const POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
+type PostCaptureMode = "auto_stop" | "keep_live" | "prompt";
+
+function readPostCaptureMode(): PostCaptureMode {
+  try {
+    const raw = localStorage.getItem(POST_CAPTURE_MODE_KEY);
+    if (raw === "auto_stop" || raw === "keep_live" || raw === "prompt") {
+      return raw;
+    }
+  } catch {}
+  return "prompt";
+}
+
+function writePostCaptureMode(mode: PostCaptureMode) {
+  try {
+    localStorage.setItem(POST_CAPTURE_MODE_KEY, mode);
+  } catch {}
+}
 
 interface ImportModalProps {
   isOpen: boolean;
@@ -56,6 +78,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     proxyPort: 8888,
   });
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+  const [lastIncrementalHint, setLastIncrementalHint] = useState<string | null>(
+    null
+  );
+  const [postCaptureMode, setPostCaptureMode] = useState<PostCaptureMode>(() =>
+    readPostCaptureMode()
+  );
   const [adbInfo, setAdbInfo] = useState<AdbDiscovery | null>(null);
   const [selectedSerial, setSelectedSerial] = useState<string>("");
   const [history, setHistory] = useState<ImportHistoryItem[]>([]);
@@ -82,7 +111,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setSnapshots(snaps);
       setWatcherStatus(ws);
       setAdbInfo(adb);
-      if (adb.devices.length > 0 && !selectedSerial) {
+      if (
+        adb.devices.length > 0 &&
+        (!selectedSerial || !adb.devices.some((d) => d.serial === selectedSerial))
+      ) {
         setSelectedSerial(adb.devices[0].serial);
       }
       if (p.restoreWarnings && p.restoreWarnings.length > 0) {
@@ -99,27 +131,68 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setMessage(null);
+      setProxyError(null);
+      setPostCaptureMode(readPostCaptureMode());
       loadState();
     }
   }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
-    const unlistenLogs = listen<string[]>("proxy-logs", (ev) => {
-      setProxyStatus((prev) => (prev ? { ...prev, logs: ev.payload } : prev));
-    });
-    const unlistenTls = listen<boolean>("proxy-tls-failed", (ev) => {
-      setProxyStatus((prev) =>
-        prev ? { ...prev, tlsHandshakeFailed: ev.payload } : prev
-      );
-    });
-    const unlistenAcc = listen<ParsedAccount>("account-updated", () => {
-      loadState();
-    });
+    let disposed = false;
+
+    const unlistenPromises = [
+      listen<string[]>("proxy-logs", (ev) => {
+        if (disposed) return;
+        setProxyStatus((prev) => (prev ? { ...prev, logs: ev.payload } : prev));
+      }),
+      listen<boolean>("proxy-tls-failed", (ev) => {
+        if (disposed) return;
+        setProxyStatus((prev) =>
+          prev ? { ...prev, tlsHandshakeFailed: ev.payload } : prev
+        );
+      }),
+      listen<ProxyStatus>("proxy-status-changed", (ev) => {
+        if (disposed) return;
+        setProxyStatus(ev.payload);
+        if (!ev.payload.running) {
+          setProxyError(null);
+        }
+        if (ev.payload.restoreWarnings && ev.payload.restoreWarnings.length > 0) {
+          setMessage({
+            type: "err",
+            text: `代理状态更新，部分设备未恢复直连：${ev.payload.restoreWarnings.join("；")}`,
+          });
+        }
+        invoke<AdbDiscovery>("adb_discover", { customAdb: null })
+          .then((adb) => {
+            if (!disposed) setAdbInfo(adb);
+          })
+          .catch(() => {});
+      }),
+      listen<string>("proxy-error", (ev) => {
+        if (disposed) return;
+        setProxyError(ev.payload);
+      }),
+      listen<ParsedAccount>("proxy-incremental", (ev) => {
+        if (disposed) return;
+        setProxyError(null);
+        onImported(ev.payload);
+        setLastIncrementalHint(
+          `最近局后增量同步：御主 ${ev.payload.userInfo.name}（${ev.payload.importedAt}）`
+        );
+      }),
+      listen<ParsedAccount>("account-updated", () => {
+        if (disposed) return;
+        loadState();
+      }),
+    ];
+
     return () => {
-      unlistenLogs.then((f) => f());
-      unlistenTls.then((f) => f());
-      unlistenAcc.then((f) => f());
+      disposed = true;
+      for (const p of unlistenPromises) {
+        p.then((fn) => fn());
+      }
     };
   }, [isOpen]);
 
@@ -278,6 +351,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     try {
       setBusy(true);
       setMessage(null);
+      setProxyError(null);
       if (proxyStatus?.running) {
         const st = await invoke<ProxyStatus>("stop_proxy");
         setProxyStatus(st);
@@ -290,6 +364,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           setMessage({ type: "ok", text: "代理已停止，设备已恢复直连" });
         }
       } else {
+        writePostCaptureMode("prompt");
+        setPostCaptureMode("prompt");
         await invoke("patch_settings", { patch: { proxyPort: settings.proxyPort } });
         const st = await invoke<ProxyStatus>("start_proxy", {
           port: settings.proxyPort,
@@ -297,7 +373,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         setProxyStatus(st);
         setMessage({
           type: "ok",
-          text: `代理已就绪（${st.lanIp}:${st.port}）`,
+          text: `代理已就绪（${st.lanIp}:${st.port}），抓包完成后将弹窗询问是否保持代理。`,
         });
       }
       handleRefreshAdb();
@@ -328,7 +404,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         customAdb: null,
       });
       setAdbInfo(adb);
-      if (adb.devices.length > 0 && !selectedSerial) {
+      if (
+        adb.devices.length > 0 &&
+        (!selectedSerial || !adb.devices.some((d) => d.serial === selectedSerial))
+      ) {
         setSelectedSerial(adb.devices[0].serial);
       }
     } catch (e) {
@@ -336,11 +415,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     }
   };
 
-  const handleAdbEnableProxy = async () => {
+  const handleAdbEnableProxy = async (mode: "auto_stop" | "keep_live") => {
     if (!selectedSerial) return;
     try {
       setBusy(true);
       setMessage(null);
+      setProxyError(null);
+      writePostCaptureMode(mode);
+      setPostCaptureMode(mode);
       let st = proxyStatus;
       if (!st?.running) {
         await invoke("patch_settings", { patch: { proxyPort: settings.proxyPort } });
@@ -359,7 +441,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setProxyStatus(updatedSt);
       setMessage({
         type: "ok",
-        text: `已连接 ${selectedSerial}，直接打开 FGO 登录即可自动同步（同步完成后自动弹窗关闭代理）。`,
+        text:
+          mode === "auto_stop"
+            ? `已连接 ${selectedSerial}，打开 FGO 登录同步完成后将自动关闭代理并恢复直连。`
+            : `已连接 ${selectedSerial}，登录同步完成后将保持代理开启，后续刷本自动实时增量同步。`,
       });
       handleRefreshAdb();
     } catch (e) {
@@ -373,6 +458,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     try {
       setBusy(true);
       setMessage(null);
+      setProxyError(null);
       const hadManaged = (proxyStatus?.managedDevices?.length ?? 0) > 0;
       const wasRunning = Boolean(proxyStatus?.running);
       // Backend stop_proxy ONLY restores devices that this app actually took over,
@@ -413,6 +499,45 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         text: `已回滚至快照 #${snap.id}（御主 ${snap.masterName} Lv.${snap.masterLv}，${snap.importedAt}）`,
       });
       loadState();
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnterLightweightMode = async () => {
+    try {
+      setBusy(true);
+      setMessage(null);
+      await invoke("enter_lightweight_mode");
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectedDevice =
+    adbInfo?.devices.find((d) => d.serial === selectedSerial) ??
+    adbInfo?.devices[0] ??
+    null;
+
+  const handleAdbForceClearProxy = async () => {
+    const targetSerial = selectedDevice?.serial || selectedSerial;
+    if (!targetSerial) return;
+    try {
+      setBusy(true);
+      setMessage(null);
+      setProxyError(null);
+      const res = await invoke<string>("adb_force_clear_proxy", {
+        serial: targetSerial,
+        customAdb: null,
+      });
+      const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
+      setProxyStatus(updatedSt);
+      await handleRefreshAdb();
+      setMessage({ type: "ok", text: `${res}（已恢复直连）` });
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
     } finally {
@@ -523,9 +648,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             <div className="space-y-3">
               <div className="rounded-xl chaldea-card p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
                     <span
-                      className="w-2 h-2 rounded-full"
+                      className="w-2 h-2 rounded-full shrink-0"
                       style={{
                         background: proxyStatus?.running ? "var(--status-safe)" : "var(--text-muted)",
                       }}
@@ -533,6 +658,36 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     <span className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
                       {proxyStatus?.running ? "监听中 · 请登录 FGO" : "模拟器一键同步"}
                     </span>
+                    {proxyStatus?.running && (
+                      <span
+                        className="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold border"
+                        style={
+                          postCaptureMode === "keep_live"
+                            ? {
+                                background: "var(--status-safe-bg)",
+                                borderColor: "var(--status-safe)",
+                                color: "var(--status-safe)",
+                              }
+                            : postCaptureMode === "auto_stop"
+                            ? {
+                                background: "var(--accent-gold-bg)",
+                                borderColor: "var(--accent-gold-border)",
+                                color: "var(--accent-gold)",
+                              }
+                            : {
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }
+                        }
+                      >
+                        {postCaptureMode === "keep_live"
+                          ? "已设为：抓包后保持代理（实时同步）"
+                          : postCaptureMode === "auto_stop"
+                          ? "已设为：抓包后自动关闭"
+                          : "已设为：抓包后弹窗询问"}
+                      </span>
+                    )}
                     {proxyStatus && proxyStatus.capturedCount > 0 && (
                       <span className="text-xs font-medium" style={{ color: "var(--status-safe)" }}>
                         · 已同步 {proxyStatus.capturedCount} 次
@@ -564,36 +719,201 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                       ))}
                     </select>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        disabled={busy}
-                        onClick={handleAdbEnableProxy}
-                        className="flex-1 py-2 rounded-lg font-semibold text-[13px] transition-opacity duration-150 disabled:opacity-50"
-                        style={{ background: "var(--accent-gold)", color: "var(--accent-gold-ink)" }}
-                      >
-                        一键开启抓包代理
-                      </button>
-                      <button
-                        disabled={
-                          busy ||
-                          (!proxyStatus?.running &&
-                            (proxyStatus?.managedDevices?.length ?? 0) === 0)
-                        }
-                        onClick={handleAdbClearProxy}
-                        className="px-4 py-2 rounded-lg text-[13px] border transition-colors duration-150 disabled:opacity-50"
+                    {selectedDevice?.currentProxy && !proxyStatus?.running && (
+                      <div
+                        className="rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border text-xs"
                         style={{
-                          background: "var(--bg-control)",
-                          borderColor: "var(--border-subtle)",
-                          color: "var(--text-primary)",
+                          background: "var(--status-warn-bg)",
+                          borderColor: "var(--status-warn)",
+                          color: "var(--status-warn)",
                         }}
                       >
-                        停止并还原网络
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span className="leading-relaxed font-medium break-all">
+                            检测到设备仍残留代理 ({selectedDevice.currentProxy})，可能导致游戏断网
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleAdbForceClearProxy}
+                          className="px-3 py-1.5 rounded-lg font-semibold text-xs shrink-0 transition-opacity hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                          style={{
+                            background: "var(--status-warn)",
+                            color: "#ffffff",
+                          }}
+                        >
+                          立即清除残留代理（恢复直连）
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        disabled={busy}
+                        onClick={() => handleAdbEnableProxy("auto_stop")}
+                        className="py-2 px-3 rounded-lg font-semibold text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+                        style={
+                          proxyStatus?.running && postCaptureMode === "auto_stop"
+                            ? {
+                                background: "var(--accent-gold)",
+                                borderColor: "var(--accent-gold)",
+                                color: "var(--accent-gold-ink)",
+                              }
+                            : {
+                                background: "var(--accent-gold-bg)",
+                                borderColor: "var(--accent-gold-border)",
+                                color: "var(--accent-gold)",
+                              }
+                        }
+                      >
+                        {proxyStatus?.running && postCaptureMode === "auto_stop" && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" />
+                        )}
+                        抓包后自动关闭
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => handleAdbEnableProxy("keep_live")}
+                        className="py-2 px-3 rounded-lg font-semibold text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+                        style={
+                          proxyStatus?.running && postCaptureMode === "keep_live"
+                            ? {
+                                background: "var(--status-safe)",
+                                borderColor: "var(--status-safe)",
+                                color: "#ffffff",
+                              }
+                            : {
+                                background: "var(--status-safe-bg)",
+                                borderColor: "var(--status-safe)",
+                                color: "var(--status-safe)",
+                              }
+                        }
+                      >
+                        {proxyStatus?.running && postCaptureMode === "keep_live" && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" />
+                        )}
+                        抓包后保持代理（实时同步）
                       </button>
                     </div>
+
+                    {(proxyStatus?.running ||
+                      (proxyStatus?.managedDevices?.length ?? 0) > 0 ||
+                      Boolean(selectedDevice?.currentProxy)) && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(proxyStatus?.running ||
+                          (proxyStatus?.managedDevices?.length ?? 0) > 0) && (
+                          <button
+                            disabled={busy}
+                            onClick={handleAdbClearProxy}
+                            className="px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            停止代理
+                          </button>
+                        )}
+                        {selectedDevice?.currentProxy && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleAdbForceClearProxy}
+                            title={`强制清除设备 ${selectedDevice.serial} 的全局代理设置并恢复直连`}
+                            className="px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            清除代理 / 恢复直连
+                          </button>
+                        )}
+                        {proxyStatus?.running && (
+                          <button
+                            disabled={busy}
+                            onClick={handleEnterLightweightMode}
+                            title="销毁界面释放 WebView2 内存，后台继续抓包"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            style={{
+                              background: "var(--accent-cyan-bg)",
+                              borderColor: "var(--accent-cyan-border)",
+                              color: "var(--accent-cyan)",
+                            }}
+                          >
+                            <Feather className="w-3.5 h-3.5 shrink-0" />
+                            进入轻量模式挂机
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <div className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    未检测到在线安卓模拟器（支持 MuMu / 雷电 / 夜神 / 蓝叠 / USB 真机）。启动模拟器后点右上角「刷新设备」，或展开下方手机同 Wi-Fi 手动连接。
+                  <div className="space-y-2">
+                    <div className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      未检测到在线安卓模拟器（支持 MuMu / 雷电 / 夜神 / 蓝叠 / USB 真机）。启动模拟器后点右上角「刷新设备」，或展开下方手机同 Wi-Fi 手动连接。
+                    </div>
+                    {proxyStatus?.running && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          disabled={busy}
+                          onClick={handleToggleProxyOnly}
+                          className="px-3 py-1.5 rounded-lg text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                          style={{
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          停止代理
+                        </button>
+                        <button
+                          disabled={busy}
+                          onClick={handleEnterLightweightMode}
+                          title="销毁界面释放 WebView2 内存，后台继续抓包"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                          style={{
+                            background: "var(--accent-cyan-bg)",
+                            borderColor: "var(--accent-cyan-border)",
+                            color: "var(--accent-cyan)",
+                          }}
+                        >
+                          <Feather className="w-3.5 h-3.5 shrink-0" />
+                          进入轻量模式挂机
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {proxyError && (
+                  <div
+                    className="rounded-lg p-2.5 flex items-start justify-between gap-2 border text-xs"
+                    style={{
+                      background: "var(--status-warn-bg)",
+                      borderColor: "var(--status-warn)",
+                      color: "var(--status-warn)",
+                    }}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="min-w-0 break-all leading-relaxed">
+                        <span className="font-semibold">代理上游连接异常：</span>
+                        {proxyError}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setProxyError(null)}
+                      title="关闭提醒"
+                      className="p-0.5 rounded hover:bg-black/10 shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
 
@@ -620,9 +940,32 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   </div>
                 )}
 
-                <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  抓到登录后会自动弹窗确认并还原模拟器网络；关闭本软件时也会自动撤销代理。
-                </p>
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium border"
+                      style={{
+                        background: "var(--status-safe-bg)",
+                        borderColor: "var(--status-safe)",
+                        color: "var(--status-safe)",
+                      }}
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      支持局后实时增量同步（挂机刷本免重登）
+                    </span>
+                    {lastIncrementalHint && (
+                      <span
+                        className="text-[11px] font-medium"
+                        style={{ color: "var(--status-safe)" }}
+                      >
+                        {lastIncrementalHint}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                    提示：在 FGO 游戏内「个人空间 → 返回标题界面」重新进入也可触发完整登录同步，无需重启游戏；关闭本软件时会自动撤销代理。
+                  </p>
+                </div>
               </div>
 
               {/* Collapsible Manual / iPhone LAN Proxy */}
@@ -915,6 +1258,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                           ? "[目录]"
                           : h.sourceType === "restore"
                           ? "[回滚]"
+                          : h.sourceType === "proxy_incremental"
+                          ? "[增量]"
                           : "[代理]"}
                       </span>
                       {h.sourceLabel}

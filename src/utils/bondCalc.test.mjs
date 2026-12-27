@@ -2,15 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyCeSelectionToSlots,
+  applyServantDropToSlots,
   computeMaxSingleStageCeCount,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
+  filterEquipsForProgressMode,
+  filterServantsForProgressMode,
   isNearHarvest,
   matchesNpCardAndType,
   matchesNpFilters,
   normalizeTeamOwnCesToInventory,
+  projectServantForProgressMode,
   reconcileOwnSlotsAfterSupportChange,
+  swapTeamServantsOnly,
 } from "./bondCalc.ts";
 import { matchesCeSearch, matchesServantSearch } from "./fgoAliases.ts";
 import { calcNpDamage } from "./damageCalc.ts";
@@ -1152,4 +1157,309 @@ test("v0.7.2-R11 & R12: Slot CE labels reflect actual slot effect and 20% badge 
     triggerTraitGroups: [[t]],
   }));
   assert.equal(computeMaxSingleStageCeCount(multiStageSvt, ces4), 3);
+});
+
+test("Batch 2: Support-slot servant (including double-support duplicate & max15) excludes own Cost, max15 aura, and bond totals", () => {
+  const castoria = mkSvt(504500, 16, "active", 1000, 30);
+  const max15Friend = mkSvt(604200, 16, "max15", 0, 0);
+  const backSvt = mkSvt(2, 12, "active", 5000, 30);
+  const sMap = new Map([
+    [504500, castoria],
+    [604200, max15Friend],
+    [2, backSvt],
+  ]);
+
+  const teatime = {
+    id: 9403580,
+    collectionNo: 912,
+    name: "迦勒底午茶时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    baseBonusValue: 0.01,
+    bonusValue: 0.05,
+    baseSupportBonus: 0.03,
+    supportBonus: 0.15,
+    flatBonus: 0,
+    triggerTraitGroups: [],
+    effectTags: ["bond_up"],
+    initialNp: 0,
+  };
+  const cMap = new Map([
+    [9400001, ceMap.get(9400001)],
+    [9403580, teatime],
+  ]);
+
+  // Double-Castoria combo: Own slot 0 = Castoria (16C) + Lunchtime (12C),
+  // Support slot 2 = Castoria (16C, MUST BE 0C) + Teatime (12C, MUST BE 0C),
+  // Own slot 3 (back) = backSvt (12C)
+  const rDouble = evaluateTeamBond(
+    [
+      mkSlot(0, { svtId: 504500, ceId: 9400001, ceMlb: true }),
+      mkSlot(1),
+      mkSlot(2, { isSupport: true, svtId: 504500, ceId: 9403580, ceMlb: true }),
+      mkSlot(3, { svtId: 2 }),
+      mkSlot(4),
+      mkSlot(5),
+    ],
+    1000,
+    0,
+    sMap,
+    cMap,
+    null
+  );
+
+  // Cost: ONLY own slots count -> 16 + 12 + 12 = 40 (NOT 68!)
+  assert.equal(rDouble.costUsed, 40);
+  // Support slot earns 0 own bond and does not enter totalBondPoints / avgOwnBondPoints
+  assert.equal(rDouble.slots[2].isSupport, true);
+  assert.equal(rDouble.slots[2].svtId, 504500);
+  assert.equal(rDouble.slots[2].bondPoints, 0);
+  assert.equal(rDouble.slots[2].totalMultiplier, 0);
+  // Front own Castoria: floor(1000 * 1.24) = 1240, inner = 1 + 0.10 + 0.15 = 1.25 -> 1550
+  assert.equal(rDouble.slots[0].bondPoints, 1550);
+  // Back own svt: floor(1000 * 1.04) = 1040, inner = 1.25 -> 1300
+  assert.equal(rDouble.slots[3].bondPoints, 1300);
+  assert.equal(rDouble.totalBondPoints, 1550 + 1300);
+  assert.equal(rDouble.avgOwnBondPoints, Math.round((1550 + 1300) / 2));
+
+  // Placing a servant that is max15 in the player's own box into the Support slot
+  // MUST NOT add Cost or grant +25% maxBond15Count
+  const rMax15Sup = evaluateTeamBond(
+    [
+      mkSlot(0, { svtId: 504500 }),
+      mkSlot(1),
+      mkSlot(2, { isSupport: true, svtId: 604200 }),
+      mkSlot(3),
+      mkSlot(4),
+      mkSlot(5),
+    ],
+    1000,
+    0,
+    sMap,
+    cMap,
+    null
+  );
+  assert.equal(rMax15Sup.costUsed, 16);
+  assert.equal(rMax15Sup.maxBond15Count, 0);
+  assert.equal(rMax15Sup.slots[0].bondPoints, 1240);
+  assert.equal(rMax15Sup.slots[2].bondPoints, 0);
+  assert.equal(rMax15Sup.totalBondPoints, 1240);
+  assert.equal(rMax15Sup.avgOwnBondPoints, 1240);
+});
+
+test("Batch 2: applyServantDropToSlots enforces own uniqueness, allows support duplicate, and preserves CEs/isGrand", () => {
+  const initial = [
+    mkSlot(0, { svtId: 1, ceId: 9400001, isGrand: true, secondCeId: 9407110, grandBondCeMode: "np50" }),
+    mkSlot(1, { svtId: 2, ceId: 9407110 }),
+    mkSlot(2, { isSupport: true, svtId: null, ceId: 9400001 }),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+
+  // Drop svt 1 onto Support slot 2 -> allowed alongside own slot 0 (double support!), preserves support CE
+  const withSupDup = applyServantDropToSlots(initial, 1, 2);
+  assert.equal(withSupDup[0].svtId, 1);
+  assert.equal(withSupDup[2].svtId, 1);
+  assert.equal(withSupDup[2].ceId, 9400001);
+  assert.equal(withSupDup[2].isSupport, true);
+
+  // Drop svt 1 onto own slot 1 -> clears own slot 0 svtId, keeps slot 0's CEs & isGrand untouched, and keeps support slot 2 untouched!
+  const movedOwn = applyServantDropToSlots(withSupDup, 1, 1);
+  assert.equal(movedOwn[0].svtId, null);
+  assert.equal(movedOwn[0].ceId, 9400001);
+  assert.equal(movedOwn[0].secondCeId, 9407110);
+  assert.equal(movedOwn[0].isGrand, true);
+  assert.equal(movedOwn[0].grandBondCeMode, "np50");
+  assert.equal(movedOwn[1].svtId, 1);
+  assert.equal(movedOwn[1].ceId, 9407110);
+  assert.equal(movedOwn[2].svtId, 1);
+});
+
+test("Batch 2: swapTeamServantsOnly swaps ONLY svtId while keeping CEs, isGrand, isSupport, and bonuses on original slots", () => {
+  const initial = [
+    mkSlot(0, {
+      svtId: 1,
+      ceId: 9400001,
+      ceMlb: true,
+      secondCeId: 9407110,
+      secondCeMlb: false,
+      isGrand: true,
+      grandBondCeMode: "original",
+      personalBonus: 0.2,
+      auraBonus: 0.1,
+    }),
+    mkSlot(1, {
+      svtId: 2,
+      ceId: 9407110,
+      ceMlb: false,
+      isGrand: false,
+      grandBondCeMode: "none",
+      personalBonus: 0.5,
+      auraBonus: 0,
+    }),
+    mkSlot(2, { isSupport: true, svtId: 1, ceId: 9400001, ceMlb: true }),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+
+  // Own <-> Own swap: ONLY svtId swaps; all other fields stay on slot 0 and slot 1!
+  const swappedOwn = swapTeamServantsOnly(initial, 0, 1);
+  assert.equal(swappedOwn[0].svtId, 2);
+  assert.equal(swappedOwn[1].svtId, 1);
+  assert.equal(swappedOwn[0].isGrand, true);
+  assert.equal(swappedOwn[0].ceId, 9400001);
+  assert.equal(swappedOwn[0].secondCeId, 9407110);
+  assert.equal(swappedOwn[0].grandBondCeMode, "original");
+  assert.equal(swappedOwn[0].personalBonus, 0.2);
+  assert.equal(swappedOwn[0].auraBonus, 0.1);
+  assert.equal(swappedOwn[1].isGrand, false);
+  assert.equal(swappedOwn[1].ceId, 9407110);
+  assert.equal(swappedOwn[1].personalBonus, 0.5);
+
+  // Support (svt 1) <-> Own slot 1 (svt 2) while Own slot 0 already has svt 1:
+  // Slot 1 receives svt 1, Support receives svt 2, and Own slot 0's duplicate svt 1 is cleared cleanly
+  // while keeping slot 0's isGrand/CEs and slot 2's isSupport/CE untouched!
+  const swappedSup = swapTeamServantsOnly(initial, 2, 1);
+  assert.equal(swappedSup[2].isSupport, true);
+  assert.equal(swappedSup[2].svtId, 2);
+  assert.equal(swappedSup[2].ceId, 9400001);
+  assert.equal(swappedSup[1].isSupport, false);
+  assert.equal(swappedSup[1].svtId, 1);
+  assert.equal(swappedSup[1].ceId, 9407110);
+  assert.equal(swappedSup[0].svtId, null);
+  assert.equal(swappedSup[0].isGrand, true);
+  assert.equal(swappedSup[0].ceId, 9400001);
+});
+
+test("Batch 3: Server progress mode CN vs JP projection & filtering (Olga Marie hasCostume, JP upgrades, jp_only filtering)", () => {
+  const olgaMarie = {
+    ...mkSvt(4000100).master,
+    name: "Ｕ－奥尔加玛丽",
+    cnName: "Ｕ－奥尔加玛丽",
+    serverStatus: "cn",
+    hasUpcomingCnContent: true,
+    hasCostume: false,
+    traits: ["female", "humanoid", "alignmentLawful"],
+    stageTraits: [
+      { label: "初始/一破/二破/三破", traits: ["female", "humanoid", "alignmentLawful"] },
+    ],
+    selfNpCharge: 50,
+    conditionalSelfNpCharge: 50,
+    conditionalSelfNpHint: "",
+    jpTraits: ["female", "humanoid", "alignmentLawful", "hasCostume"],
+    jpStageTraits: [
+      { label: "初始/一破/二破/三破", traits: ["female", "humanoid", "alignmentLawful"] },
+      { label: "简易灵衣：地球总统", traits: ["female", "humanoid", "alignmentLawful", "hasCostume"] },
+    ],
+    jpSelfNpCharge: 50,
+    jpConditionalSelfNpCharge: 100,
+    jpConditionalChargeHint: "3破强化后自充100%",
+    jpBuffTags: [
+      {
+        category: "np_charge",
+        label: "自充100%",
+        source: "skill",
+        target: "self",
+        skillNum: 1,
+        skillName: "强化技能",
+        valueText: "100%",
+      },
+    ],
+    jpNpForms: [
+      {
+        id: 4000102,
+        name: "日服强化宝具",
+        card: "buster",
+        targetType: "aoe",
+        isStrengthened: true,
+        specialTargets: [{ key: "threatToHumanity", label: "人类威胁", kind: "np_damage" }],
+        npDamageValues: [4000],
+        specialOcValues: [1500],
+      },
+    ],
+    jpSkillSpecialTargets: [{ key: "divine", label: "神性", kind: "skill_buff" }],
+  };
+
+  const jpOnlySvt = {
+    ...mkSvt(106500).master,
+    name: "罗格里斯卿",
+    cnName: "罗格里斯卿",
+    serverStatus: "jp_only",
+    traits: ["male", "saber"],
+    selfNpCharge: 30,
+    jpSelfNpCharge: 50,
+  };
+
+  const plainCnSvt = {
+    ...mkSvt(100100).master,
+    name: "阿尔托莉雅",
+    cnName: "阿尔托莉雅",
+    serverStatus: "cn",
+    traits: ["female", "king"],
+    selfNpCharge: 30,
+  };
+
+  // CN mode: Olga Marie does NOT match hasCostume, returns original reference, hides jp_only servant
+  assert.equal(projectServantForProgressMode(olgaMarie, "cn"), olgaMarie);
+  assert.equal(
+    evaluateServantTraitMatch(projectServantForProgressMode(olgaMarie, "cn"), [["hasCostume"]]).matched,
+    false
+  );
+  const cnServants = filterServantsForProgressMode([olgaMarie, jpOnlySvt, plainCnSvt], "cn");
+  assert.deepEqual(
+    cnServants.map((s) => s.id),
+    [4000100, 100100]
+  );
+
+  // JP mode: includes jp_only servant and projects Olga Marie with hasCostume + JP shadow fields
+  const jpServants = filterServantsForProgressMode([olgaMarie, jpOnlySvt, plainCnSvt], "jp");
+  assert.deepEqual(
+    jpServants.map((s) => s.id),
+    [4000100, 106500, 100100]
+  );
+  const olgaJp = jpServants[0];
+  assert.equal(olgaJp.hasCostume, true);
+  assert.equal(
+    evaluateServantTraitMatch(olgaJp, [["hasCostume"]]).matched,
+    true
+  );
+  assert.equal(
+    evaluateServantTraitMatch(olgaJp, [["hasCostume"]]).isConditionalStage,
+    true
+  );
+  assert.equal(olgaJp.conditionalSelfNpCharge, 100);
+  assert.equal(olgaJp.conditionalSelfNpHint, "3破强化后自充100%");
+  assert.equal(olgaJp.buffTags.length, 1);
+  assert.equal(olgaJp.npForms?.[0].id, 4000102);
+  assert.equal(olgaJp.skillSpecialTargets?.[0].key, "divine");
+  // JP-only servant picks up jpSelfNpCharge
+  assert.equal(jpServants[1].selfNpCharge, 50);
+  // Plain CN servant without JP upgrades keeps its CN fields intact
+  assert.equal(jpServants[2].selfNpCharge, 30);
+  assert.deepEqual(jpServants[2].traits, ["female", "king"]);
+
+  // Equip filtering: hides jp_only in CN mode, shows all in JP mode
+  const cnCe = { ...ceMap.get(9400001), serverStatus: "cn" };
+  const jpCe = {
+    ...ceMap.get(9400001),
+    id: 9409210,
+    name: "记忆的大图书馆",
+    serverStatus: "jp_only",
+  };
+  assert.deepEqual(
+    filterEquipsForProgressMode([cnCe, jpCe], "cn").map((e) => e.id),
+    [9400001]
+  );
+  assert.deepEqual(
+    filterEquipsForProgressMode([cnCe, jpCe], "jp").map((e) => e.id),
+    [9400001, 9409210]
+  );
 });

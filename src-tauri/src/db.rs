@@ -455,6 +455,12 @@ impl Database {
         }
         Ok(out)
     }
+
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
 }
 
 #[cfg(test)]

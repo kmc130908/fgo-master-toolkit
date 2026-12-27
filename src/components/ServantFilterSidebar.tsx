@@ -98,14 +98,14 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
         )}
         {icon}
         <span
-          className="text-xs font-semibold truncate"
+          className="text-[0.8125rem] font-semibold truncate"
           style={{ color: accentColor }}
         >
           {title}
         </span>
         {badgeCount > 0 && (
           <span
-            className="px-1.5 py-0 rounded-full text-[10px] font-bold leading-tight tabular-nums"
+            className="px-1.5 py-0 rounded-full text-[0.6875rem] font-bold leading-tight tabular-nums"
             style={{
               background: "var(--accent-gold-bg)",
               color: "var(--accent-gold)",
@@ -239,17 +239,12 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
   const [openCe, setOpenCe] = useState(true);
   const [openClass, setOpenClass] = useState(true);
   const [openNp, setOpenNp] = useState(true);
-  const [showAllCes, setShowAllCes] = useState(false);
   const [specialQuery, setSpecialQuery] = useState("");
   const [traitQuery, setTraitQuery] = useState("");
 
   const toggleItem = <T,>(arr: T[], item: T, setter: (v: T[]) => void) => {
     setter(arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item]);
   };
-
-  const ceDisplayList = showAllCes
-    ? props.traitBondCes
-    : props.traitBondCes.slice(0, 10);
 
   const filteredSpecialOptions = useMemo(() => {
     const q = specialQuery.trim().toLowerCase();
@@ -289,7 +284,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
   return (
     <aside
-      className="w-[320px] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
+      className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
       style={{ background: "var(--bg-panel)" }}
     >
       {/* Top Sticky Search + Collapse Header */}
@@ -299,14 +294,14 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
       >
         <div className="flex items-center justify-between gap-1.5">
           <div
-            className="flex items-center gap-1.5 text-xs font-bold"
+            className="flex items-center gap-1.5 text-[0.8125rem] font-bold"
             style={{ color: "var(--accent-gold)" }}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             筛选条件
             {props.totalActiveFilters > 0 && (
               <span
-                className="px-1.5 py-0 rounded-full text-[10px]"
+                className="px-1.5 py-0 rounded-full text-[0.6875rem]"
                 style={{
                   background: "var(--accent-gold-bg)",
                   color: "var(--accent-gold)",
@@ -322,7 +317,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 type="button"
                 onClick={props.onResetAll}
                 title="清空全部筛选条件"
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[11px] cursor-pointer hover:bg-[var(--bg-subtle)]"
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)]"
                 style={{
                   background: "var(--bg-control)",
                   borderColor: "var(--border-subtle)",
@@ -390,7 +385,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           open={openBond}
           onToggle={() => setOpenBond(!openBond)}
         >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
             <label
               className="inline-flex items-center gap-1 cursor-pointer font-medium"
               style={{ color: "var(--accent-cyan)" }}
@@ -427,7 +422,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           </div>
 
           {props.hasAccount && (
-            <div className="flex items-center gap-3 text-[11px]">
+            <div className="flex items-center gap-3 text-xs">
               <label
                 className="inline-flex items-center gap-1 cursor-pointer"
                 style={{ color: "var(--text-primary)" }}
@@ -454,7 +449,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           )}
 
           <div
-            className="flex items-center gap-1 px-2 py-1 rounded-lg border chaldea-divider text-[11px]"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg border chaldea-divider text-xs"
             style={{ background: "var(--bg-control)" }}
           >
             <span style={{ color: "var(--text-secondary)" }}>单次</span>
@@ -484,7 +479,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           </div>
 
           <div
-            className="grid grid-cols-4 rounded-lg border chaldea-divider overflow-hidden text-[11px]"
+            className="grid grid-cols-4 rounded-lg border chaldea-divider overflow-hidden text-xs"
             style={{ background: "var(--bg-control)" }}
           >
             {(
@@ -546,7 +541,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               <button
                 type="button"
                 onClick={props.clearCeFilter}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清除
@@ -554,7 +549,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+          <div className="text-[0.6875rem]" style={{ color: "var(--text-muted)" }}>
             左键加入备选池 · 右键或点锁设为必选
           </div>
 
@@ -562,14 +557,14 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             <div className="flex flex-wrap items-center gap-1.5">
               {props.lockedCeIds.length > 0 && (
                 <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium border"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
                   style={{
                     background: "var(--accent-gold-bg)",
                     borderColor: "var(--accent-gold-border)",
                     color: "var(--accent-gold)",
                   }}
                 >
-                  <Lock className="w-2.5 h-2.5" />
+                  <Lock className="w-3 h-3" />
                   必选 {props.lockedCeIds.length}
                 </span>
               )}
@@ -584,13 +579,12 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           )}
 
           {props.traitBondCes.length === 0 ? (
-            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
               {props.masterLoading ? "正在加载礼装..." : "暂无数据"}
             </div>
           ) : (
-            <>
-              <div className="grid grid-cols-2 gap-1.5">
-                {ceDisplayList.map((ce) => {
+            <div className="grid grid-cols-2 gap-1.5">
+              {props.traitBondCes.map((ce) => {
                   const isLocked = props.lockedCeIds.includes(ce.id);
                   const isOpt = props.optionalCeIds.includes(ce.id);
                   const traitHint = ce.triggerTraitGroups
@@ -635,7 +629,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       )}
                       <div className="min-w-0 flex-1 pr-3.5">
                         <div
-                          className="text-[11px] font-medium truncate leading-tight"
+                          className="text-xs font-medium truncate leading-tight"
                           style={{
                             color: isLocked
                               ? "var(--accent-gold)"
@@ -647,7 +641,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           {ce.name}
                         </div>
                         <div
-                          className="text-[9px] truncate mt-0.5 leading-tight"
+                          className="text-[0.6875rem] truncate mt-0.5 leading-tight"
                           style={{ color: "var(--status-safe)" }}
                         >
                           {traitHint}
@@ -677,20 +671,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                     </div>
                   );
                 })}
-              </div>
-              {props.traitBondCes.length > 10 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllCes(!showAllCes)}
-                  className="text-[11px] hover:underline cursor-pointer"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {showAllCes
-                    ? "收起礼装"
-                    : `展开全部 ${props.traitBondCes.length} 张`}
-                </button>
-              )}
-            </>
+            </div>
           )}
         </AccordionSection>
 
@@ -716,7 +697,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   props.setSelectedClasses([]);
                   props.setSelectedRarities([]);
                 }}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清除
@@ -795,7 +776,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       ? "兽 / 反兽（含奥尔加玛丽、德拉科、兽艾蕾等）"
                       : CLASS_CN_MAP[cls]
                   }
-                  className="inline-flex items-center justify-center gap-0.5 py-1 rounded-lg text-[11px] border cursor-pointer transition-colors"
+                  className="inline-flex items-center justify-center gap-0.5 py-1 rounded-lg text-xs border cursor-pointer transition-colors"
                   style={
                     active
                       ? {
@@ -841,7 +822,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               <button
                 type="button"
                 onClick={props.clearBuffFilter}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清空
@@ -849,7 +830,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+          <div className="text-[0.6875rem]" style={{ color: "var(--text-muted)" }}>
             左键备选 · 右键设为必选（展开时卡片同步展示匹配标签）
           </div>
 
@@ -858,14 +839,14 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             <div className="flex flex-wrap items-center gap-1.5">
               {props.lockedBuffCats.length > 0 && (
                 <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium border"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
                   style={{
                     background: "var(--accent-gold-bg)",
                     borderColor: "var(--accent-gold-border)",
                     color: "var(--accent-gold)",
                   }}
                 >
-                  <Lock className="w-2.5 h-2.5" />
+                  <Lock className="w-3 h-3" />
                   必选 {props.lockedBuffCats.length}
                 </span>
               )}
@@ -879,7 +860,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-1">
+          <div className="grid grid-cols-2 gap-1.5">
             {Object.entries(BUFF_CATEGORY_LABELS).map(([cat, label]) => {
               const isLocked = props.lockedBuffCats.includes(cat);
               const isOpt = props.optionalBuffCats.includes(cat);
@@ -893,7 +874,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   }}
                   role="button"
                   tabIndex={0}
-                  className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] border cursor-pointer select-none"
+                  className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs border cursor-pointer select-none"
                   style={
                     isLocked
                       ? {
@@ -924,7 +905,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             })}
           </div>
 
-          <div className="space-y-1.5 pt-1 text-[10px]">
+          <div className="space-y-1.5 pt-1 text-[0.6875rem]">
             <div className="flex flex-wrap items-center gap-1">
               <span style={{ color: "var(--text-muted)" }}>来源</span>
               {(["skill", "passive", "np", "bond_ce"] as BuffSource[]).map(
@@ -1060,7 +1041,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   props.setSelectedNpLevels([]);
                   props.setMinSelfCharge(0);
                 }}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清除
@@ -1071,7 +1052,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           {/* NP Card */}
           <div className="space-y-1">
             <div
-              className="text-[10px]"
+              className="text-[0.6875rem]"
               style={{ color: "var(--text-muted)" }}
             >
               宝具色卡
@@ -1116,7 +1097,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           {/* NP Target Type */}
           <div className="space-y-1">
             <div
-              className="text-[10px]"
+              className="text-[0.6875rem]"
               style={{ color: "var(--text-muted)" }}
             >
               宝具类型（单/群双形态精准组合匹配）
@@ -1161,7 +1142,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           {/* NP Level Filter (when account is imported) */}
           {props.hasAccount && (
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center justify-between text-[0.6875rem]">
                 <span style={{ color: "var(--text-muted)" }}>持有宝具等级</span>
                 <div className="flex items-center gap-1">
                   <button
@@ -1196,7 +1177,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.setSelectedNpLevels
                         )
                       }
-                      className="py-1 rounded-lg border text-[11px] cursor-pointer"
+                      className="py-1 rounded-lg border text-xs cursor-pointer"
                       style={
                         active
                           ? {
@@ -1222,7 +1203,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
           {/* Compact Self NP Charge */}
           <div className="space-y-1 pt-1 border-t chaldea-divider">
-            <div className="flex items-center justify-between gap-1 text-[10px]">
+            <div className="flex items-center justify-between gap-1 text-[0.6875rem]">
               <span
                 className="inline-flex items-center gap-0.5 shrink-0"
                 style={{ color: "var(--text-muted)" }}
@@ -1261,7 +1242,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 </label>
               </div>
             </div>
-            <div className="grid grid-cols-6 gap-1 text-[10px]">
+            <div className="grid grid-cols-6 gap-1 text-[0.6875rem]">
               {[0, 20, 30, 50, 80, 100].map((v) => {
                 const active = props.minSelfCharge === v;
                 return (
@@ -1316,7 +1297,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   props.setSpecialAtkMode("all");
                   props.setSelectedSpecialKeys([]);
                 }}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清除
@@ -1324,7 +1305,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="grid grid-cols-3 gap-1 text-[11px]">
+          <div className="grid grid-cols-3 gap-1 text-xs">
             {(
               [
                 ["all", "不限"],
@@ -1357,7 +1338,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ))}
           </div>
 
-          <div className="flex items-center justify-between text-[11px]">
+          <div className="flex items-center justify-between text-xs">
             <label
               className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
               style={{
@@ -1375,7 +1356,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               含技能特攻
             </label>
 
-            <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[10px]">
+            <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[0.6875rem]">
               {(["OR", "AND"] as const).map((m) => (
                 <button
                   key={m}
@@ -1404,7 +1385,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             value={specialQuery}
             onChange={(e) => setSpecialQuery(e.target.value)}
             placeholder="搜特攻目标（人之力 / 神性 / 龙 / 魔性 / 毒...）"
-            className="w-full rounded-lg chaldea-input px-2.5 py-1 text-[11px]"
+            className="w-full rounded-lg chaldea-input px-2.5 py-1 text-xs"
           />
 
           {/* Selected special target tags */}
@@ -1417,7 +1398,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 return (
                   <span
                     key={k}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[0.6875rem] font-medium"
                     style={{
                       background: "var(--status-np-bg)",
                       borderColor: "var(--status-np)",
@@ -1457,7 +1438,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       props.setSelectedSpecialKeys
                     )
                   }
-                  className="px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition-colors"
+                  className="px-1.5 py-0.5 rounded border text-[0.6875rem] cursor-pointer transition-colors"
                   style={
                     active
                       ? {
@@ -1501,7 +1482,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   props.setIncludeTraits([]);
                   props.setExcludeTraits([]);
                 }}
-                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="text-[0.6875rem] px-1.5 py-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
                 清除
@@ -1515,9 +1496,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               value={traitQuery}
               onChange={(e) => setTraitQuery(e.target.value)}
               placeholder="搜特性（兽科 / 灵衣 / 善 / 神性）"
-              className="flex-1 rounded-lg chaldea-input px-2 py-1 text-[11px]"
+              className="flex-1 rounded-lg chaldea-input px-2 py-1 text-xs"
             />
-            <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[10px] shrink-0">
+            <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[0.6875rem] shrink-0">
               {(["AND", "OR"] as const).map((m) => (
                 <button
                   key={m}
@@ -1541,7 +1522,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           </div>
 
           {(props.includeTraits.length > 0 || props.excludeTraits.length > 0) && (
-            <div className="flex flex-wrap gap-1 text-[10px]">
+            <div className="flex flex-wrap gap-1 text-[0.6875rem]">
               {props.includeTraits.map((t) => (
                 <span
                   key={`inc-${t}`}
@@ -1604,7 +1585,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               {filteredTraitOptions.map((t) => (
                 <div
                   key={t.key}
-                  className="flex items-center justify-between px-1.5 py-1 text-[11px] hover:bg-[var(--bg-subtle)] rounded"
+                  className="flex items-center justify-between px-1.5 py-1 text-xs hover:bg-[var(--bg-subtle)] rounded"
                 >
                   <span
                     className="truncate pr-1"
@@ -1612,7 +1593,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   >
                     {t.label}
                     <span
-                      className="text-[10px] ml-1"
+                      className="text-[0.6875rem] ml-1"
                       style={{ color: "var(--text-muted)" }}
                     >
                       ({t.count})
@@ -1630,7 +1611,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         }
                         setTraitQuery("");
                       }}
-                      className="px-1.5 py-0.2 rounded text-[10px] cursor-pointer"
+                      className="px-1.5 py-0.2 rounded text-[0.6875rem] cursor-pointer"
                       style={{
                         background: "var(--status-safe-bg)",
                         color: "var(--status-safe)",
@@ -1649,7 +1630,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         }
                         setTraitQuery("");
                       }}
-                      className="px-1.5 py-0.2 rounded text-[10px] cursor-pointer"
+                      className="px-1.5 py-0.2 rounded text-[0.6875rem] cursor-pointer"
                       style={{
                         background: "var(--status-danger-bg)",
                         color: "var(--status-danger)",

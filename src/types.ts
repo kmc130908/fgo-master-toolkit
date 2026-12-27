@@ -144,6 +144,9 @@ export interface SkillEffectScaling {
   values: string[];
 }
 
+export type ServerProgressMode = "cn" | "jp";
+export type ContentAvailability = "cn" | "cn_upcoming" | "jp_only";
+
 export interface ServantSkillDetail {
   id: number;
   num: number;
@@ -154,6 +157,9 @@ export interface ServantSkillDetail {
   detail: string;
   coolDown: number[];
   scalings: SkillEffectScaling[];
+  availability?: ContentAvailability;
+  condQuestId?: number;
+  openAt?: number | null;
 }
 
 export interface ServantNpDetail {
@@ -174,6 +180,9 @@ export interface ServantNpDetail {
   npDamageValues: number[];
   specialOcValues: number[];
   ocScalings: SkillEffectScaling[];
+  availability?: ContentAvailability;
+  condQuestId?: number;
+  openAt?: number | null;
 }
 
 export interface ServantPassiveDetail {
@@ -187,6 +196,8 @@ export interface CharaGraphEntry {
   stage: string;
   label: string;
   url: string;
+  availability?: ContentAvailability;
+  openAt?: number | null;
 }
 
 export interface ServantFormProfile {
@@ -276,6 +287,18 @@ export interface MasterServant {
   bondEquipName: string;
   bondEquipDetail: string;
   bondEquipFace: string;
+  serverStatus?: "cn" | "jp_only";
+  hasUpcomingCnContent?: boolean;
+  hasJpUpgrade?: boolean;
+  upcomingCostumeOpenAt?: number | null;
+  jpTraits?: string[];
+  jpStageTraits?: StageTraitVariant[];
+  jpBuffTags?: BuffTag[];
+  jpNpForms?: NpFormSummary[];
+  jpSelfNpCharge?: number;
+  jpConditionalSelfNpCharge?: number;
+  jpConditionalChargeHint?: string;
+  jpSkillSpecialTargets?: NpSpecialTarget[];
 }
 
 export interface EquipBondRule {
@@ -328,6 +351,7 @@ export interface MasterEquip {
   triggerTraitGroups: string[][];
   effectTags: string[];
   initialNp: number;
+  serverStatus?: "cn" | "jp_only";
 }
 
 export interface MasterQuest {
@@ -395,6 +419,9 @@ export interface MasterData {
   commandCodes?: MasterCommandCode[];
   eventBonuses?: EventBondPreset[];
   traitNames: Record<string, string>;
+  hasJpData?: boolean;
+  jpServantCount?: number;
+  jpEquipCount?: number;
 }
 
 export type GrandBondCeMode = "none" | "original" | "np50";

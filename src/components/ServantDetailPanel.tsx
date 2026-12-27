@@ -19,9 +19,11 @@ import {
   RefreshCw,
 } from "lucide-react";
 import {
+  CharaGraphEntry,
   EnrichedServant,
   MasterEquip,
   NpCardType,
+  ServerProgressMode,
   ServantDetail,
   ServantFormProfile,
   ServantNpDetail,
@@ -66,6 +68,8 @@ interface ServantDetailPanelProps {
   servant: EnrichedServant;
   hasAccount: boolean;
   masterRevision?: string;
+  serverMode?: ServerProgressMode;
+  clearedQuestIds?: Set<number>;
   traitBondCes: MasterEquip[];
   ownedCeIds: Set<number>;
   formatTraitLabel: (t: string) => string;
@@ -77,6 +81,35 @@ interface ServantDetailPanelProps {
   onFilterBySpecialTarget?: (targetKey: string) => void;
   mode?: "overlay" | "embedded";
   leftAction?: React.ReactNode;
+}
+
+function formatOpenDate(ts?: number | null): string {
+  if (!ts || ts <= 0 || ts >= 2145888000) return "";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const nowYear = new Date().getFullYear();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return y !== nowYear ? `${y}/${m}/${day} ${hh}:${mm}` : `${m}月${day}日 ${hh}:${mm}`;
+}
+
+function pickDefaultGraphIndex(
+  graphs: CharaGraphEntry[],
+  serverMode: ServerProgressMode,
+  isJpOnlyServant: boolean
+): number {
+  if (graphs.length === 0) return 0;
+  const idx4 = graphs.findIndex((g) => g.stage === "4");
+  if (idx4 >= 0) return idx4;
+  if (serverMode === "cn" && !isJpOnlyServant) {
+    for (let i = graphs.length - 1; i >= 0; i--) {
+      if ((graphs[i].availability ?? "cn") === "cn") return i;
+    }
+  }
+  return Math.max(0, graphs.length - 1);
 }
 
 function cardLabelAndColor(card: string): { label: string; bg: string; border: string; text: string } {
@@ -108,6 +141,8 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   servant,
   hasAccount,
   masterRevision = "",
+  serverMode = "cn",
+  clearedQuestIds,
   traitBondCes,
   ownedCeIds,
   formatTraitLabel,
@@ -121,6 +156,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   leftAction,
 }) => {
   const { master } = servant;
+  const isJpOnlyServant = master.serverStatus === "jp_only";
   const cacheKey = `${masterRevision}:${master.id}`;
   const [detail, setDetail] = useState<ServantDetail | null>(
     servantDetailCache.get(cacheKey) ?? null
@@ -146,8 +182,12 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     setImgLoaded(false);
     setImgFailed(false);
     if (cached) {
-      const idx4 = cached.charaGraphs.findIndex((g) => g.stage === "4");
-      setSelectedGraphIdx(idx4 >= 0 ? idx4 : Math.max(0, cached.charaGraphs.length - 1));
+      const visible =
+        serverMode === "cn" && !isJpOnlyServant
+          ? cached.charaGraphs.filter((g) => g.availability !== "jp_only")
+          : cached.charaGraphs;
+      const pool = visible.length > 0 ? visible : cached.charaGraphs;
+      setSelectedGraphIdx(pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant));
       setLoading(false);
       return;
     }
@@ -157,8 +197,12 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
       .then((res) => {
         if (active && res) {
           setDetail(res);
-          const idx4 = res.charaGraphs.findIndex((g) => g.stage === "4");
-          setSelectedGraphIdx(idx4 >= 0 ? idx4 : Math.max(0, res.charaGraphs.length - 1));
+          const visible =
+            serverMode === "cn" && !isJpOnlyServant
+              ? res.charaGraphs.filter((g) => g.availability !== "jp_only")
+              : res.charaGraphs;
+          const pool = visible.length > 0 ? visible : res.charaGraphs;
+          setSelectedGraphIdx(pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant));
         }
       })
       .catch((e) => console.error("load servant detail err:", e))
@@ -170,11 +214,11 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     };
   }, [master.id, masterRevision]);
 
-  // Reset selected NP & per-skill version index when switching form/costume profile
+  // Reset selected NP & per-skill version index when switching form/costume profile or server mode
   useEffect(() => {
     setSelectedNpIdx(0);
     setSkillVersionIdx({});
-  }, [selectedFormIdx]);
+  }, [selectedFormIdx, serverMode]);
 
   const forms: ServantFormProfile[] = detail?.forms ?? [];
   const activeFormProfile: ServantFormProfile | null =
@@ -210,7 +254,43 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     return out;
   }, [master, traitBondCes, ownedCeIds, formatTraitLabel]);
 
-  // Filter & group skills by num (1, 2, 3), respecting active form/costume profile!
+  const visibleCharaGraphs = useMemo(() => {
+    if (!detail) return [];
+    if (serverMode === "cn" && !isJpOnlyServant) {
+      const filtered = detail.charaGraphs.filter(
+        (g) => g.availability !== "jp_only"
+      );
+      return filtered.length > 0 ? filtered : detail.charaGraphs;
+    }
+    return detail.charaGraphs;
+  }, [detail, serverMode, isJpOnlyServant]);
+
+  useEffect(() => {
+    if (visibleCharaGraphs.length === 0) return;
+    setSelectedGraphIdx((prev) =>
+      prev < visibleCharaGraphs.length
+        ? prev
+        : pickDefaultGraphIndex(visibleCharaGraphs, serverMode, isJpOnlyServant)
+    );
+  }, [visibleCharaGraphs, serverMode, isJpOnlyServant]);
+
+  const isUncompletedCnUpgrade = (item: {
+    availability?: string;
+    isStrengthened: boolean;
+    condQuestId?: number;
+  }): boolean => {
+    return (
+      (item.availability ?? "cn") === "cn" &&
+      item.isStrengthened &&
+      (item.condQuestId ?? 0) > 0 &&
+      hasAccount &&
+      servant.owned &&
+      Boolean(clearedQuestIds && clearedQuestIds.size > 0) &&
+      !clearedQuestIds!.has(item.condQuestId!)
+    );
+  };
+
+  // Filter & group skills by num (1, 2, 3), respecting active form/costume profile & serverMode!
   const groupedSkills = useMemo(() => {
     if (!detail) return [];
     const allowedSkillIds =
@@ -220,27 +300,77 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     const byNum = new Map<number, ServantSkillDetail[]>();
     for (const sk of detail.skills) {
       if (allowedSkillIds && !allowedSkillIds.has(sk.id)) continue;
+      if (
+        serverMode === "cn" &&
+        !isJpOnlyServant &&
+        sk.availability === "jp_only"
+      ) {
+        continue;
+      }
       const arr = byNum.get(sk.num) ?? [];
       arr.push(sk);
       byNum.set(sk.num, arr);
     }
+
+    const availRank = (av?: string): number => {
+      if (serverMode === "cn") {
+        if ((av ?? "cn") === "cn") return 0;
+        if (av === "cn_upcoming") return 1;
+        return 2;
+      }
+      // JP mode: newest future-sight upgrade first (jp_only -> cn_upcoming -> cn)
+      if (av === "jp_only") return 0;
+      if (av === "cn_upcoming") return 1;
+      return 2;
+    };
+
     return [1, 2, 3]
-      .map((num) => ({
-        num,
-        versions: byNum.get(num) ?? [],
-      }))
+      .map((num) => {
+        const raw = byNum.get(num) ?? [];
+        const sorted = raw
+          .map((v, idx) => ({ v, idx }))
+          .sort((a, b) => {
+            const r = availRank(a.v.availability) - availRank(b.v.availability);
+            if (r !== 0) return r;
+            return a.idx - b.idx;
+          })
+          .map((x) => x.v);
+        return { num, versions: sorted };
+      })
       .filter((g) => g.versions.length > 0);
-  }, [detail, activeFormProfile]);
+  }, [detail, activeFormProfile, serverMode, isJpOnlyServant]);
 
   const filteredNps = useMemo(() => {
     if (!detail) return [];
+    let base = detail.noblePhantasms;
     if (activeFormProfile && activeFormProfile.npIds.length > 0) {
       const set = new Set(activeFormProfile.npIds);
       const matched = detail.noblePhantasms.filter((n) => set.has(n.id));
-      if (matched.length > 0) return matched;
+      if (matched.length > 0) base = matched;
     }
-    return detail.noblePhantasms;
-  }, [detail, activeFormProfile]);
+    if (serverMode === "cn" && !isJpOnlyServant) {
+      const noJp = base.filter((n) => n.availability !== "jp_only");
+      if (noJp.length > 0) base = noJp;
+    }
+    const availRank = (av?: string): number => {
+      if (serverMode === "cn") {
+        if ((av ?? "cn") === "cn") return 0;
+        if (av === "cn_upcoming") return 1;
+        return 2;
+      }
+      if (av === "jp_only") return 0;
+      if (av === "cn_upcoming") return 1;
+      return 2;
+    };
+    return base
+      .map((v, idx) => ({ v, idx }))
+      .sort((a, b) => {
+        const r = availRank(a.v.availability) - availRank(b.v.availability);
+        if (r !== 0) return r;
+        return a.idx - b.idx;
+      })
+      .map((x) => x.v);
+  }, [detail, activeFormProfile, serverMode, isJpOnlyServant]);
 
   const activeNp: ServantNpDetail | null =
     filteredNps.length > 0
@@ -260,8 +390,8 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   const hasAnyAppendLv = playerAppendLvs.some((lv) => lv > 0);
 
   const currentGraph =
-    detail && detail.charaGraphs.length > 0
-      ? detail.charaGraphs[selectedGraphIdx] ?? detail.charaGraphs[0]
+    visibleCharaGraphs.length > 0
+      ? visibleCharaGraphs[selectedGraphIdx] ?? visibleCharaGraphs[0]
       : null;
   const resolvedGraphUrl = currentGraph
     ? resolveFgoImageUrl(currentGraph.url)
@@ -328,7 +458,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 No.{master.collectionNo}
               </span>
               <h2
-                className="text-sm font-bold truncate"
+                className="text-base font-bold truncate"
                 style={{ color: "var(--text-primary)" }}
               >
                 {master.name}
@@ -343,7 +473,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               )}
               {servant.isInGameGrand && (
                 <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] font-semibold"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[0.6875rem] font-semibold"
                   style={{
                     background: "var(--accent-gold-bg)",
                     color: "var(--accent-gold)",
@@ -351,6 +481,51 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 >
                   <Crown className="w-3 h-3" />
                   冠位
+                </span>
+              )}
+              {isJpOnlyServant && (
+                <span
+                  className="inline-flex items-center px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold shrink-0"
+                  style={{
+                    background: "var(--status-np-bg)",
+                    borderColor: "var(--status-np)",
+                    color: "var(--status-np)",
+                  }}
+                  title="日服未来视 · 国服尚未实装"
+                >
+                  日服未实装
+                </span>
+              )}
+              {master.hasJpUpgrade && serverMode === "jp" && !isJpOnlyServant && (
+                <span
+                  className="inline-flex items-center px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold shrink-0"
+                  style={{
+                    background: "var(--accent-cyan-bg)",
+                    borderColor: "var(--accent-cyan-border)",
+                    color: "var(--accent-cyan)",
+                  }}
+                  title="该从者在日服已有后续技能/宝具强化或灵衣实装"
+                >
+                  含日服强化
+                </span>
+              )}
+              {master.hasUpcomingCnContent && (
+                <span
+                  className="inline-flex items-center px-1.5 py-0.2 rounded border text-[0.6875rem] font-medium shrink-0"
+                  style={{
+                    background: "var(--status-warn-bg)",
+                    borderColor: "var(--status-warn)",
+                    color: "var(--status-warn)",
+                  }}
+                  title={
+                    formatOpenDate(master.upcomingCostumeOpenAt)
+                      ? `国服已预载即将开放的新内容（预计 ${formatOpenDate(
+                          master.upcomingCostumeOpenAt
+                        )}）`
+                      : "国服客户端已预载即将开放的强化或灵衣"
+                  }
+                >
+                  国服即将开放新内容
                 </span>
               )}
             </div>
@@ -450,7 +625,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
             </div>
             {activeFormProfile?.subtitle && (
               <span
-                className="text-[11px] ml-auto"
+                className="text-xs ml-auto"
                 style={{ color: "var(--text-muted)" }}
               >
                 {activeFormProfile.subtitle}
@@ -478,7 +653,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     style={{ color: "var(--accent-gold)" }}
                   />
                   <span
-                    className="text-[11px]"
+                    className="text-xs"
                     style={{ color: "var(--text-muted)" }}
                   >
                     正在读取无和谐立绘...
@@ -521,7 +696,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   style={{ opacity: imgLoaded ? 1 : 0 }}
                 />
               )}
-              <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/75 text-[11px] font-bold text-[#f5d07a]">
+              <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/75 text-xs font-bold text-[#f5d07a]">
                 ★{master.rarity} · C{master.cost}
               </div>
               {playerNpLv > 0 && (
@@ -540,32 +715,99 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 </div>
               )}
             </div>
-            {detail && detail.charaGraphs.length > 1 && (
+            {currentGraph?.availability === "cn_upcoming" && (
+              <div
+                className="rounded-lg border px-2 py-1 text-[0.6875rem] leading-snug"
+                style={{
+                  background: "var(--status-warn-bg)",
+                  borderColor: "var(--status-warn)",
+                  color: "var(--status-warn)",
+                }}
+              >
+                {serverMode === "cn"
+                  ? "国服未开放（暂不计入灵衣特性）"
+                  : "国服即将开放（日服已实装）"}
+                {formatOpenDate(currentGraph.openAt) && (
+                  <span className="ml-1 opacity-90">
+                    · 预计 {formatOpenDate(currentGraph.openAt)}
+                  </span>
+                )}
+              </div>
+            )}
+            {currentGraph?.availability === "jp_only" && !isJpOnlyServant && (
+              <div
+                className="rounded-lg border px-2 py-1 text-[0.6875rem] leading-snug"
+                style={{
+                  background: "var(--status-np-bg)",
+                  borderColor: "var(--status-np)",
+                  color: "var(--status-np)",
+                }}
+              >
+                日服实装灵衣（国服未实装）
+              </div>
+            )}
+            {visibleCharaGraphs.length > 1 && (
               <div className="flex flex-wrap gap-1">
-                {detail.charaGraphs.map((g, i) => (
-                  <button
-                    key={g.stage}
-                    type="button"
-                    onClick={() => setSelectedGraphIdx(i)}
-                    className="px-2 py-0.5 rounded-md text-[11px] border cursor-pointer transition-colors"
-                    style={
-                      selectedGraphIdx === i
-                        ? {
-                            background: "var(--accent-gold-bg)",
-                            borderColor: "var(--accent-gold-border)",
-                            color: "var(--accent-gold)",
-                            fontWeight: 600,
-                          }
-                        : {
-                            background: "var(--bg-control)",
-                            borderColor: "var(--border-subtle)",
-                            color: "var(--text-secondary)",
-                          }
-                    }
-                  >
-                    {g.label}
-                  </button>
-                ))}
+                {visibleCharaGraphs.map((g, i) => {
+                  const openStr = formatOpenDate(g.openAt);
+                  const isUpcoming = g.availability === "cn_upcoming";
+                  const isJpCostume =
+                    g.availability === "jp_only" && !isJpOnlyServant;
+                  const graphTitle = isUpcoming
+                    ? openStr
+                      ? `国服预计 ${openStr} 开放（暂不计入国服灵衣特性）`
+                      : "国服尚未正式开放（暂不计入国服灵衣特性）"
+                    : isJpCostume
+                    ? "日服已实装灵衣，国服尚未实装"
+                    : g.label;
+                  return (
+                    <button
+                      key={g.stage}
+                      type="button"
+                      onClick={() => setSelectedGraphIdx(i)}
+                      title={graphTitle}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border cursor-pointer transition-colors"
+                      style={
+                        selectedGraphIdx === i
+                          ? {
+                              background: "var(--accent-gold-bg)",
+                              borderColor: "var(--accent-gold-border)",
+                              color: "var(--accent-gold)",
+                              fontWeight: 600,
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      <span>{g.label}</span>
+                      {isUpcoming && (
+                        <span
+                          className="px-1 py-0 rounded text-[0.625rem] font-semibold leading-tight"
+                          style={{
+                            background: "var(--status-warn-bg)",
+                            color: "var(--status-warn)",
+                          }}
+                        >
+                          即将开放
+                        </span>
+                      )}
+                      {isJpCostume && (
+                        <span
+                          className="px-1 py-0 rounded text-[0.625rem] font-semibold leading-tight"
+                          style={{
+                            background: "var(--status-np-bg)",
+                            color: "var(--status-np)",
+                          }}
+                        >
+                          日服
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -644,7 +886,22 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
             </div>
 
             {/* Personal Account Status Box */}
-            {hasAccount && (
+            {isJpOnlyServant && !servant.owned ? (
+              <div
+                className="rounded-xl border p-3 flex items-center justify-between gap-2 text-xs"
+                style={{
+                  background: "var(--status-np-bg)",
+                  borderColor: "var(--status-np)",
+                  color: "var(--status-np)",
+                }}
+              >
+                <span className="font-semibold">日服未来视 · 国服未实装</span>
+                <span className="opacity-85">
+                  仅用于未来视参考与预演配队，国服尚无法获取
+                </span>
+              </div>
+            ) : (
+              hasAccount && (
               <div
                 className="rounded-xl border p-3 space-y-2"
                 style={{
@@ -654,7 +911,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     : "var(--border-subtle)",
                 }}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[0.8125rem]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className="font-semibold"
@@ -675,7 +932,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           Lv.{servant.bestOwned.lv}
                           {servant.bestOwned.exceedCount > 0 && (
                             <span
-                              className="ml-1 text-[11px]"
+                              className="ml-1 text-xs"
                               style={{ color: "var(--accent-gold)" }}
                             >
                               (圣杯×{servant.bestOwned.exceedCount})
@@ -699,7 +956,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         </span>
                         {hasAnyAppendLv && (
                           <span
-                            className="text-[11px]"
+                            className="text-xs"
                             style={{ color: "var(--accent-cyan)" }}
                             title="附加技能（被动 A1~A5）当前等级"
                           >
@@ -711,7 +968,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
 
                   <div
-                    className="flex items-center gap-2.5 text-[11px]"
+                    className="flex items-center gap-2.5 text-xs"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     {(servant.coinCount ?? 0) > 0 && (
@@ -750,14 +1007,14 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         绊 {servant.bondRank} / {servant.bondCap}
                       </strong>
                       <span
-                        className="ml-2 text-[11px]"
+                        className="ml-2 text-xs"
                         style={{ color: "var(--text-muted)" }}
                       >
                         (累计 {servant.bondPoints.toLocaleString()})
                       </span>
                     </span>
                     <span
-                      className="text-[11px]"
+                      className="text-xs"
                       style={{ color: "var(--text-secondary)" }}
                     >
                       {servant.bondCategory === "max15"
@@ -784,11 +1041,12 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
                 </div>
               </div>
+              )
             )}
 
             {/* Stats Table (Lv Base / Max / 90 / 100 / 120) */}
             <div className="rounded-xl chaldea-card p-3 space-y-2.5">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[0.8125rem]">
                 <div
                   className="rounded-lg p-2 border"
                   style={{
@@ -797,7 +1055,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   }}
                 >
                   <div
-                    className="text-[10px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--text-muted)" }}
                   >
                     满级 ATK / HP
@@ -818,7 +1076,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   }}
                 >
                   <div
-                    className="text-[10px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--text-muted)" }}
                   >
                     Lv.90 ATK / HP
@@ -839,7 +1097,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   }}
                 >
                   <div
-                    className="text-[10px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--text-muted)" }}
                   >
                     Lv.100 ATK / HP
@@ -860,7 +1118,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   }}
                 >
                   <div
-                    className="text-[10px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--text-muted)" }}
                   >
                     Lv.120 ATK / HP
@@ -879,7 +1137,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t chaldea-divider text-xs">
                 <div className="flex items-center gap-1">
                   <span
-                    className="text-[11px] mr-1"
+                    className="text-xs mr-1"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     配卡
@@ -894,7 +1152,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           borderColor: st.border,
                           color: st.text,
                         }}
-                        className="px-1.5 py-0.5 rounded border text-[10px] font-bold"
+                        className="px-1.5 py-0.5 rounded border text-[0.6875rem] font-bold"
                       >
                         {c === "buster" ? "红" : c === "arts" ? "蓝" : "绿"}
                       </span>
@@ -903,7 +1161,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 </div>
                 {detail && (
                   <div
-                    className="flex flex-wrap items-center gap-2.5 text-[11px] tabular-nums"
+                    className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <span>
@@ -957,7 +1215,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           ? `\n⚠ 仅【${item.stageHint}】形态生效`
                           : ""
                       }`}
-                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs ${
                         hasAccount && !item.owned ? "opacity-55" : ""
                       }`}
                       style={{
@@ -982,7 +1240,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           {item.ce.name}
                           {item.isConditionalStage && (
                             <span
-                              className="ml-1 text-[10px]"
+                              className="ml-1 text-[0.6875rem]"
                               style={{ color: "var(--status-warn)" }}
                             >
                               [限:{item.stageHint}]
@@ -990,7 +1248,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           )}
                         </div>
                         <div
-                          className="text-[10px] leading-tight"
+                          className="text-[0.6875rem] leading-tight"
                           style={{ color: "var(--status-safe)" }}
                         >
                           {item.traitHint}
@@ -1040,41 +1298,100 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               </div>
               {filteredNps.length > 1 && (
                 <div className="flex flex-wrap gap-1">
-                  {filteredNps.map((np, i) => {
-                    const st = npCardStyle(np.card as NpCardType);
-                    return (
-                      <button
-                        key={np.id}
-                        type="button"
-                        onClick={() => setSelectedNpIdx(i)}
-                        className="px-2 py-0.5 rounded-lg border text-[11px] cursor-pointer"
-                        style={
-                          selectedNpIdx === i
-                            ? {
-                                background: st.bg,
-                                borderColor: st.border,
-                                color: st.text,
-                                fontWeight: 600,
-                              }
-                            : {
-                                background: "var(--bg-control)",
-                                borderColor: "var(--border-subtle)",
-                                color: "var(--text-secondary)",
-                              }
-                        }
-                      >
-                        {st.short}·{NP_TARGET_LABELS[np.targetType]} ·{" "}
-                        {np.name.slice(0, 8)}
-                        {np.isStrengthened ? " ▲" : ""}
-                      </button>
+                  {(() => {
+                    const hasFutureNp = filteredNps.some(
+                      (n) =>
+                        n.availability === "jp_only" ||
+                        n.availability === "cn_upcoming"
                     );
-                  })}
+                    let seenCnCurrent = false;
+                    return filteredNps.map((np, i) => {
+                      const st = npCardStyle(np.card as NpCardType);
+                      const openStr = formatOpenDate(np.openAt);
+                      let availTag = "";
+                      if (np.availability === "jp_only" && !isJpOnlyServant) {
+                        availTag = "日服强化";
+                      } else if (np.availability === "cn_upcoming") {
+                        availTag = "即将开放";
+                      } else if (
+                        serverMode === "jp" &&
+                        hasFutureNp &&
+                        (np.availability ?? "cn") === "cn" &&
+                        !seenCnCurrent
+                      ) {
+                        seenCnCurrent = true;
+                        availTag = "国服当前";
+                      }
+                      const btnTitle =
+                        np.availability === "cn_upcoming"
+                          ? openStr
+                            ? `国服预计 ${openStr} 开放`
+                            : "国服即将开放宝具强化"
+                          : np.availability === "jp_only" && !isJpOnlyServant
+                          ? "日服已实装宝具强化，国服尚未实装"
+                          : np.name;
+                      return (
+                        <button
+                          key={np.id}
+                          type="button"
+                          onClick={() => setSelectedNpIdx(i)}
+                          title={btnTitle}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-xs cursor-pointer"
+                          style={
+                            selectedNpIdx === i
+                              ? {
+                                  background: st.bg,
+                                  borderColor: st.border,
+                                  color: st.text,
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  background: "var(--bg-control)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          <span>
+                            {st.short}·{NP_TARGET_LABELS[np.targetType]} ·{" "}
+                            {np.name.slice(0, 8)}
+                            {np.isStrengthened ? " ▲" : ""}
+                          </span>
+                          {availTag && (
+                            <span
+                              className="px-1 py-0 rounded text-[0.625rem] font-semibold leading-tight"
+                              style={
+                                np.availability === "jp_only"
+                                  ? {
+                                      background: "var(--status-np-bg)",
+                                      color: "var(--status-np)",
+                                    }
+                                  : np.availability === "cn_upcoming"
+                                  ? {
+                                      background: "var(--status-warn-bg)",
+                                      color: "var(--status-warn)",
+                                    }
+                                  : {
+                                      background: "var(--accent-cyan-bg)",
+                                      color: "var(--accent-cyan)",
+                                    }
+                              }
+                            >
+                              {availTag}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
               )}
             </div>
 
             {(() => {
               const st = npCardStyle(activeNp.card as NpCardType);
+              const npOpenStr = formatOpenDate(activeNp.openAt);
+              const npUncompleted = isUncompletedCnUpgrade(activeNp);
               return (
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1115,7 +1432,60 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         {activeNp.hits} Hits
                       </span>
                     )}
+                    {activeNp.availability === "jp_only" && (
+                      <span
+                        className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                        style={{
+                          background: "var(--status-np-bg)",
+                          borderColor: "var(--status-np)",
+                          color: "var(--status-np)",
+                        }}
+                        title="数值表与倍率已自动中文化，效果描述保留日服原文"
+                      >
+                        {!isJpOnlyServant || activeNp.isStrengthened
+                          ? "日服未实装强化"
+                          : "日服未实装"}
+                      </span>
+                    )}
+                    {activeNp.availability === "cn_upcoming" && (
+                      <span
+                        className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                        style={{
+                          background: "var(--status-warn-bg)",
+                          borderColor: "var(--status-warn)",
+                          color: "var(--status-warn)",
+                        }}
+                        title={
+                          npOpenStr
+                            ? `国服预计 ${npOpenStr} 开放`
+                            : "国服客户端已预载，尚未开放"
+                        }
+                      >
+                        国服即将开放{npOpenStr ? ` · ${npOpenStr}` : ""}
+                      </span>
+                    )}
+                    {npUncompleted && (
+                      <span
+                        className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                        style={{
+                          background: "var(--status-warn-bg)",
+                          borderColor: "var(--status-warn)",
+                          color: "var(--status-warn)",
+                        }}
+                        title="国服已开放该强化本，但你当前账号尚未通关"
+                      >
+                        强化本未通关
+                      </span>
+                    )}
                   </div>
+                  {activeNp.availability === "jp_only" && (
+                    <div
+                      className="text-[0.6875rem]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      注：下方结构化倍率/OC 数值表已自动中文化，描述文本保留日服原文。
+                    </div>
+                  )}
 
                   {/* Special Attack Target Chips (Clickable -> Filter Page!) */}
                   {activeNp.specialTargets.length > 0 && (
@@ -1137,7 +1507,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               ? `点击反向筛选具有「${sp.label}」特攻的从者`
                               : sp.label
                           }
-                          className="px-2 py-0.5 rounded-lg border text-[11px] font-medium cursor-pointer hover:opacity-85"
+                          className="px-2 py-0.5 rounded-lg border text-xs font-medium cursor-pointer hover:opacity-85"
                           style={{
                             background: "var(--status-np-bg)",
                             borderColor: "var(--status-np)",
@@ -1145,7 +1515,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           }}
                         >
                           {sp.label}
-                          <span className="ml-1 opacity-75 text-[10px]">
+                          <span className="ml-1 opacity-75 text-[0.6875rem]">
                             {sp.kind === "np_damage" ? "倍率" : "前置状态"}
                           </span>
                         </button>
@@ -1154,7 +1524,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   )}
 
                   <p
-                    className="text-xs leading-relaxed whitespace-pre-line rounded-lg p-2.5 border"
+                    className="text-[0.8125rem] leading-relaxed whitespace-pre-line rounded-lg p-2.5 border"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
@@ -1307,7 +1677,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 主动技能
                 {activeFormProfile && (
                   <span
-                    className="text-[11px] font-normal ml-1"
+                    className="text-xs font-normal ml-1"
                     style={{ color: "var(--text-muted)" }}
                   >
                     （{activeFormProfile.label}）
@@ -1344,7 +1714,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span
-                              className="px-1.5 py-0.2 rounded text-[10px] font-bold"
+                              className="px-1.5 py-0.2 rounded text-[0.6875rem] font-bold"
                               style={{
                                 background: "var(--accent-cyan-bg)",
                                 color: "var(--accent-cyan)",
@@ -1353,14 +1723,14 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               技能 {num}
                             </span>
                             <span
-                              className="text-xs font-bold"
+                              className="text-[0.8125rem] font-bold"
                               style={{ color: "var(--text-primary)" }}
                             >
                               {sk.name}
                             </span>
-                            {sk.isStrengthened && (
+                            {(sk.availability ?? "cn") === "cn" && sk.isStrengthened && (
                               <span
-                                className="px-1.5 py-0.2 rounded text-[10px] font-semibold"
+                                className="px-1.5 py-0.2 rounded text-[0.6875rem] font-semibold"
                                 style={{
                                   background: "var(--accent-gold-bg)",
                                   color: "var(--accent-gold)",
@@ -1369,9 +1739,57 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                                 已强化
                               </span>
                             )}
+                            {sk.availability === "jp_only" && (
+                              <span
+                                className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                                style={{
+                                  background: "var(--status-np-bg)",
+                                  borderColor: "var(--status-np)",
+                                  color: "var(--status-np)",
+                                }}
+                                title="数值表已自动中文化，效果描述保留日服原文"
+                              >
+                                {!isJpOnlyServant || sk.isStrengthened
+                                  ? "日服未实装强化"
+                                  : "日服未实装"}
+                              </span>
+                            )}
+                            {sk.availability === "cn_upcoming" && (() => {
+                              const openStr = formatOpenDate(sk.openAt);
+                              return (
+                                <span
+                                  className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                                  style={{
+                                    background: "var(--status-warn-bg)",
+                                    borderColor: "var(--status-warn)",
+                                    color: "var(--status-warn)",
+                                  }}
+                                  title={
+                                    openStr
+                                      ? `国服预计 ${openStr} 开放`
+                                      : "国服客户端已预载，尚未开放"
+                                  }
+                                >
+                                  国服即将开放{openStr ? ` · ${openStr}` : ""}
+                                </span>
+                              );
+                            })()}
+                            {isUncompletedCnUpgrade(sk) && (
+                              <span
+                                className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold"
+                                style={{
+                                  background: "var(--status-warn-bg)",
+                                  borderColor: "var(--status-warn)",
+                                  color: "var(--status-warn)",
+                                }}
+                                title="国服已开放该强化本，但你当前账号尚未通关"
+                              >
+                                强化本未通关
+                              </span>
+                            )}
                             {myLv > 0 && vIdx === 0 && (
                               <span
-                                className="px-1.5 py-0.2 rounded text-[10px] font-semibold"
+                                className="px-1.5 py-0.2 rounded text-[0.6875rem] font-semibold"
                                 style={{
                                   background: "var(--status-safe-bg)",
                                   color: "var(--status-safe)",
@@ -1386,42 +1804,86 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
 
                       <div className="flex items-center gap-2 shrink-0">
                         {versions.length > 1 && (
-                          <div className="inline-flex rounded-lg border chaldea-divider overflow-hidden text-[10px]">
-                            {versions.map((ver, idx) => (
-                              <button
-                                key={ver.id}
-                                type="button"
-                                onClick={() =>
-                                  setSkillVersionIdx((prev) => ({
-                                    ...prev,
-                                    [num]: idx,
-                                  }))
+                          <div className="inline-flex rounded-lg border chaldea-divider overflow-hidden text-[0.6875rem]">
+                            {(() => {
+                              const hasFutureVer = versions.some(
+                                (v) =>
+                                  v.availability === "jp_only" ||
+                                  v.availability === "cn_upcoming"
+                              );
+                              let cnSeen = 0;
+                              let jpSeen = 0;
+                              return versions.map((ver, idx) => {
+                                const openStr = formatOpenDate(ver.openAt);
+                                let tabLabel = "";
+                                let tabTitle: string | undefined;
+                                if (
+                                  ver.availability === "jp_only" &&
+                                  !isJpOnlyServant
+                                ) {
+                                  jpSeen += 1;
+                                  tabLabel =
+                                    jpSeen === 1
+                                      ? "日服强化"
+                                      : `日服强化${jpSeen}`;
+                                  tabTitle = "日服已实装强化，国服尚未实装";
+                                } else if (ver.availability === "cn_upcoming") {
+                                  tabLabel = "即将开放";
+                                  tabTitle = openStr
+                                    ? `国服预计 ${openStr} 开放`
+                                    : "国服即将开放强化";
+                                } else if (
+                                  serverMode === "jp" &&
+                                  hasFutureVer &&
+                                  (ver.availability ?? "cn") === "cn"
+                                ) {
+                                  cnSeen += 1;
+                                  tabLabel =
+                                    cnSeen === 1
+                                      ? "国服当前"
+                                      : `强化前${cnSeen > 2 ? cnSeen - 1 : ""}`;
+                                } else {
+                                  tabLabel =
+                                    idx === 0
+                                      ? ver.isStrengthened
+                                        ? "强化后"
+                                        : "状态1"
+                                      : versions[0].isStrengthened
+                                      ? `强化前${versions.length > 2 ? idx : ""}`
+                                      : `状态${idx + 1}`;
                                 }
-                                className="px-2 py-0.5 cursor-pointer transition-colors"
-                                style={
-                                  vIdx === idx
-                                    ? {
-                                        background: "var(--accent-gold-bg)",
-                                        color: "var(--accent-gold)",
-                                        fontWeight: 600,
-                                      }
-                                    : { color: "var(--text-secondary)" }
-                                }
-                              >
-                                {idx === 0
-                                  ? ver.isStrengthened
-                                    ? "强化后"
-                                    : "状态1"
-                                  : versions[0].isStrengthened
-                                  ? `强化前${versions.length > 2 ? idx : ""}`
-                                  : `状态${idx + 1}`}
-                              </button>
-                            ))}
+                                return (
+                                  <button
+                                    key={ver.id}
+                                    type="button"
+                                    title={tabTitle}
+                                    onClick={() =>
+                                      setSkillVersionIdx((prev) => ({
+                                        ...prev,
+                                        [num]: idx,
+                                      }))
+                                    }
+                                    className="px-2 py-0.5 cursor-pointer transition-colors"
+                                    style={
+                                      vIdx === idx
+                                        ? {
+                                            background: "var(--accent-gold-bg)",
+                                            color: "var(--accent-gold)",
+                                            fontWeight: 600,
+                                          }
+                                        : { color: "var(--text-secondary)" }
+                                    }
+                                  >
+                                    {tabLabel}
+                                  </button>
+                                );
+                              });
+                            })()}
                           </div>
                         )}
                         {cdStart !== undefined && (
                           <span
-                            className="text-[11px] tabular-nums"
+                            className="text-xs tabular-nums"
                             style={{ color: "var(--text-muted)" }}
                           >
                             CD {cdStart} → {cdEnd}
@@ -1430,8 +1892,17 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                       </div>
                     </div>
 
+                    {sk.availability === "jp_only" && (
+                      <div
+                        className="text-[0.6875rem]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        注：下方结构化倍率数值表已自动中文化，技能描述保留日服原文。
+                      </div>
+                    )}
+
                     <p
-                      className="text-xs leading-relaxed whitespace-pre-line"
+                      className="text-[0.8125rem] leading-relaxed whitespace-pre-line"
                       style={{ color: "var(--text-primary)" }}
                     >
                       {sk.detail}
@@ -1439,7 +1910,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
 
                     {sk.scalings.length > 0 && (
                       <div className="overflow-x-auto">
-                        <table className="w-full text-[11px] border-collapse text-center">
+                        <table className="w-full text-xs border-collapse text-center">
                           <thead>
                             <tr
                               style={{
@@ -1559,7 +2030,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                             {p.name}
                           </div>
                           <div
-                            className="text-[11px] leading-snug mt-0.5"
+                            className="text-xs leading-snug mt-0.5"
                             style={{ color: "var(--text-secondary)" }}
                           >
                             {p.detail}
@@ -1614,7 +2085,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               </span>
                               {hasAccount && servant.owned && (
                                 <span
-                                  className="shrink-0 px-1.5 py-0.2 rounded text-[10px] font-bold border tabular-nums"
+                                  className="shrink-0 px-1.5 py-0.2 rounded text-[0.6875rem] font-bold border tabular-nums"
                                   style={
                                     !hasAppendDataSynced
                                       ? {
@@ -1649,7 +2120,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               )}
                             </div>
                             <div
-                              className="text-[11px] leading-snug mt-0.5"
+                              className="text-xs leading-snug mt-0.5"
                               style={{ color: "var(--text-secondary)" }}
                             >
                               {ap.detail.replace(
@@ -1708,7 +2179,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
             </span>
             {onFilterByTrait && (
               <span
-                className="text-[11px]"
+                className="text-xs"
                 style={{ color: "var(--text-muted)" }}
               >
                 点击任意特性可反向筛选同类从者
@@ -1721,7 +2192,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 key={t}
                 type="button"
                 onClick={() => onFilterByTrait?.(t)}
-                className="px-2 py-0.5 rounded-lg border text-[11px] transition-colors hover:border-[var(--accent-gold-border)] cursor-pointer"
+                className="px-2 py-0.5 rounded-lg border text-xs transition-colors hover:border-[var(--accent-gold-border)] cursor-pointer"
                 style={{
                   background: "var(--bg-control)",
                   borderColor: "var(--border-subtle)",
@@ -1736,7 +2207,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
           {master.stageTraits && master.stageTraits.length > 1 && (
             <div className="pt-2 border-t chaldea-divider space-y-1.5">
               <div
-                className="text-[11px] font-semibold"
+                className="text-xs font-semibold"
                 style={{ color: "var(--status-warn)" }}
               >
                 不同再临 / 灵衣形态特性差异：
@@ -1751,7 +2222,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 return (
                   <div
                     key={st.label}
-                    className="text-[11px] flex flex-wrap items-center gap-1"
+                    className="text-xs flex flex-wrap items-center gap-1"
                   >
                     <span
                       className="font-semibold px-1.5 py-0.2 rounded"
@@ -1806,13 +2277,13 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               )}
               <div className="min-w-0 space-y-1">
                 <div
-                  className="text-xs font-semibold"
+                  className="text-[0.8125rem] font-semibold"
                   style={{ color: "var(--text-primary)" }}
                 >
                   {master.bondEquipName}
                 </div>
                 <p
-                  className="text-[11px] leading-relaxed"
+                  className="text-xs leading-relaxed"
                   style={{ color: "var(--text-secondary)" }}
                 >
                   {master.bondEquipDetail}
@@ -1827,7 +2298,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
             <button
               type="button"
               onClick={() => setShowBondTable(!showBondTable)}
-              className="w-full flex items-center justify-between text-xs font-bold cursor-pointer"
+              className="w-full flex items-center justify-between text-[0.8125rem] font-bold cursor-pointer"
               style={{ color: "var(--text-primary)" }}
             >
               <span>羁绊 1~15 级需求点数与圣晶石奖励</span>
@@ -1836,7 +2307,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               </span>
             </button>
             {showBondTable && (
-              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-[11px]">
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-xs">
                 {master.bondGrowth.slice(0, 15).map((cum, idx) => {
                   const lv = idx + 1;
                   const prev = idx > 0 ? master.bondGrowth[idx - 1] : 0;
@@ -1867,13 +2338,13 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         )}
                       </div>
                       <div
-                        className="text-[10px] tabular-nums"
+                        className="text-[0.6875rem] tabular-nums"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         本级 {step.toLocaleString()}
                       </div>
                       <div
-                        className="text-[10px] tabular-nums"
+                        className="text-[0.6875rem] tabular-nums"
                         style={{ color: "var(--text-muted)" }}
                       >
                         累计 {cum.toLocaleString()}

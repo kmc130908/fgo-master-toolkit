@@ -16,6 +16,7 @@ import {
   NpCardType,
   NpFormSummary,
   NpTargetType,
+  ServerProgressMode,
 } from "../types";
 import {
   BUFF_SOURCE_LABELS,
@@ -27,6 +28,7 @@ import {
 } from "../utils/bondCalc";
 import { FgoClassIcon } from "./FgoIcons";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
+import { useAppDrag } from "../utils/dragContext";
 
 export interface Matched20CeItem {
   equip: MasterEquip;
@@ -46,6 +48,7 @@ interface ServantCardProps {
   active20Count: number;
   total20Count?: number;
   hasAccount: boolean;
+  serverMode?: ServerProgressMode;
   showBuffTags: boolean;
   perRunBond: number;
   bondSource?: PerRunBondSource;
@@ -198,6 +201,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   active20Count,
   total20Count,
   hasAccount,
+  serverMode = "cn",
   showBuffTags,
   perRunBond,
   bondSource = "quest_base",
@@ -208,6 +212,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   onAddToTeam,
   onOpenDetail,
 }) => {
+  const { beginPointerDrag } = useAppDrag();
   const bondSourceTag =
     bondSource === "team_slot"
       ? "槽位实算"
@@ -217,6 +222,18 @@ export const ServantCard: React.FC<ServantCardProps> = ({
       ? "手动值"
       : "";
   const { master } = servant;
+  const handleServantPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    beginPointerDrag(
+      {
+        kind: "servant-from-pool",
+        svtId: master.id,
+        name: master.name,
+        face: resolveFgoImageUrl(master.face),
+      },
+      e
+    );
+  };
   const totalPlannedBond = Math.max(0, perRunBond) * Math.max(1, plannedRuns);
   const safeRuns =
     perRunBond > 0 && servant.needCurrentCap > 0
@@ -234,6 +251,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
 
   const classLabel = getClassDisplayLabel(master.className);
   const hasCensoredDiff = master.cnName && master.cnName !== master.name;
+  const isJpOnly = master.serverStatus === "jp_only";
+  const hasJpUpgradeIndicator =
+    serverMode === "jp" && Boolean(master.hasJpUpgrade) && !isJpOnly;
   const showSeparateNextLv =
     servant.bondCategory === "active" &&
     servant.needNextLv !== servant.needCurrentCap;
@@ -376,7 +396,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 className="w-full h-full object-cover"
               />
               {item.isConditionalStage && (
-                <span className="absolute top-0 right-0 px-0.5 text-[8px] font-bold leading-none bg-orange-600/95 text-white rounded-bl">
+                <span className="absolute top-0 right-0 px-0.5 text-[0.625rem] font-bold leading-none bg-orange-600/95 text-white rounded-bl">
                   限
                 </span>
               )}
@@ -507,7 +527,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               ? `｜还能蹭 ${safeRuns} 次`
               : ""
           }`,
-      "点击卡片查看图鉴详情 · 点右上角按钮入队",
+      "点击卡片查看图鉴详情 · 按住可拖入编队 · 点右上角按钮入队",
     ]
       .filter(Boolean)
       .join("\n");
@@ -526,6 +546,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         role="button"
         tabIndex={0}
         onClick={() => onOpenDetail(master.id)}
+        onPointerDown={handleServantPointerDown}
+        onDragStart={(e) => e.preventDefault()}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -539,13 +561,14 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             : rarityBorderVar(master.rarity),
           boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
         }}
-        className="perf-card group relative rounded-lg chaldea-card p-1.5 flex flex-col gap-1 text-left cursor-pointer transition-[transform,background-color] duration-150 hover:-translate-y-0.5"
+        className="perf-card group relative rounded-lg chaldea-card p-1.5 flex flex-col gap-1 text-left cursor-pointer select-none transition-[transform,background-color] duration-150 hover:-translate-y-0.5"
       >
         <div className="relative w-full aspect-square rounded-md overflow-hidden bg-black/40">
           <img
             src={resolveFgoImageUrl(master.face)}
             alt={master.name}
             loading="lazy"
+            draggable={false}
             className="w-full h-full object-cover"
           />
           <div className="absolute top-0.5 left-0.5 p-0.5 rounded bg-black/75 flex items-center gap-0.5">
@@ -593,7 +616,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           {npLv > 0 && (
             <span
               style={npLvBadgeStyle(npLv)}
-              className="absolute bottom-5 left-0.5 px-1 py-0.2 rounded border text-[9px] font-bold leading-tight tabular-nums"
+              className="absolute bottom-5 left-0.5 px-1 py-0.2 rounded border text-[0.625rem] font-bold leading-tight tabular-nums"
             >
               宝{npLv}
             </span>
@@ -606,7 +629,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   ? `可选 ${total20Count} 种 20% 特性礼装，同一形态最多同时触发 ${active20Count} 张`
                   : `同一形态可同时触发 ${active20Count} 张 20% 特性礼装`
               }
-              className="absolute bottom-5 right-0.5 px-1 py-0.2 rounded bg-emerald-950/90 border border-emerald-400/60 text-[9px] font-semibold text-emerald-200 leading-tight tabular-nums"
+              className="absolute bottom-5 right-0.5 px-1 py-0.2 rounded bg-emerald-950/90 border border-emerald-400/60 text-[0.625rem] font-semibold text-emerald-200 leading-tight tabular-nums"
             >
               20%×{active20Count}
               {total20Count && total20Count > active20Count
@@ -615,14 +638,14 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </span>
           )}
 
-          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-1 pt-3 pb-1 flex items-center justify-between text-[10px]">
+          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-1 pt-3 pb-1 flex items-center justify-between text-[0.6875rem]">
             <span className="font-semibold text-white">
               绊{servant.bondRank}
               <span className="text-slate-300/80 font-normal">
                 /{servant.bondCap}
               </span>
             </span>
-            <span className="flex items-center gap-0.5 text-[9px] text-[#f5d07a]">
+            <span className="flex items-center gap-0.5 text-[0.625rem] text-[#f5d07a]">
               {nearHarvest ? (
                 <Sparkles className="w-3 h-3 text-[#f5d07a]" />
               ) : willOverflow ? (
@@ -655,14 +678,42 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           />
         </div>
 
-        <div
-          className="text-[11px] font-medium truncate leading-tight"
-          style={{ color: "var(--text-primary)" }}
-        >
-          {master.name}
+        <div className="flex items-center gap-1 min-w-0">
+          <div
+            className="text-[0.75rem] font-medium truncate leading-tight flex-1"
+            style={{ color: "var(--text-primary)" }}
+          >
+            {master.name}
+          </div>
+          {isJpOnly && (
+            <span
+              className="px-1 py-0 rounded border text-[0.625rem] font-semibold leading-tight shrink-0"
+              style={{
+                background: "var(--status-np-bg)",
+                borderColor: "var(--status-np)",
+                color: "var(--status-np)",
+              }}
+              title="日服未实装从者"
+            >
+              日服
+            </span>
+          )}
+          {hasJpUpgradeIndicator && (
+            <span
+              className="px-1 py-0 rounded border text-[0.625rem] font-semibold leading-tight shrink-0"
+              style={{
+                background: "var(--accent-cyan-bg)",
+                borderColor: "var(--accent-cyan-border)",
+                color: "var(--accent-cyan)",
+              }}
+              title="含日服后续强化或灵衣"
+            >
+              日服强化
+            </span>
+          )}
         </div>
 
-        <div className="text-[10px] leading-tight truncate">
+        <div className="text-[0.6875rem] leading-tight truncate">
           {servant.bondCategory === "max15" ? (
             <span style={{ color: "var(--accent-gold)" }}>15绊 +25%</span>
           ) : servant.bondCategory === "capped" ? (
@@ -694,7 +745,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               <span
                 key={i}
                 style={buffStyleVars(b)}
-                className="px-1 py-0.2 rounded text-[9px] border leading-tight truncate max-w-full"
+                className="px-1 py-0.2 rounded text-[0.625rem] border leading-tight truncate max-w-full"
               >
                 {b.source === "np" ? "[宝]" : ""}
                 {b.label}
@@ -711,7 +762,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
     return (
       <tr
         onClick={() => onOpenDetail(master.id)}
-        className="border-b chaldea-divider transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer"
+        onPointerDown={handleServantPointerDown}
+        onDragStart={(e) => e.preventDefault()}
+        className="border-b chaldea-divider transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer select-none"
         style={{ background: inTeam ? "var(--accent-gold-bg)" : undefined }}
       >
         <td className="py-2 px-3">
@@ -720,6 +773,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               src={resolveFgoImageUrl(master.face)}
               alt={master.name}
               loading="lazy"
+              draggable={false}
               style={{ borderColor: rarityBorderVar(master.rarity) }}
               className="w-9 h-9 rounded-md border object-cover shrink-0"
             />
@@ -749,6 +803,32 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                     className="w-3.5 h-3.5"
                     style={{ color: "var(--accent-gold)" }}
                   />
+                )}
+                {isJpOnly && (
+                  <span
+                    className="px-1 py-0 rounded border text-[10px] font-semibold leading-tight shrink-0"
+                    style={{
+                      background: "var(--status-np-bg)",
+                      borderColor: "var(--status-np)",
+                      color: "var(--status-np)",
+                    }}
+                    title="日服未实装从者"
+                  >
+                    日服
+                  </span>
+                )}
+                {hasJpUpgradeIndicator && (
+                  <span
+                    className="px-1 py-0 rounded border text-[10px] font-semibold leading-tight shrink-0"
+                    style={{
+                      background: "var(--accent-cyan-bg)",
+                      borderColor: "var(--accent-cyan-border)",
+                      color: "var(--accent-cyan)",
+                    }}
+                    title="含日服后续强化或灵衣"
+                  >
+                    日服强化
+                  </span>
                 )}
               </div>
               <div
@@ -902,6 +982,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   return (
     <div
       onClick={() => onOpenDetail(master.id)}
+      onPointerDown={handleServantPointerDown}
+      onDragStart={(e) => e.preventDefault()}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
@@ -916,7 +998,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           : rarityBorderVar(master.rarity),
         boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
       }}
-      className="perf-card group relative rounded-xl chaldea-card p-2 flex flex-col gap-1.5 cursor-pointer transition-[border-color,background-color] duration-150"
+      className="perf-card group relative rounded-xl chaldea-card p-2 flex flex-col gap-1.5 cursor-pointer select-none transition-[border-color,background-color] duration-150"
     >
       <div className="flex items-start gap-2.5">
         {/* Large FGO Portrait Avatar (68x68) */}
@@ -925,6 +1007,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             src={resolveFgoImageUrl(master.face)}
             alt={master.name}
             loading="lazy"
+            draggable={false}
             style={{ borderColor: rarityBorderVar(master.rarity) }}
             className="w-[68px] h-[68px] rounded-lg border-2 object-cover bg-black/30"
           />
@@ -935,10 +1018,10 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               alt={classLabel}
             />
           </div>
-          <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-[9px] font-medium text-[#f5d07a]">
+          <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-[0.625rem] font-medium text-[#f5d07a]">
             C{master.cost}
           </span>
-          <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/75 text-[9px] text-[#f5d07a] leading-tight">
+          <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/75 text-[0.625rem] text-[#f5d07a] leading-tight">
             ★{master.rarity}
           </span>
           {servant.inStorageOnly && (
@@ -978,6 +1061,32 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   style={{ color: "var(--text-muted)" }}
                 >
                   ({master.cnName})
+                </span>
+              )}
+              {isJpOnly && (
+                <span
+                  className="px-1 py-0 rounded border text-[10px] font-semibold leading-tight shrink-0"
+                  style={{
+                    background: "var(--status-np-bg)",
+                    borderColor: "var(--status-np)",
+                    color: "var(--status-np)",
+                  }}
+                  title="日服未实装从者"
+                >
+                  日服
+                </span>
+              )}
+              {hasJpUpgradeIndicator && (
+                <span
+                  className="px-1 py-0 rounded border text-[10px] font-semibold leading-tight shrink-0"
+                  style={{
+                    background: "var(--accent-cyan-bg)",
+                    borderColor: "var(--accent-cyan-border)",
+                    color: "var(--accent-cyan)",
+                  }}
+                  title="含日服后续强化或灵衣"
+                >
+                  日服强化
                 </span>
               )}
             </div>

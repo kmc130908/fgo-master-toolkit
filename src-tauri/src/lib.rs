@@ -5,6 +5,7 @@ mod master;
 mod models;
 mod parser;
 mod proxy;
+mod tray;
 mod updater;
 mod watcher;
 
@@ -28,19 +29,25 @@ const KV_MANAGED_ADB_PROXIES: &str = "managed_adb_proxies";
 const KV_LAST_UPDATE_CHECK_TS: &str = "last_update_check_ts";
 const KV_LAST_UPDATE_CHECK_RESULT: &str = "last_update_check_result";
 
-struct AppState {
-    db: Arc<Database>,
+pub(crate) struct AppState {
+    pub(crate) db: Arc<Database>,
     watcher: FolderWatcher,
-    proxy: ProxyManager,
+    pub(crate) proxy: ProxyManager,
     img_cache: Arc<ImageCacheManager>,
     updater: Arc<UpdateDownloader>,
     app_data_dir: PathBuf,
-    master_cache: Mutex<Option<MasterData>>,
+    pub(crate) master_cache: Mutex<Option<MasterData>>,
     /// Safe cross-process tracker of ADB devices whose http_proxy was modified by this app (R02).
-    adb_tracker: AdbProxyTracker,
+    pub(crate) adb_tracker: AdbProxyTracker,
     /// Deferred maximize & show flags so main window never flashes blank at default size before React paints.
-    should_maximize_on_show: AtomicBool,
-    window_shown: AtomicBool,
+    pub(crate) should_maximize_on_show: AtomicBool,
+    pub(crate) window_shown: AtomicBool,
+    /// True ONLY when performing a real app exit (distinguishes quit from Lightweight Mode window destruction).
+    pub(crate) is_exiting: AtomicBool,
+    /// True when the main WebView2 window has been destroyed for Lightweight Mode while Rust stays alive in tray.
+    pub(crate) in_lightweight_mode: AtomicBool,
+    /// Ensures exit-time proxy/ADB cleanup runs once across CloseRequested / tray Quit / RunEvent::Exit.
+    exit_cleanup_done: AtomicBool,
 }
 
 fn persist_managed_adb_proxies(db: &Database, tracker: &AdbProxyTracker) {
@@ -63,7 +70,7 @@ fn load_managed_adb_proxies(db: &Database) -> Vec<ManagedAdbProxyEntry> {
 /// Restore all ADB devices whose proxy was modified by this app (including entries persisted across restarts).
 /// Verifies current device proxy before overwriting, keeps failed devices persisted for retry,
 /// and never wipes unresolved warnings when no restore attempt ran (R02).
-fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
+pub(crate) fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
     let (attempted, warnings) = state.adb_tracker.restore_all_verified_with(
         |serial| adb::get_device_proxy(serial, None),
         |serial, orig| adb::restore_device_proxy(serial, orig, None),
@@ -81,11 +88,19 @@ fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
     }
 }
 
+/// Idempotent exit cleanup for proxy listener and managed ADB device proxies.
+pub(crate) fn shutdown_on_exit(state: &AppState) {
+    state.proxy.stop();
+    if !state.exit_cleanup_done.swap(true, Ordering::SeqCst) {
+        let _ = cleanup_all_adb_proxies(state);
+    }
+}
+
 /// Unified window reveal helper for BOTH frontend first-paint and 1.5s fallback (R01).
 /// Runs synchronously on the main UI thread so Tao 0.38's `set_maximized` + `set_visible(true)` + `set_focus()`
 /// execute in strict order without racing, always calls `show()` explicitly, and only marks `window_shown`
 /// once `is_visible()` confirms the window is visible!
-fn reveal_main_window(window: &tauri::WebviewWindow) {
+pub(crate) fn reveal_main_window(window: &tauri::WebviewWindow) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
         let state = win.state::<AppState>();
@@ -214,7 +229,10 @@ async fn get_master_data(
     // Stage versioned details -> write summary JSON -> switch active revision ONLY when both succeed (R06)
     master::commit_master_update(&state.db, &state.app_data_dir, &data, &details)
         .map_err(|e| format!("更新国服图鉴缓存失败（已保留原版本）: {}", e))?;
+    drop(details);
     *state.master_cache.lock().unwrap() = Some(data.clone());
+    state.db.shrink_memory();
+    tray::trim_process_working_set();
     Ok(data)
 }
 
@@ -571,19 +589,21 @@ fn start_proxy(
 ) -> Result<ProxyStatus, String> {
     let mut st = state
         .proxy
-        .start(port, state.app_data_dir.clone(), state.db.clone(), app)
+        .start(port, state.app_data_dir.clone(), state.db.clone(), app.clone())
         .map_err(|e| e.to_string())?;
     st.managed_devices = state.adb_tracker.managed_serials();
+    tray::refresh_tray_tooltip(&app);
     Ok(st)
 }
 
 #[tauri::command]
-fn stop_proxy(state: State<AppState>) -> Result<ProxyStatus, String> {
+fn stop_proxy(state: State<AppState>, app: AppHandle) -> Result<ProxyStatus, String> {
     state.proxy.stop();
     let warnings = cleanup_all_adb_proxies(&state);
     let mut st = state.proxy.status();
     st.restore_warnings = warnings;
     st.managed_devices = state.adb_tracker.managed_serials();
+    tray::refresh_tray_tooltip(&app);
     Ok(st)
 }
 
@@ -649,6 +669,21 @@ fn adb_clear_proxy(
         Some(msg) => Ok(msg),
         None => Ok(format!("设备 {} 未由本工具接管代理，保持原状未作修改", serial)),
     }
+}
+
+#[tauri::command]
+fn adb_force_clear_proxy(
+    serial: String,
+    custom_adb: Option<String>,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let msg = adb::clear_device_proxy(&serial, custom_adb.as_deref()).map_err(|e| e.to_string())?;
+    state.adb_tracker.remove_serial(&serial);
+    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+    if state.adb_tracker.managed_serials().is_empty() {
+        let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+    }
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -798,6 +833,21 @@ fn reveal_downloaded_file(path: String) -> Result<(), String> {
     updater::reveal_in_explorer(&path).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn enter_lightweight_mode(app: AppHandle, _state: State<AppState>) -> Result<(), String> {
+    tray::enter_lightweight_mode_inner(&app)
+}
+
+#[tauri::command]
+fn get_close_behavior(state: State<AppState>) -> String {
+    tray::load_close_behavior(&state.db)
+}
+
+#[tauri::command]
+fn set_close_behavior(behavior: String, state: State<AppState>) -> Result<String, String> {
+    tray::save_close_behavior(&state.db, &behavior)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -875,6 +925,7 @@ pub fn run() {
             }
 
             let persisted_proxies = load_managed_adb_proxies(&db);
+            let has_orphan_proxies = !persisted_proxies.is_empty();
             app.manage(AppState {
                 db,
                 watcher,
@@ -886,7 +937,30 @@ pub fn run() {
                 adb_tracker: AdbProxyTracker::from_entries(persisted_proxies),
                 should_maximize_on_show: AtomicBool::new(should_max),
                 window_shown: AtomicBool::new(false),
+                is_exiting: AtomicBool::new(false),
+                in_lightweight_mode: AtomicBool::new(false),
+                exit_cleanup_done: AtomicBool::new(false),
             });
+
+            // Since proxy is never running at startup, any persisted managed ADB proxies are guaranteed
+            // orphans from an unclean shutdown (e.g. Ctrl+C / crash / kill). Automatically restore them
+            // in the background so emulators aren't left pointing at a dead proxy port.
+            if has_orphan_proxies {
+                let cleanup_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let state = cleanup_handle.state::<AppState>();
+                    if state.proxy.status().running {
+                        return;
+                    }
+                    let warnings = cleanup_all_adb_proxies(&state);
+                    let mut st = state.proxy.status();
+                    st.restore_warnings = warnings;
+                    st.managed_devices = state.adb_tracker.managed_serials();
+                    let _ = cleanup_handle.emit("proxy-status-changed", &st);
+                });
+            }
+
+            tray::setup_tray(app)?;
 
             // Safety fallback: ensure window always becomes visible within 1.5s even if frontend fails to notify (R01)
             let app_handle = app.handle().clone();
@@ -899,35 +973,35 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    return;
+                }
                 let state = window.state::<AppState>();
-                state.proxy.stop();
-                let _ = cleanup_all_adb_proxies(&state);
-                // Atomically persist only window geometry fields so concurrent quest/theme saves are never overwritten (R10)
-                let is_max = window.is_maximized().unwrap_or(false);
-                let dims = if !is_max {
-                    match (window.inner_size(), window.scale_factor()) {
-                        (Ok(phys), Ok(scale)) => {
-                            let lw = (phys.width as f64 / scale).round();
-                            let lh = (phys.height as f64 / scale).round();
-                            if lw >= 860.0 && lh >= 560.0 {
-                                Some((lw, lh))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+                if let Some(webview_win) = window.app_handle().get_webview_window("main") {
+                    tray::save_main_window_geometry(&webview_win, &state.db);
+                }
+                if state.is_exiting.load(Ordering::SeqCst) {
+                    return;
+                }
+                let behavior = tray::load_close_behavior(&state.db);
+                match behavior.as_str() {
+                    tray::CLOSE_BEHAVIOR_TRAY => {
+                        api.prevent_close();
+                        let _ = window.hide();
                     }
-                } else {
-                    None
-                };
-                let _ = state.db.update_settings_atomic(|settings| {
-                    settings.window_maximized = is_max;
-                    if let Some((lw, lh)) = dims {
-                        settings.window_width = Some(lw);
-                        settings.window_height = Some(lh);
+                    tray::CLOSE_BEHAVIOR_LIGHTWEIGHT => {
+                        state.in_lightweight_mode.store(true, Ordering::SeqCst);
+                        state.window_shown.store(false, Ordering::SeqCst);
+                        tray::refresh_tray_tooltip(window.app_handle());
+                        tray::release_background_memory(&state);
+                        tray::schedule_post_destroy_memory_trim(window.app_handle().clone());
                     }
-                });
+                    _ => {
+                        state.is_exiting.store(true, Ordering::SeqCst);
+                        shutdown_on_exit(&state);
+                    }
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -960,6 +1034,7 @@ pub fn run() {
             adb_discover,
             adb_set_proxy,
             adb_clear_proxy,
+            adb_force_clear_proxy,
             adb_install_system_cert,
             list_custom_teams,
             save_custom_team,
@@ -973,7 +1048,23 @@ pub fn run() {
             cancel_app_update_download,
             open_github_release_url,
             reveal_downloaded_file,
+            enter_lightweight_mode,
+            get_close_behavior,
+            set_close_behavior,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let state = app_handle.state::<AppState>();
+                if !state.is_exiting.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                let state = app_handle.state::<AppState>();
+                shutdown_on_exit(&state);
+            }
+            _ => {}
+        });
 }

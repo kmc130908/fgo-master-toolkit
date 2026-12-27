@@ -79,14 +79,281 @@ fn estimate_cost_max(lv: u32) -> u32 {
     }
 }
 
+const TRACKED_INCREMENTAL_TABLES: &[&str] = &[
+    "userGame",
+    "userSvtCollection",
+    "userItem",
+    "userQuest",
+    "userSvt",
+    "userSvtStorage",
+    "userSvtAppendPassiveSkill",
+    "userSvtAppendPassiveSkillLv",
+    "userSvtCoin",
+    "userSvtGrand",
+    "userCommandCode",
+    "userPresentBox",
+];
+
+const APPEND_SKILL_TABLES: &[&str] = &[
+    "userSvtAppendPassiveSkillLv",
+    "userSvtAppendPassiveSkill",
+    "userSvtAppendPassive",
+    "userSvtAppend",
+    "userSvtPassiveSkill",
+];
+
+/// Map FGO append passive skill slot number to 0-based index (0..5 for A1..A5).
+/// Real FGO `ac.php` uses 100-based numbers (`100..=104`); `1..=5` is preserved for legacy compatibility.
+fn append_slot_index(num: u32) -> Option<usize> {
+    if (100..=104).contains(&num) {
+        Some((num - 100) as usize)
+    } else if (1..=5).contains(&num) {
+        Some((num - 1) as usize)
+    } else {
+        None
+    }
+}
+
+/// Collect append passive skill levels from `cache.replaced` / `cache.updated` sections.
+/// Rows with a valid `userSvtId` are stored only in `append_by_uid` so per-copy levels never
+/// leak across multiple copies of the same `svtId`; `svtId`-only rows (such as `unlockNums`
+/// or `svtId`-keyed fallbacks) are stored in `append_by_svt`.
+fn collect_append_skill_tables(
+    sections: &[Option<&Value>],
+) -> (HashMap<u32, Vec<u32>>, HashMap<String, Vec<u32>>) {
+    let mut append_by_svt: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut append_by_uid: HashMap<String, Vec<u32>> = HashMap::new();
+
+    for section in sections.iter().copied().flatten() {
+        for table in APPEND_SKILL_TABLES {
+            if let Some(arr) = section.get(*table).and_then(|v| v.as_array()) {
+                for row in arr {
+                    let sid = val_to_u32(row.get("svtId"));
+                    let uid = val_to_string(row.get("userSvtId"));
+                    let has_uid = !uid.is_empty() && uid != "0";
+
+                    let mut record_slot = |num: u32, lv: u32| {
+                        let Some(idx) = append_slot_index(num) else {
+                            return;
+                        };
+                        if lv == 0 {
+                            return;
+                        }
+                        if has_uid {
+                            let v = append_by_uid
+                                .entry(uid.clone())
+                                .or_insert_with(|| vec![0; 5]);
+                            if lv > v[idx] {
+                                v[idx] = lv;
+                            }
+                        } else if sid > 0 {
+                            let v = append_by_svt.entry(sid).or_insert_with(|| vec![0; 5]);
+                            if lv > v[idx] {
+                                v[idx] = lv;
+                            }
+                        }
+                    };
+
+                    // 1) Parallel arrays: appendPassiveSkillNums + appendPassiveSkillLvs
+                    if let (Some(nums), Some(lvs)) = (
+                        row.get("appendPassiveSkillNums").and_then(|v| v.as_array()),
+                        row.get("appendPassiveSkillLvs").and_then(|v| v.as_array()),
+                    ) {
+                        for (i, num_val) in nums.iter().enumerate() {
+                            let num = val_to_u32(Some(num_val));
+                            let lv = lvs.get(i).map(|v| val_to_u32(Some(v))).unwrap_or(0);
+                            record_slot(num, lv);
+                        }
+                    }
+
+                    // 2) Unlocked slots array: unlockNums (unlocked implies at least Lv.1)
+                    if let Some(unlock_nums) = row.get("unlockNums").and_then(|v| v.as_array()) {
+                        for num_val in unlock_nums {
+                            let num = val_to_u32(Some(num_val));
+                            record_slot(num, 1);
+                        }
+                    }
+
+                    // 3) Single-row fallback: num + lv / skillLv
+                    let num = val_to_u32(row.get("num"));
+                    let lv = val_to_u32(row.get("lv").or_else(|| row.get("skillLv")));
+                    record_slot(num, lv);
+                }
+            }
+        }
+    }
+
+    (append_by_svt, append_by_uid)
+}
+
+fn merge_inline_append_skills(item: &Value, append_lvs: &mut Vec<u32>) {
+    if append_lvs.len() < 5 {
+        append_lvs.resize(5, 0);
+    }
+    if let Some(arr_lv) = item
+        .get("appendPassiveSkillLv")
+        .or_else(|| item.get("appendPassiveLvs"))
+        .and_then(|v| v.as_array())
+    {
+        for (i, x) in arr_lv.iter().take(5).enumerate() {
+            let lv = val_to_u32(Some(x));
+            if lv > append_lvs[i] {
+                append_lvs[i] = lv;
+            }
+        }
+    }
+    if let Some(arr_obj) = item
+        .get("appendPassiveSkill")
+        .or_else(|| item.get("appendPassive"))
+        .and_then(|v| v.as_array())
+    {
+        for (i, obj) in arr_obj.iter().take(5).enumerate() {
+            let num = val_to_u32(obj.get("num"));
+            let lv = val_to_u32(obj.get("lv"));
+            let idx = append_slot_index(num).unwrap_or(i);
+            if idx < 5 && lv > append_lvs[idx] {
+                append_lvs[idx] = lv;
+            }
+        }
+    }
+    for (i, k) in [
+        "appendSkillLv1",
+        "appendSkillLv2",
+        "appendSkillLv3",
+        "appendSkillLv4",
+        "appendSkillLv5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lv = val_to_u32(item.get(*k));
+        if lv > append_lvs[i] {
+            append_lvs[i] = lv;
+        }
+    }
+}
+
+fn apply_append_maps_to_lvs(
+    svt_id: u32,
+    uid: &str,
+    append_lvs: &mut Vec<u32>,
+    append_by_svt: &HashMap<u32, Vec<u32>>,
+    append_by_uid: &HashMap<String, Vec<u32>>,
+) {
+    if append_lvs.len() < 5 {
+        append_lvs.resize(5, 0);
+    }
+    if let Some(by_svt) = append_by_svt.get(&svt_id) {
+        for (i, &lv) in by_svt.iter().take(5).enumerate() {
+            if lv > append_lvs[i] {
+                append_lvs[i] = lv;
+            }
+        }
+    }
+    if !uid.is_empty() {
+        if let Some(by_uid) = append_by_uid.get(uid) {
+            for (i, &lv) in by_uid.iter().take(5).enumerate() {
+                if lv > append_lvs[i] {
+                    append_lvs[i] = lv;
+                }
+            }
+        }
+    }
+}
+
+fn update_ce_best_stats(entry: &mut CeHolding, lv: u32, limit_count: u32, atk: u32, hp: u32) {
+    let is_better_copy = (lv > entry.best_lv)
+        || (lv == entry.best_lv && limit_count > entry.best_limit_count)
+        || (lv == entry.best_lv
+            && limit_count == entry.best_limit_count
+            && atk + hp > entry.best_atk + entry.best_hp);
+    if is_better_copy {
+        entry.best_lv = lv;
+        entry.best_limit_count = limit_count;
+        entry.best_atk = atk;
+        entry.best_hp = hp;
+    }
+}
+
+fn extract_deleted_uid(row: &Value) -> String {
+    match row {
+        Value::Object(map) => {
+            let from_id = val_to_string(map.get("id"));
+            if !from_id.is_empty() && from_id != "0" {
+                from_id
+            } else {
+                val_to_string(map.get("userSvtId"))
+            }
+        }
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn apply_present_box_rows(
+    arr: &[Value],
+    present_box_servants: &mut HashMap<u32, u32>,
+    exp_map: &mut HashMap<u32, IdCountLocations>,
+    fou_map: &mut HashMap<u32, IdCountLocations>,
+    ce_holdings_map: &mut HashMap<u32, CeHolding>,
+    item_map: &mut HashMap<u32, IdCountLocations>,
+) {
+    for pb in arr {
+        let gift_type = val_to_u32(pb.get("giftType"));
+        let object_id = val_to_u32(pb.get("objectId"));
+        let num = val_to_u32(pb.get("num")).max(1);
+        if object_id == 0 {
+            continue;
+        }
+        if gift_type == 1 {
+            match classify_svt_id(object_id) {
+                "servant" => {
+                    *present_box_servants.entry(object_id).or_insert(0) += num;
+                }
+                "exp" => {
+                    let entry = exp_map.entry(object_id).or_insert_with(|| IdCountLocations {
+                        id: object_id,
+                        ..Default::default()
+                    });
+                    entry.present_box += num;
+                }
+                "fou" => {
+                    let entry = fou_map.entry(object_id).or_insert_with(|| IdCountLocations {
+                        id: object_id,
+                        ..Default::default()
+                    });
+                    entry.present_box += num;
+                }
+                _ => {
+                    let entry = ce_holdings_map
+                        .entry(object_id)
+                        .or_insert_with(|| CeHolding {
+                            ce_id: object_id,
+                            ..Default::default()
+                        });
+                    entry.present_box += num;
+                }
+            }
+        } else if gift_type == 2 {
+            let entry = item_map.entry(object_id).or_insert_with(|| IdCountLocations {
+                id: object_id,
+                ..Default::default()
+            });
+            entry.present_box += num;
+        }
+    }
+}
+
 pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Result<ParsedAccount> {
     let root = decode_ac_payload(raw)?;
-    let replaced = root
-        .get("cache")
+    let cache = root.get("cache");
+    let replaced = cache
         .and_then(|c| c.get("replaced"))
         .ok_or_else(|| {
             anyhow!("抓包中未找到 cache.replaced 字段，请确保抓取的是登录接口（nid=login）的响应")
         })?;
+    let updated = cache.and_then(|c| c.get("updated"));
 
     // 1. Strict completeness check: require userGame (non-empty with name or lv>0),
     // userSvtCollection (non-empty array), userSvt (array), and userItem (array)
@@ -182,40 +449,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         }
     }
 
-    // 2.5 Append Passive Skill levels from userSvtAppendPassiveSkill (and known FGO schema variants)
-    // Maps svtId -> [A1, A2, A3, A4, A5] and userSvtId -> [A1..A5] if keyed by userSvtId
-    let mut append_by_svt: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut append_by_uid: HashMap<String, Vec<u32>> = HashMap::new();
-    for table in [
-        "userSvtAppendPassiveSkill",
-        "userSvtAppendPassive",
-        "userSvtAppend",
-        "userSvtPassiveSkill",
-    ] {
-        if let Some(arr) = replaced.get(table).and_then(|v| v.as_array()) {
-            for row in arr {
-                let sid = val_to_u32(row.get("svtId"));
-                let uid = val_to_string(row.get("userSvtId"));
-                let num = val_to_u32(row.get("num"));
-                let lv = val_to_u32(row.get("lv").or_else(|| row.get("skillLv")));
-                if (1..=5).contains(&num) && lv > 0 {
-                    let idx = (num - 1) as usize;
-                    if sid > 0 {
-                        let v = append_by_svt.entry(sid).or_insert_with(|| vec![0; 5]);
-                        if lv > v[idx] {
-                            v[idx] = lv;
-                        }
-                    }
-                    if !uid.is_empty() && uid != "0" {
-                        let v = append_by_uid.entry(uid).or_insert_with(|| vec![0; 5]);
-                        if lv > v[idx] {
-                            v[idx] = lv;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 2.5 Append Passive Skill levels from real FGO tables and legacy/fallback schema variants.
+    let (append_by_svt, append_by_uid) = collect_append_skill_tables(&[Some(replaced), updated]);
 
     // 3. Owned servants, CEs, EXP cards, Fous from userSvt + userSvtStorage
     let mut user_svt_id_map: HashMap<String, u32> = HashMap::new();
@@ -240,58 +475,15 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
 
                 match classify_svt_id(svt_id) {
                     "servant" => {
-                        let mut append_lvs = append_by_uid
-                            .get(&uid)
-                            .or_else(|| append_by_svt.get(&svt_id))
-                            .cloned()
-                            .unwrap_or_else(|| vec![0; 5]);
-
-                        // Also check inline append skill fields if present on userSvt
-                        if let Some(arr_lv) = item
-                            .get("appendPassiveSkillLv")
-                            .or_else(|| item.get("appendPassiveLvs"))
-                            .and_then(|v| v.as_array())
-                        {
-                            for (i, x) in arr_lv.iter().take(5).enumerate() {
-                                let lv = val_to_u32(Some(x));
-                                if lv > append_lvs[i] {
-                                    append_lvs[i] = lv;
-                                }
-                            }
-                        }
-                        if let Some(arr_obj) = item
-                            .get("appendPassiveSkill")
-                            .or_else(|| item.get("appendPassive"))
-                            .and_then(|v| v.as_array())
-                        {
-                            for (i, obj) in arr_obj.iter().take(5).enumerate() {
-                                let num = val_to_u32(obj.get("num"));
-                                let lv = val_to_u32(obj.get("lv"));
-                                let idx = if (1..=5).contains(&num) {
-                                    (num - 1) as usize
-                                } else {
-                                    i
-                                };
-                                if idx < 5 && lv > append_lvs[idx] {
-                                    append_lvs[idx] = lv;
-                                }
-                            }
-                        }
-                        for (i, k) in [
-                            "appendSkillLv1",
-                            "appendSkillLv2",
-                            "appendSkillLv3",
-                            "appendSkillLv4",
-                            "appendSkillLv5",
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let lv = val_to_u32(item.get(*k));
-                            if lv > append_lvs[i] {
-                                append_lvs[i] = lv;
-                            }
-                        }
+                        let mut append_lvs = vec![0; 5];
+                        apply_append_maps_to_lvs(
+                            svt_id,
+                            &uid,
+                            &mut append_lvs,
+                            &append_by_svt,
+                            &append_by_uid,
+                        );
+                        merge_inline_append_skills(item, &mut append_lvs);
 
                         owned_servants.push(OwnedServant {
                             user_svt_id: uid,
@@ -346,17 +538,7 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
                                 ce_id: svt_id,
                                 ..Default::default()
                             });
-                        let is_better_copy = (lv > entry.best_lv)
-                            || (lv == entry.best_lv && limit_count > entry.best_limit_count)
-                            || (lv == entry.best_lv
-                                && limit_count == entry.best_limit_count
-                                && atk + hp > entry.best_atk + entry.best_hp);
-                        if is_better_copy {
-                            entry.best_lv = lv;
-                            entry.best_limit_count = limit_count;
-                            entry.best_atk = atk;
-                            entry.best_hp = hp;
-                        }
+                        update_ce_best_stats(entry, lv, limit_count, atk, hp);
                         if in_storage {
                             entry.storage_total += 1;
                             if is_mlb {
@@ -404,52 +586,14 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     // 5. Present Box (userPresentBox) — tracked strictly in its own dedicated bucket!
     let mut present_box_servants: HashMap<u32, u32> = HashMap::new();
     if let Some(arr) = replaced.get("userPresentBox").and_then(|v| v.as_array()) {
-        for pb in arr {
-            let gift_type = val_to_u32(pb.get("giftType"));
-            let object_id = val_to_u32(pb.get("objectId"));
-            let num = val_to_u32(pb.get("num")).max(1);
-            if object_id == 0 {
-                continue;
-            }
-            if gift_type == 1 {
-                // Servant / CE / EXP / Fou
-                match classify_svt_id(object_id) {
-                    "servant" => {
-                        *present_box_servants.entry(object_id).or_insert(0) += num;
-                    }
-                    "exp" => {
-                        let entry = exp_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                            id: object_id,
-                            ..Default::default()
-                        });
-                        entry.present_box += num;
-                    }
-                    "fou" => {
-                        let entry = fou_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                            id: object_id,
-                            ..Default::default()
-                        });
-                        entry.present_box += num;
-                    }
-                    _ => {
-                        let entry = ce_holdings_map
-                            .entry(object_id)
-                            .or_insert_with(|| CeHolding {
-                                ce_id: object_id,
-                                ..Default::default()
-                            });
-                        entry.present_box += num;
-                    }
-                }
-            } else if gift_type == 2 {
-                // Item / Material / Currency
-                let entry = item_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                    id: object_id,
-                    ..Default::default()
-                });
-                entry.present_box += num;
-            }
-        }
+        apply_present_box_rows(
+            arr,
+            &mut present_box_servants,
+            &mut exp_map,
+            &mut fou_map,
+            &mut ce_holdings_map,
+            &mut item_map,
+        );
     }
 
     // 6. Servant Coins (userSvtCoin) & Command Codes (userCommandCode)
@@ -598,6 +742,527 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     })
 }
 
+/// Merge an incremental FGO `ac.php` response (`cache.updated` / `cache.replaced` / `cache.deleted`)
+/// onto an existing `ParsedAccount` snapshot.
+/// Returns `Ok(None)` when none of the tracked user tables contain non-empty arrays so unrelated
+/// heartbeat or friend-list packets are skipped without touching the database.
+pub fn merge_ac_incremental(
+    existing: &ParsedAccount,
+    raw: &str,
+    source_label: &str,
+) -> Result<Option<ParsedAccount>> {
+    let root = decode_ac_payload(raw)?;
+    let Some(cache) = root.get("cache") else {
+        return Ok(None);
+    };
+    let replaced = cache.get("replaced");
+    let updated = cache.get("updated");
+    let deleted = cache.get("deleted");
+
+    let has_tracked_change = [replaced, updated, deleted]
+        .into_iter()
+        .flatten()
+        .any(|section| {
+            TRACKED_INCREMENTAL_TABLES.iter().any(|table| {
+                section
+                    .get(*table)
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            })
+        });
+
+    if !has_tracked_change {
+        return Ok(None);
+    }
+
+    let mut merged = existing.clone();
+
+    // 1. userGame (replaced -> updated): overwrite only fields present and non-null
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section.get("userGame").and_then(|v| v.as_array()) {
+            if let Some(ug) = arr.first() {
+                let raw_name = val_to_string(ug.get("name"));
+                if !raw_name.trim().is_empty() {
+                    merged.user_info.name = raw_name;
+                }
+                let raw_fc = val_to_string(ug.get("friendCode"));
+                if !raw_fc.trim().is_empty() {
+                    merged.user_info.friend_code = raw_fc;
+                }
+                if let Some(v) = ug.get("lv").filter(|v| !v.is_null()) {
+                    merged.user_info.lv = val_to_u32(Some(v));
+                }
+                if let Some(v) = ug.get("costMax").filter(|v| !v.is_null()) {
+                    let cm = val_to_u32(Some(v));
+                    if cm > 0 {
+                        merged.user_info.cost_max = cm;
+                    }
+                }
+                if let Some(v) = ug.get("qp").filter(|v| !v.is_null()) {
+                    merged.user_info.qp = val_to_u64(Some(v));
+                }
+                if let Some(v) = ug.get("stone").filter(|v| !v.is_null()) {
+                    merged.user_info.stone = val_to_u32(Some(v));
+                }
+                if let Some(v) = ug.get("freeStone").filter(|v| !v.is_null()) {
+                    merged.user_info.free_stone = val_to_u32(Some(v));
+                }
+                if let Some(v) = ug.get("chargeStone").filter(|v| !v.is_null()) {
+                    merged.user_info.charge_stone = val_to_u32(Some(v));
+                }
+                if let Some(v) = ug.get("mana").filter(|v| !v.is_null()) {
+                    merged.user_info.mana = val_to_u32(Some(v));
+                }
+                if let Some(v) = ug.get("rarePri").filter(|v| !v.is_null()) {
+                    merged.user_info.rare_pri = val_to_u32(Some(v));
+                }
+            }
+        }
+    }
+
+    // 2. userSvtCollection -> bond_records (preserve existing costume_ids if omitted)
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section.get("userSvtCollection").and_then(|v| v.as_array()) {
+            for item in arr {
+                let svt_id = val_to_u32(item.get("svtId"));
+                if svt_id == 0 {
+                    continue;
+                }
+                let incoming_costumes = item
+                    .get("costumeIds")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| val_to_u32(Some(x)))
+                            .filter(|&x| x > 0)
+                            .collect::<Vec<u32>>()
+                    });
+
+                if let Some(rec) = merged.bond_records.get_mut(&svt_id) {
+                    if let Some(v) = item.get("friendship").filter(|v| !v.is_null()) {
+                        rec.friendship = val_to_u64(Some(v));
+                    }
+                    if let Some(v) = item.get("friendshipRank").filter(|v| !v.is_null()) {
+                        rec.friendship_rank = val_to_u32(Some(v));
+                    }
+                    if let Some(v) = item.get("friendshipExceedCount").filter(|v| !v.is_null()) {
+                        rec.friendship_exceed_count = val_to_u32(Some(v));
+                    }
+                    if let Some(v) = item.get("maxLv").filter(|v| !v.is_null()) {
+                        rec.max_lv = val_to_u32(Some(v));
+                    }
+                    if let Some(costumes) = incoming_costumes {
+                        rec.costume_ids = costumes;
+                    }
+                } else {
+                    merged.bond_records.insert(
+                        svt_id,
+                        BondRecord {
+                            svt_id,
+                            friendship: val_to_u64(item.get("friendship")),
+                            friendship_rank: val_to_u32(item.get("friendshipRank")),
+                            friendship_exceed_count: val_to_u32(item.get("friendshipExceedCount")),
+                            max_lv: val_to_u32(item.get("maxLv")),
+                            costume_ids: incoming_costumes.unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. userItem -> items (warehouse = num, preserving storage & present_box)
+    let mut item_map: HashMap<u32, IdCountLocations> = merged
+        .items
+        .into_iter()
+        .map(|entry| (entry.id, entry))
+        .collect();
+    if let Some(arr) = deleted
+        .and_then(|d| d.get("userItem"))
+        .and_then(|v| v.as_array())
+    {
+        for it in arr {
+            let item_id = val_to_u32(it.get("itemId"));
+            if item_id > 0 {
+                if let Some(entry) = item_map.get_mut(&item_id) {
+                    entry.warehouse = 0;
+                }
+            }
+        }
+    }
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section.get("userItem").and_then(|v| v.as_array()) {
+            for it in arr {
+                let item_id = val_to_u32(it.get("itemId"));
+                if item_id == 0 {
+                    continue;
+                }
+                let num = val_to_u32(it.get("num"));
+                let entry = item_map.entry(item_id).or_insert_with(|| IdCountLocations {
+                    id: item_id,
+                    ..Default::default()
+                });
+                entry.warehouse = num;
+            }
+        }
+    }
+
+    // 4. userQuest -> cleared_quest_ids (clearNum > 0, sorted & deduped)
+    let mut cleared_quest_set: HashSet<u32> = merged.cleared_quest_ids.into_iter().collect();
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section.get("userQuest").and_then(|v| v.as_array()) {
+            for q in arr {
+                let qid = val_to_u32(q.get("questId"));
+                let clear_num = val_to_u32(q.get("clearNum"));
+                if qid > 0 && clear_num > 0 {
+                    cleared_quest_set.insert(qid);
+                }
+            }
+        }
+    }
+    let mut cleared_quest_ids: Vec<u32> = cleared_quest_set.into_iter().collect();
+    cleared_quest_ids.sort_unstable();
+    merged.cleared_quest_ids = cleared_quest_ids;
+
+    // 5. userSvtCoin -> servant_coins (upsert svtId -> num, remove if num == 0)
+    if let Some(arr) = deleted
+        .and_then(|d| d.get("userSvtCoin"))
+        .and_then(|v| v.as_array())
+    {
+        for c in arr {
+            let sid = val_to_u32(c.get("svtId"));
+            if sid > 0 {
+                merged.servant_coins.remove(&sid);
+            }
+        }
+    }
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section.get("userSvtCoin").and_then(|v| v.as_array()) {
+            for c in arr {
+                let sid = val_to_u32(c.get("svtId"));
+                if sid == 0 {
+                    continue;
+                }
+                let num = val_to_u32(c.get("num"));
+                if num == 0 {
+                    merged.servant_coins.remove(&sid);
+                } else {
+                    merged.servant_coins.insert(sid, num);
+                }
+            }
+        }
+    }
+
+    // 6. userSvtGrand -> grand_svt_ids (replaced replaces; updated adds; sorted & deduped)
+    let mut grand_svt_set: HashSet<u32> = if let Some(arr) = replaced
+        .and_then(|r| r.get("userSvtGrand"))
+        .and_then(|v| v.as_array())
+    {
+        arr.iter()
+            .map(|g| val_to_u32(g.get("svtId")))
+            .filter(|&sid| sid > 0)
+            .collect()
+    } else {
+        merged.grand_svt_ids.into_iter().collect()
+    };
+    if let Some(arr) = deleted
+        .and_then(|d| d.get("userSvtGrand"))
+        .and_then(|v| v.as_array())
+    {
+        for g in arr {
+            let sid = val_to_u32(g.get("svtId"));
+            if sid > 0 {
+                grand_svt_set.remove(&sid);
+            }
+        }
+    }
+    if let Some(arr) = updated
+        .and_then(|u| u.get("userSvtGrand"))
+        .and_then(|v| v.as_array())
+    {
+        for g in arr {
+            let sid = val_to_u32(g.get("svtId"));
+            if sid > 0 {
+                grand_svt_set.insert(sid);
+            }
+        }
+    }
+    let mut grand_svt_ids: Vec<u32> = grand_svt_set.into_iter().collect();
+    grand_svt_ids.sort_unstable();
+    merged.grand_svt_ids = grand_svt_ids;
+
+    // 7. Collect append skill updates before processing userSvt / userSvtStorage
+    let (append_by_svt, append_by_uid) = collect_append_skill_tables(&[replaced, updated]);
+
+    // Preserve existing append_skill_lvs by user_svt_id in case a servant moves between
+    // warehouse and second archive (`deleted.userSvt` + `updated.userSvtStorage`) in one packet.
+    let preserved_append_by_uid: HashMap<String, Vec<u32>> = merged
+        .owned_servants
+        .iter()
+        .filter(|s| !s.user_svt_id.is_empty())
+        .map(|s| (s.user_svt_id.clone(), s.append_skill_lvs.clone()))
+        .collect();
+
+    // 8. deleted.userSvt / deleted.userSvtStorage -> remove matching servants
+    if let Some(del_sec) = deleted {
+        let mut deleted_uids: HashSet<String> = HashSet::new();
+        for table_name in ["userSvt", "userSvtStorage"] {
+            if let Some(arr) = del_sec.get(table_name).and_then(|v| v.as_array()) {
+                for row in arr {
+                    let uid = extract_deleted_uid(row);
+                    if !uid.is_empty() && uid != "0" {
+                        deleted_uids.insert(uid);
+                    }
+                }
+            }
+        }
+        if !deleted_uids.is_empty() {
+            merged
+                .owned_servants
+                .retain(|s| !deleted_uids.contains(&s.user_svt_id));
+        }
+    }
+
+    // 9. updated / replaced userSvt & userSvtStorage (servants & CEs)
+    let mut owned_ce_set: HashSet<u32> = merged.owned_ce_ids.into_iter().collect();
+    let mut ce_holdings_map: HashMap<u32, CeHolding> = merged
+        .ce_holdings
+        .into_iter()
+        .map(|c| (c.ce_id, c))
+        .collect();
+    let mut exp_map: HashMap<u32, IdCountLocations> =
+        merged.exp_cards.into_iter().map(|x| (x.id, x)).collect();
+    let mut fou_map: HashMap<u32, IdCountLocations> =
+        merged.fou_cards.into_iter().map(|x| (x.id, x)).collect();
+
+    for section in [replaced, updated].into_iter().flatten() {
+        for (table_name, in_storage) in [("userSvt", false), ("userSvtStorage", true)] {
+            if let Some(arr) = section.get(table_name).and_then(|v| v.as_array()) {
+                for item in arr {
+                    let uid = val_to_string(item.get("id"));
+                    let svt_id = val_to_u32(item.get("svtId"));
+                    if svt_id == 0 {
+                        continue;
+                    }
+
+                    match classify_svt_id(svt_id) {
+                        "servant" => {
+                            let existing_idx = if !uid.is_empty() {
+                                merged
+                                    .owned_servants
+                                    .iter()
+                                    .position(|s| s.user_svt_id == uid)
+                            } else {
+                                None
+                            };
+
+                            if let Some(idx) = existing_idx {
+                                let svt = &mut merged.owned_servants[idx];
+                                svt.svt_id = svt_id;
+                                if let Some(v) = item.get("lv").filter(|v| !v.is_null()) {
+                                    svt.lv = val_to_u32(Some(v));
+                                }
+                                if let Some(v) = item.get("limitCount").filter(|v| !v.is_null()) {
+                                    svt.limit_count = val_to_u32(Some(v));
+                                }
+                                if let Some(v) = item.get("exceedCount").filter(|v| !v.is_null()) {
+                                    svt.exceed_count = val_to_u32(Some(v));
+                                }
+                                if let Some(v) = item.get("skillLv1").filter(|v| !v.is_null()) {
+                                    svt.skill_lv1 = val_to_u32(Some(v)).max(1);
+                                }
+                                if let Some(v) = item.get("skillLv2").filter(|v| !v.is_null()) {
+                                    svt.skill_lv2 = val_to_u32(Some(v)).max(1);
+                                }
+                                if let Some(v) = item.get("skillLv3").filter(|v| !v.is_null()) {
+                                    svt.skill_lv3 = val_to_u32(Some(v)).max(1);
+                                }
+                                if let Some(v) =
+                                    item.get("treasureDeviceLv1").filter(|v| !v.is_null())
+                                {
+                                    svt.np_lv = val_to_u32(Some(v)).max(1);
+                                }
+                                svt.in_storage = in_storage;
+                                merge_inline_append_skills(item, &mut svt.append_skill_lvs);
+                            } else {
+                                let mut append_lvs = preserved_append_by_uid
+                                    .get(&uid)
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![0; 5]);
+                                merge_inline_append_skills(item, &mut append_lvs);
+
+                                merged.owned_servants.push(OwnedServant {
+                                    user_svt_id: uid,
+                                    svt_id,
+                                    lv: val_to_u32(item.get("lv")),
+                                    limit_count: val_to_u32(item.get("limitCount")),
+                                    exceed_count: val_to_u32(item.get("exceedCount")),
+                                    skill_lv1: val_to_u32(item.get("skillLv1")).max(1),
+                                    skill_lv2: val_to_u32(item.get("skillLv2")).max(1),
+                                    skill_lv3: val_to_u32(item.get("skillLv3")).max(1),
+                                    append_skill_lvs: append_lvs,
+                                    np_lv: val_to_u32(item.get("treasureDeviceLv1")).max(1),
+                                    in_storage,
+                                });
+                            }
+                        }
+                        "ce" => {
+                            owned_ce_set.insert(svt_id);
+                            let lv = val_to_u32(item.get("lv")).max(1);
+                            let limit_count = val_to_u32(item.get("limitCount"));
+                            let atk = val_to_u32(item.get("atk"));
+                            let hp = val_to_u32(item.get("hp"));
+                            let is_lock = val_to_u32(item.get("isLock")) != 0;
+                            let is_mlb = limit_count >= 4;
+
+                            if let Some(entry) = ce_holdings_map.get_mut(&svt_id) {
+                                update_ce_best_stats(entry, lv, limit_count, atk, hp);
+                            } else {
+                                let mut entry = CeHolding {
+                                    ce_id: svt_id,
+                                    best_lv: lv,
+                                    best_limit_count: limit_count,
+                                    best_atk: atk,
+                                    best_hp: hp,
+                                    ..Default::default()
+                                };
+                                if in_storage {
+                                    entry.storage_total = 1;
+                                    if is_mlb {
+                                        entry.storage_mlb = 1;
+                                    } else {
+                                        entry.storage_loose = 1;
+                                    }
+                                    if is_lock {
+                                        entry.storage_locked = 1;
+                                    }
+                                } else {
+                                    entry.warehouse_total = 1;
+                                    if is_mlb {
+                                        entry.warehouse_mlb = 1;
+                                    } else {
+                                        entry.warehouse_loose = 1;
+                                    }
+                                    if is_lock {
+                                        entry.warehouse_locked = 1;
+                                    }
+                                }
+                                ce_holdings_map.insert(svt_id, entry);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. Apply userSvtAppendPassiveSkillLv & userSvtAppendPassiveSkill updates to matching servants
+    if !append_by_svt.is_empty() || !append_by_uid.is_empty() {
+        for svt in &mut merged.owned_servants {
+            apply_append_maps_to_lvs(
+                svt.svt_id,
+                &svt.user_svt_id,
+                &mut svt.append_skill_lvs,
+                &append_by_svt,
+                &append_by_uid,
+            );
+        }
+    }
+
+    // 11. userCommandCode
+    if let Some(arr) = replaced
+        .and_then(|r| r.get("userCommandCode"))
+        .and_then(|v| v.as_array())
+    {
+        let mut cc_map: HashMap<u32, u32> = HashMap::new();
+        for cc in arr {
+            let ccid = val_to_u32(cc.get("commandCodeId"));
+            if ccid > 0 {
+                *cc_map.entry(ccid).or_insert(0) += 1;
+            }
+        }
+        merged.command_codes = cc_map;
+    } else if let Some(arr) = updated
+        .and_then(|u| u.get("userCommandCode"))
+        .and_then(|v| v.as_array())
+    {
+        for cc in arr {
+            let ccid = val_to_u32(cc.get("commandCodeId"));
+            if ccid > 0 {
+                merged.command_codes.entry(ccid).or_insert(1);
+            }
+        }
+    }
+
+    // 12. userPresentBox
+    if let Some(arr) = replaced
+        .and_then(|r| r.get("userPresentBox"))
+        .and_then(|v| v.as_array())
+    {
+        merged.present_box_servants.clear();
+        for entry in exp_map.values_mut() {
+            entry.present_box = 0;
+        }
+        for entry in fou_map.values_mut() {
+            entry.present_box = 0;
+        }
+        for entry in ce_holdings_map.values_mut() {
+            entry.present_box = 0;
+        }
+        for entry in item_map.values_mut() {
+            entry.present_box = 0;
+        }
+        apply_present_box_rows(
+            arr,
+            &mut merged.present_box_servants,
+            &mut exp_map,
+            &mut fou_map,
+            &mut ce_holdings_map,
+            &mut item_map,
+        );
+    } else if let Some(arr) = updated
+        .and_then(|u| u.get("userPresentBox"))
+        .and_then(|v| v.as_array())
+    {
+        apply_present_box_rows(
+            arr,
+            &mut merged.present_box_servants,
+            &mut exp_map,
+            &mut fou_map,
+            &mut ce_holdings_map,
+            &mut item_map,
+        );
+    }
+
+    let mut owned_ce_ids: Vec<u32> = owned_ce_set.into_iter().collect();
+    owned_ce_ids.sort_unstable();
+    merged.owned_ce_ids = owned_ce_ids;
+
+    let mut ce_holdings: Vec<CeHolding> = ce_holdings_map.into_values().collect();
+    ce_holdings.sort_by_key(|c| c.ce_id);
+    merged.ce_holdings = ce_holdings;
+
+    let mut exp_cards: Vec<IdCountLocations> = exp_map.into_values().collect();
+    exp_cards.sort_by_key(|x| x.id);
+    merged.exp_cards = exp_cards;
+
+    let mut fou_cards: Vec<IdCountLocations> = fou_map.into_values().collect();
+    fou_cards.sort_by_key(|x| x.id);
+    merged.fou_cards = fou_cards;
+
+    let mut items: Vec<IdCountLocations> = item_map.into_values().collect();
+    items.sort_by_key(|x| x.id);
+    merged.items = items;
+
+    merged.imported_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    merged.source_type = "proxy_incremental".to_string();
+    merged.source_label = source_label.to_string();
+
+    Ok(Some(merged))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +1350,175 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_real_append_passive_skill_lv_parallel_arrays() {
+        let sample = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "name": "测试御主", "lv": 160 }],
+                    "userSvt": [
+                        { "id": 10001, "svtId": 704000, "lv": 120, "limitCount": 4, "exceedCount": 15, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 5 },
+                        { "id": "10002", "svtId": 504500, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": "10003", "svtId": 100100, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": 10001, "appendPassiveSkillNums": [1, 2, 5], "appendPassiveSkillLvs": [1, 10, 10] },
+                        { "svtId": 504500, "appendPassiveSkillNums": [2, 4], "appendPassiveSkillLvs": [10, 6] },
+                        { "userSvtId": "10003", "num": 3, "lv": 7 }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 1000000, "friendshipRank": 12, "friendshipExceedCount": 2 }
+                    ],
+                    "userItem": []
+                }
+            }
+        }"#;
+        let parsed = parse_ac_response(sample, "manual", "append_lv.json").expect("parse");
+        let morgan = parsed.owned_servants.iter().find(|s| s.user_svt_id == "10001").unwrap();
+        assert_eq!(morgan.append_skill_lvs, vec![1, 10, 0, 0, 10]);
+
+        let castoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "10002").unwrap();
+        assert_eq!(castoria.append_skill_lvs, vec![0, 10, 0, 6, 0]);
+
+        let artoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "10003").unwrap();
+        assert_eq!(artoria.append_skill_lvs, vec![0, 0, 7, 0, 0]);
+    }
+
+    #[test]
+    fn test_parse_real_append_unlock_nums_alone_and_merged() {
+        let sample = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "name": "测试御主", "lv": 160 }],
+                    "userSvt": [
+                        { "id": "20001", "svtId": 704000, "lv": 100, "limitCount": 4, "exceedCount": 5, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 2 },
+                        { "id": "20002", "svtId": 504500, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": "20003", "svtId": 100100, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 1, "skillLv2": 1, "skillLv3": 1, "treasureDeviceLv1": 1 }
+                    ],
+                    "userSvtAppendPassiveSkill": [
+                        { "svtId": 704000, "unlockNums": [1, 2, 5] },
+                        { "svtId": 504500, "unlockNums": [2, 3] },
+                        { "svtId": 100100, "unlockNums": [] }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "20001", "appendPassiveSkillNums": [2, 5], "appendPassiveSkillLvs": [10, 8] }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 500000, "friendshipRank": 10, "friendshipExceedCount": 0 }
+                    ],
+                    "userItem": []
+                }
+            }
+        }"#;
+        let parsed = parse_ac_response(sample, "manual", "append_unlock.json").expect("parse");
+
+        // Combined: A1 unlocked (Lv.1 from unlockNums), A2=10 & A5=8 from Lv table
+        let morgan = parsed.owned_servants.iter().find(|s| s.user_svt_id == "20001").unwrap();
+        assert_eq!(morgan.append_skill_lvs, vec![1, 10, 0, 0, 8]);
+
+        // unlockNums alone: unlocked slots default to Lv.1
+        let castoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "20002").unwrap();
+        assert_eq!(castoria.append_skill_lvs, vec![0, 1, 1, 0, 0]);
+
+        // Empty unlockNums / no Lv entry remains all zeros
+        let artoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "20003").unwrap();
+        assert_eq!(artoria.append_skill_lvs, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_parse_append_multiple_copies_distinct_levels_and_zero_unowned() {
+        let sample = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "name": "多宝御主", "lv": 170 }],
+                    "userSvt": [
+                        { "id": "30001", "svtId": 704000, "lv": 120, "limitCount": 4, "exceedCount": 15, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 5 },
+                        { "id": "30002", "svtId": 704000, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": "30003", "svtId": 800100, "lv": 80, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 3 }
+                    ],
+                    "userSvtAppendPassiveSkill": [
+                        { "svtId": 704000, "unlockNums": [1, 2] }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "30001", "svtId": 704000, "appendPassiveSkillNums": [1, 2, 5], "appendPassiveSkillLvs": [10, 10, 9] },
+                        { "userSvtId": "30002", "svtId": 704000, "appendPassiveSkillNums": [2], "appendPassiveSkillLvs": [4] }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 1500000, "friendshipRank": 15, "friendshipExceedCount": 5 },
+                        { "svtId": 800100, "friendship": 10000, "friendshipRank": 5, "friendshipExceedCount": 0 }
+                    ],
+                    "userItem": []
+                }
+            }
+        }"#;
+        let parsed = parse_ac_response(sample, "manual", "multi_copy.json").expect("parse");
+
+        // Copy 1 keeps its own high levels [10, 10, 0, 0, 9]
+        let copy1 = parsed.owned_servants.iter().find(|s| s.user_svt_id == "30001").unwrap();
+        assert_eq!(copy1.append_skill_lvs, vec![10, 10, 0, 0, 9]);
+
+        // Copy 2 gets its own Lv.4 on A2 + unlocked Lv.1 on A1, without inheriting Copy 1's Lv.10/Lv.9
+        let copy2 = parsed.owned_servants.iter().find(|s| s.user_svt_id == "30002").unwrap();
+        assert_eq!(copy2.append_skill_lvs, vec![1, 4, 0, 0, 0]);
+
+        // Servant with no append records remains [0, 0, 0, 0, 0]
+        let mash = parsed.owned_servants.iter().find(|s| s.user_svt_id == "30003").unwrap();
+        assert_eq!(mash.append_skill_lvs, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_parse_real_100_based_append_slots_and_cache_updated() {
+        let sample = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "name": "真实抓包御主", "lv": 170 }],
+                    "userSvt": [
+                        { "id": 40001, "svtId": 704000, "lv": 120, "limitCount": 4, "exceedCount": 15, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 5 },
+                        { "id": 40002, "svtId": 704000, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": 40003, "svtId": 504500, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": 40004, "svtId": 100100, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1, "appendPassiveSkill": [{ "num": 101, "lv": 9 }, { "num": 104, "lv": 6 }] }
+                    ],
+                    "userSvtAppendPassiveSkill": [
+                        { "svtId": 704000, "unlockNums": [100, 101, 99, 105] }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": 40001, "appendPassiveSkillNums": [104, 100, 103, 101, 102], "appendPassiveSkillLvs": [9, 10, 8, 6, 7] }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 1500000, "friendshipRank": 15, "friendshipExceedCount": 5 }
+                    ],
+                    "userItem": []
+                },
+                "updated": {
+                    "userSvtAppendPassiveSkill": [
+                        { "svtId": 504500, "unlockNums": [100, 101] }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": 40002, "appendPassiveSkillNums": [101], "appendPassiveSkillLvs": [5] },
+                        { "userSvtId": 40003, "appendPassiveSkillNums": [101, 104], "appendPassiveSkillLvs": [10, 3] }
+                    ]
+                }
+            }
+        }"#;
+        let parsed = parse_ac_response(sample, "manual", "real_100_based.json").expect("parse");
+
+        // Unordered 100..=104 slots map accurately to A1..A5: 100->10, 101->6, 102->7, 103->8, 104->9
+        let copy1 = parsed.owned_servants.iter().find(|s| s.user_svt_id == "40001").unwrap();
+        assert_eq!(copy1.append_skill_lvs, vec![10, 6, 7, 8, 9]);
+
+        // Copy 2 merges replaced unlockNums [100, 101] (ignoring invalid 99/105) + updated Lv [101->5]
+        let copy2 = parsed.owned_servants.iter().find(|s| s.user_svt_id == "40002").unwrap();
+        assert_eq!(copy2.append_skill_lvs, vec![1, 5, 0, 0, 0]);
+
+        // Servant whose append tables live entirely in cache.updated: 100->1 (unlock), 101->10, 104->3
+        let castoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "40003").unwrap();
+        assert_eq!(castoria.append_skill_lvs, vec![1, 10, 0, 0, 3]);
+
+        // Inline appendPassiveSkill objects using 100-based nums (101->A2, 104->A5)
+        let artoria = parsed.owned_servants.iter().find(|s| s.user_svt_id == "40004").unwrap();
+        assert_eq!(artoria.append_skill_lvs, vec![0, 9, 0, 0, 6]);
+    }
+
+    #[test]
     #[ignore = "Set FGO_TEST_DUMP_PATH and run with -- --ignored to verify a real local ac.php dump"]
     fn test_parse_optional_real_dump_from_env() {
         let path = std::env::var("FGO_TEST_DUMP_PATH")
@@ -699,5 +1533,222 @@ mod tests {
         assert!(parsed.owned_servants.len() > 100);
         assert!(parsed.bond_records.len() > 300);
         assert!(parsed.has_full_inventory);
+    }
+
+    fn make_base_account() -> ParsedAccount {
+        let base_json = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{
+                        "name": "咕哒子",
+                        "friendCode": "100,100,100",
+                        "lv": 160,
+                        "costMax": 114,
+                        "qp": 1000000,
+                        "stone": 50,
+                        "freeStone": 40,
+                        "chargeStone": 10,
+                        "mana": 500,
+                        "rarePri": 3
+                    }],
+                    "userSvt": [
+                        { "id": "1001", "svtId": 704000, "lv": 100, "limitCount": 4, "exceedCount": 5, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 2 },
+                        { "id": "1002", "svtId": 504500, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 9, "skillLv2": 9, "skillLv3": 9, "treasureDeviceLv1": 1 },
+                        { "id": "1003", "svtId": 100100, "lv": 1, "limitCount": 0, "exceedCount": 0, "skillLv1": 1, "skillLv2": 1, "skillLv3": 1, "treasureDeviceLv1": 1 },
+                        { "id": "2001", "svtId": 9400010, "lv": 20, "limitCount": 0, "atk": 786, "hp": 0 }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "1001", "appendPassiveSkillNums": [101], "appendPassiveSkillLvs": [10] },
+                        { "userSvtId": "1002", "appendPassiveSkillNums": [101], "appendPassiveSkillLvs": [8] }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 500000, "friendshipRank": 10, "friendshipExceedCount": 1, "maxLv": 100, "costumeIds": [704030] },
+                        { "svtId": 504500, "friendship": 100000, "friendshipRank": 6, "friendshipExceedCount": 0, "maxLv": 90 }
+                    ],
+                    "userItem": [
+                        { "itemId": 6501, "num": 10 }
+                    ],
+                    "userPresentBox": [
+                        { "giftType": 2, "objectId": 6501, "num": 5 }
+                    ],
+                    "userQuest": [
+                        { "questId": 4000001, "clearNum": 1 }
+                    ],
+                    "userSvtCoin": [
+                        { "svtId": 704000, "num": 180 }
+                    ],
+                    "userSvtGrand": [
+                        { "svtId": 704000 }
+                    ]
+                }
+            }
+        }"#;
+        parse_ac_response(base_json, "proxy", "login").expect("base account")
+    }
+
+    #[test]
+    fn test_merge_incremental_post_battle_updates() {
+        let base = make_base_account();
+        let battle_pkt = r#"{
+            "cache": {
+                "updated": {
+                    "userGame": [{ "qp": 2500000, "lv": 161 }],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 502500, "friendshipRank": 10, "friendshipExceedCount": 1, "maxLv": 100 }
+                    ],
+                    "userItem": [
+                        { "itemId": 6501, "num": 12 },
+                        { "itemId": 6502, "num": 3 }
+                    ],
+                    "userQuest": [
+                        { "questId": 4000999, "clearNum": 1 },
+                        { "questId": 4000998, "clearNum": 0 }
+                    ],
+                    "userSvtCoin": [
+                        { "svtId": 704000, "num": 0 },
+                        { "svtId": 504500, "num": 60 }
+                    ]
+                }
+            }
+        }"#;
+
+        let merged = merge_ac_incremental(&base, battle_pkt, "proxy:gameinfo/ac.php")
+            .expect("merge ok")
+            .expect("should produce merged account");
+
+        // userGame updated QP & lv while keeping untouched fields (name, friend_code, stone, cost_max)
+        assert_eq!(merged.user_info.name, "咕哒子");
+        assert_eq!(merged.user_info.friend_code, "100,100,100");
+        assert_eq!(merged.user_info.lv, 161);
+        assert_eq!(merged.user_info.cost_max, 114);
+        assert_eq!(merged.user_info.qp, 2500000);
+        assert_eq!(merged.user_info.stone, 50);
+
+        // Bond record updated, preserving existing costume_ids when omitted
+        let morgan_bond = merged.bond_records.get(&704000).unwrap();
+        assert_eq!(morgan_bond.friendship, 502500);
+        assert_eq!(morgan_bond.costume_ids, vec![704030]);
+
+        // Items upserted: 6501 warehouse updated while present_box=5 preserved; 6502 newly inserted
+        let item_6501 = merged.items.iter().find(|i| i.id == 6501).unwrap();
+        assert_eq!(item_6501.warehouse, 12);
+        assert_eq!(item_6501.present_box, 5);
+        let item_6502 = merged.items.iter().find(|i| i.id == 6502).unwrap();
+        assert_eq!(item_6502.warehouse, 3);
+
+        // Quest cleared (clearNum > 0 only)
+        assert_eq!(merged.cleared_quest_ids, vec![4000001, 4000999]);
+
+        // Servant coins: 704000 removed (num == 0), 504500 inserted
+        assert!(!merged.servant_coins.contains_key(&704000));
+        assert_eq!(merged.servant_coins.get(&504500), Some(&60));
+
+        // Metadata stamped as proxy_incremental
+        assert_eq!(merged.source_type, "proxy_incremental");
+        assert_eq!(merged.source_label, "proxy:gameinfo/ac.php");
+    }
+
+    #[test]
+    fn test_merge_incremental_servant_and_append_upgrade_preserves_unaffected() {
+        let base = make_base_account();
+        let upgrade_pkt = r#"{
+            "cache": {
+                "updated": {
+                    "userSvt": [
+                        { "id": "1002", "svtId": 504500, "lv": 100, "limitCount": 4, "exceedCount": 5, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 2 },
+                        { "id": "2001", "svtId": 9400010, "lv": 100, "limitCount": 4, "atk": 2400, "hp": 0 },
+                        { "id": "2099", "svtId": 9400990, "lv": 1, "limitCount": 0, "atk": 500, "hp": 0 }
+                    ],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "1002", "appendPassiveSkillNums": [101, 104], "appendPassiveSkillLvs": [10, 9] }
+                    ],
+                    "userSvtGrand": [
+                        { "svtId": 504500 }
+                    ]
+                }
+            }
+        }"#;
+
+        let merged = merge_ac_incremental(&base, upgrade_pkt, "proxy:upgrade")
+            .expect("merge ok")
+            .expect("should merge");
+
+        // Castoria (1002) upgraded to Lv.100 10/10/10 NP2, append A2=10 & A5=9
+        let castoria = merged.owned_servants.iter().find(|s| s.user_svt_id == "1002").unwrap();
+        assert_eq!(castoria.lv, 100);
+        assert_eq!(castoria.exceed_count, 5);
+        assert_eq!(castoria.skill_lv1, 10);
+        assert_eq!(castoria.np_lv, 2);
+        assert_eq!(castoria.append_skill_lvs, vec![0, 10, 0, 0, 9]);
+
+        // Morgan (1001) completely unaffected, keeping append A2=10
+        let morgan = merged.owned_servants.iter().find(|s| s.user_svt_id == "1001").unwrap();
+        assert_eq!(morgan.lv, 100);
+        assert_eq!(morgan.append_skill_lvs, vec![0, 10, 0, 0, 0]);
+
+        // CE 9400010 upgraded best stats; CE 9400990 newly created
+        let ce1 = merged.ce_holdings.iter().find(|c| c.ce_id == 9400010).unwrap();
+        assert_eq!(ce1.best_lv, 100);
+        assert_eq!(ce1.best_limit_count, 4);
+        assert_eq!(ce1.best_atk, 2400);
+        assert!(merged.owned_ce_ids.contains(&9400990));
+        let ce2 = merged.ce_holdings.iter().find(|c| c.ce_id == 9400990).unwrap();
+        assert_eq!(ce2.warehouse_total, 1);
+
+        // Grand servants updated (merged with existing 704000)
+        assert_eq!(merged.grand_svt_ids, vec![504500, 704000]);
+    }
+
+    #[test]
+    fn test_merge_incremental_deleted_servant_and_storage_move() {
+        let base = make_base_account();
+        // Burn copy "1003", and move "1001" from warehouse to second archive (deleted.userSvt + updated.userSvtStorage)
+        let del_pkt = r#"{
+            "cache": {
+                "deleted": {
+                    "userSvt": [
+                        { "id": "1003" },
+                        { "id": "1001" }
+                    ]
+                },
+                "updated": {
+                    "userSvtStorage": [
+                        { "id": "1001", "svtId": 704000, "lv": 100, "limitCount": 4, "exceedCount": 5, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 2 }
+                    ]
+                }
+            }
+        }"#;
+
+        let merged = merge_ac_incremental(&base, del_pkt, "proxy:burn_move")
+            .expect("merge ok")
+            .expect("should merge");
+
+        // 1003 is gone
+        assert!(merged.owned_servants.iter().all(|s| s.user_svt_id != "1003"));
+        assert_eq!(merged.owned_servants.len(), 2);
+
+        // 1001 is now in storage and preserved its append_skill_lvs [0, 10, 0, 0, 0]
+        let morgan = merged.owned_servants.iter().find(|s| s.user_svt_id == "1001").unwrap();
+        assert!(morgan.in_storage);
+        assert_eq!(morgan.append_skill_lvs, vec![0, 10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_merge_incremental_unrelated_packet_returns_none() {
+        let base = make_base_account();
+        let friend_list_pkt = r#"{
+            "cache": {
+                "updated": {
+                    "userFollower": [{ "userId": 999999, "type": 1 }]
+                },
+                "replaced": {
+                    "userItem": []
+                }
+            }
+        }"#;
+
+        let res = merge_ac_incremental(&base, friend_list_pkt, "proxy:follower")
+            .expect("valid json");
+        assert!(res.is_none(), "Unrelated/empty tracked tables must return Ok(None)");
     }
 }

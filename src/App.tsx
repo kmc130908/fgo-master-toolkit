@@ -36,6 +36,7 @@ import {
   NpCardType,
   NpTargetType,
   ParsedAccount,
+  ServerProgressMode,
   UpdateCheckResult,
 } from "./types";
 import {
@@ -47,6 +48,8 @@ import {
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
+  filterEquipsForProgressMode,
+  filterServantsForProgressMode,
   getClassFilterKey,
   isNearHarvest,
   matchesNpFilters,
@@ -55,6 +58,7 @@ import {
 import { matchesServantSearch } from "./utils/fgoAliases";
 import { useSmoothScroll } from "./utils/useSmoothScroll";
 import { ImportModal } from "./components/ImportModal";
+import { LightweightButton } from "./components/LightweightButton";
 import {
   Matched20CeItem,
   PerRunBondSource,
@@ -77,8 +81,19 @@ import {
   ServantCodexPage,
 } from "./components/ServantCodexPage";
 import { AppDragProvider } from "./utils/dragContext";
+import { useUiScale } from "./utils/uiScale";
 
 type ActivePage = "servants" | "codex" | "equips" | "stats";
+
+const TEAM_DRAFT_STORAGE_KEY = "fgo-team-draft-v1";
+const SERVER_MODE_STORAGE_KEY = "fgo-server-progress-mode";
+const PROXY_POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
+
+interface PersistedTeamDraft {
+  slots: CustomTeamSlot[];
+  activityBonus: number;
+  selectedEventId: number | null;
+}
 
 function emptySlots(): CustomTeamSlot[] {
   return Array.from({ length: 6 }, (_, i) => ({
@@ -94,14 +109,140 @@ function emptySlots(): CustomTeamSlot[] {
   }));
 }
 
+function loadInitialTeamDraft(): PersistedTeamDraft {
+  const fallback: PersistedTeamDraft = {
+    slots: emptySlots(),
+    activityBonus: 0,
+    selectedEventId: null,
+  };
+  try {
+    const raw = localStorage.getItem(TEAM_DRAFT_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedTeamDraft> | null;
+    if (!parsed || typeof parsed !== "object") return fallback;
+
+    let slots = emptySlots();
+    if (Array.isArray(parsed.slots) && parsed.slots.length > 0) {
+      let seenSupport = false;
+      const seenOwnSvts = new Set<number>();
+      slots = Array.from({ length: 6 }, (_, i) => {
+        const s = parsed.slots?.[i] as Partial<CustomTeamSlot> | undefined;
+        if (!s || typeof s !== "object") {
+          return {
+            position: i,
+            svtId: null,
+            ceId: null,
+            secondCeId: null,
+            isGrand: false,
+            grandBondCeMode: "none",
+            isSupport: false,
+            personalBonus: 0,
+            auraBonus: 0,
+          };
+        }
+        const isSupport = Boolean(s.isSupport) && !seenSupport;
+        if (isSupport) seenSupport = true;
+        const isGrand = Boolean(s.isGrand);
+
+        let svtId =
+          typeof s.svtId === "number" &&
+          Number.isFinite(s.svtId) &&
+          s.svtId > 0
+            ? normalizeServantId(s.svtId)
+            : null;
+        if (!isSupport && svtId !== null) {
+          if (seenOwnSvts.has(svtId)) {
+            svtId = null;
+          } else {
+            seenOwnSvts.add(svtId);
+          }
+        }
+
+        const ceId =
+          typeof s.ceId === "number" && Number.isFinite(s.ceId) && s.ceId > 0
+            ? s.ceId
+            : null;
+        const secondCeId =
+          isGrand &&
+          typeof s.secondCeId === "number" &&
+          Number.isFinite(s.secondCeId) &&
+          s.secondCeId > 0
+            ? s.secondCeId
+            : null;
+        const grandBondCeMode =
+          isGrand &&
+          (s.grandBondCeMode === "original" || s.grandBondCeMode === "np50")
+            ? s.grandBondCeMode
+            : "none";
+
+        return {
+          position: i,
+          svtId,
+          ceId,
+          ceMlb: typeof s.ceMlb === "boolean" ? s.ceMlb : undefined,
+          secondCeId,
+          secondCeMlb:
+            typeof s.secondCeMlb === "boolean" ? s.secondCeMlb : undefined,
+          isGrand,
+          grandBondCeMode,
+          isSupport,
+          personalBonus:
+            typeof s.personalBonus === "number" &&
+            Number.isFinite(s.personalBonus) &&
+            s.personalBonus >= 0
+              ? s.personalBonus
+              : 0,
+          auraBonus:
+            typeof s.auraBonus === "number" &&
+            Number.isFinite(s.auraBonus) &&
+            s.auraBonus >= 0
+              ? s.auraBonus
+              : 0,
+        };
+      });
+    }
+
+    const activityBonus =
+      typeof parsed.activityBonus === "number" &&
+      Number.isFinite(parsed.activityBonus) &&
+      parsed.activityBonus >= 0
+        ? parsed.activityBonus
+        : 0;
+    const selectedEventId =
+      typeof parsed.selectedEventId === "number" &&
+      Number.isFinite(parsed.selectedEventId) &&
+      parsed.selectedEventId > 0
+        ? parsed.selectedEventId
+        : null;
+
+    return { slots, activityBonus, selectedEventId };
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   useSmoothScroll();
+  const {
+    scale: uiScale,
+    setScale: setUiScale,
+    options: uiScaleOptions,
+  } = useUiScale();
 
   const [theme, setTheme] = useState<AppTheme>(() => {
     try {
       return localStorage.getItem("fgo-theme") === "light" ? "light" : "dark";
     } catch {
       return "dark";
+    }
+  });
+  const [serverMode, setServerMode] = useState<ServerProgressMode>(() => {
+    try {
+      return localStorage.getItem(SERVER_MODE_STORAGE_KEY) === "jp"
+        ? "jp"
+        : "cn";
+    } catch {
+      return "cn";
     }
   });
   const [activePage, setActivePage] = useState<ActivePage>("servants");
@@ -126,6 +267,11 @@ export default function App() {
   const [proxyRestoreWarning, setProxyRestoreWarning] = useState<string | null>(
     null
   );
+  const [incrementalToast, setIncrementalToast] = useState<string | null>(null);
+  const incrementalToastTimerRef = useRef<number | null>(null);
+  const [proxyErrorBanner, setProxyErrorBanner] = useState<string | null>(null);
+  const [jpFetching, setJpFetching] = useState(false);
+  const [jpFetchError, setJpFetchError] = useState<string | null>(null);
 
   // Slide-over Servant Detail Overlay (preserves underlying page DOM & scroll position 100%)
   const [detailOverlaySvtId, setDetailOverlaySvtId] = useState<number | null>(
@@ -139,8 +285,14 @@ export default function App() {
   const scrollTopByPageRef = useRef<Record<string, number>>({});
   const servantsListRef = useRef<HTMLDivElement | null>(null);
 
-  // Team draft state
-  const [teamSlots, setTeamSlots] = useState<CustomTeamSlot[]>(emptySlots());
+  // Team draft state (auto-restored from localStorage)
+  const initialDraftRef = useRef<PersistedTeamDraft | null>(null);
+  if (initialDraftRef.current === null) {
+    initialDraftRef.current = loadInitialTeamDraft();
+  }
+  const [teamSlots, setTeamSlots] = useState<CustomTeamSlot[]>(
+    () => initialDraftRef.current!.slots
+  );
   const [teamBaseBond, setTeamBaseBond] = useState(3164);
   const [teamQuestLabel, setTeamQuestLabel] = useState("");
   const [teamQuestId, setTeamQuestId] = useState<number | null>(null);
@@ -148,8 +300,26 @@ export default function App() {
   const [teamEventQuestScope, setTeamEventQuestScope] = useState<
     "event_free" | "event_main_or_raid"
   >("event_free");
-  const [teamActivityBonus, setTeamActivityBonus] = useState(0);
-  const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
+  const [teamActivityBonus, setTeamActivityBonus] = useState(
+    () => initialDraftRef.current!.activityBonus
+  );
+  const [selectedEventId, setSelectedEventId] = useState<number | null>(
+    () => initialDraftRef.current!.selectedEventId
+  );
+
+  // Auto-persist active team draft to localStorage
+  useEffect(() => {
+    try {
+      const payload: PersistedTeamDraft = {
+        slots: teamSlots,
+        activityBonus: teamActivityBonus,
+        selectedEventId,
+      };
+      localStorage.setItem(TEAM_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota or restricted context errors
+    }
+  }, [teamSlots, teamActivityBonus, selectedEventId]);
 
   // 20% Trait Bond CE Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K)
   const [lockedCeIds, setLockedCeIds] = useState<number[]>([]);
@@ -254,6 +424,12 @@ export default function App() {
       localStorage.setItem("fgo-theme", theme);
     } catch {}
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SERVER_MODE_STORAGE_KEY, serverMode);
+    } catch {}
+  }, [serverMode]);
 
   // ESC key closes servant detail overlay
   useEffect(() => {
@@ -417,7 +593,9 @@ export default function App() {
     }
   };
 
-  const fetchMaster = async (forceRefresh: boolean) => {
+  const fetchMaster = async (
+    forceRefresh: boolean
+  ): Promise<MasterData | null> => {
     setMasterLoading(true);
     setMasterError(null);
     if (forceRefresh) clearServantDetailCache();
@@ -426,38 +604,48 @@ export default function App() {
         forceRefresh,
       });
       setMaster(data);
+      if (data.hasJpData) setJpFetchError(null);
+      return data;
     } catch (e) {
       setMasterError(String(e));
+      return null;
     } finally {
       setMasterLoading(false);
     }
   };
 
-  useEffect(() => {
-    loadInitial();
-    const unlistenAcc = listen<ParsedAccount>("account-updated", (ev) => {
-      setAccount(ev.payload);
-    });
-    // Only live proxy captures open the proxy-stop modal; snapshot rollbacks never trigger it (R05)
-    const unlistenProxyCap = listen<ParsedAccount>("proxy-captured", (ev) => {
-      setProxySuccessPrompt(ev.payload);
-    });
-    // Silent background GitHub update check (delayed 2.5s, max once per 24h, never blocks or pops errors)
-    const updateTimer = window.setTimeout(() => {
-      invoke<UpdateCheckResult | null>("check_app_update", { silent: true })
-        .then((res) => {
-          if (res) setAppUpdateInfo(res);
-        })
-        .catch(() => {});
-    }, 2500);
-    return () => {
-      window.clearTimeout(updateTimer);
-      unlistenAcc.then((fn) => fn());
-      unlistenProxyCap.then((fn) => fn());
-    };
-  }, []);
+  const handleSelectJpMode = async () => {
+    if (masterLoading) return;
+    setJpFetchError(null);
+    if (master?.hasJpData) {
+      setServerMode("jp");
+      return;
+    }
+    setJpFetching(true);
+    try {
+      const data = await fetchMaster(true);
+      if (data?.hasJpData) {
+        setServerMode("jp");
+      } else {
+        setJpFetchError("日服数据拉取失败，请检查网络或代理设置后重试");
+      }
+    } finally {
+      setJpFetching(false);
+    }
+  };
 
-  const handleConfirmCloseProxy = async () => {
+  const showSyncToast = (message: string, durationMs = 3500) => {
+    setIncrementalToast(message);
+    if (incrementalToastTimerRef.current) {
+      window.clearTimeout(incrementalToastTimerRef.current);
+    }
+    incrementalToastTimerRef.current = window.setTimeout(() => {
+      incrementalToastTimerRef.current = null;
+      setIncrementalToast(null);
+    }, durationMs);
+  };
+
+  const handleConfirmStopProxyAfterCapture = async () => {
     try {
       const st = await invoke<{ restoreWarnings?: string[] }>("stop_proxy");
       if (st?.restoreWarnings && st.restoreWarnings.length > 0) {
@@ -472,6 +660,70 @@ export default function App() {
     setImportOpen(false);
   };
 
+  useEffect(() => {
+    loadInitial();
+    const unlistenAcc = listen<ParsedAccount>("account-updated", (ev) => {
+      setAccount(ev.payload);
+    });
+    // Only live proxy captures trigger post-capture handling; snapshot rollbacks never do (R05)
+    const unlistenProxyCap = listen<ParsedAccount>("proxy-captured", (ev) => {
+      setProxyErrorBanner(null);
+      let postMode: string | null = null;
+      try {
+        postMode = localStorage.getItem(PROXY_POST_CAPTURE_MODE_KEY);
+      } catch {}
+      if (postMode === "auto_stop") {
+        handleConfirmStopProxyAfterCapture().then(() => {
+          showSyncToast("抓包同步成功！已自动关闭代理并恢复直连", 4000);
+        });
+        return;
+      }
+      if (postMode === "keep_live") {
+        setProxySuccessPrompt(null);
+        showSyncToast(
+          "抓包同步成功！已保持代理开启，后续刷本将自动实时同步",
+          4500
+        );
+        return;
+      }
+      setProxySuccessPrompt(ev.payload);
+    });
+    // Live post-battle incremental sync: update account quietly with a subtle auto-dismissing toast
+    const unlistenProxyInc = listen<ParsedAccount>(
+      "proxy-incremental",
+      (ev) => {
+        setAccount(ev.payload);
+        setProxyErrorBanner(null);
+        showSyncToast("实时增量同步：羁绊与资源已更新", 3500);
+      }
+    );
+    // Upstream proxy network error: surface immediately in a dismissible warning toast
+    const unlistenProxyErr = listen<string>("proxy-error", (ev) => {
+      if (ev.payload) {
+        setProxyErrorBanner(ev.payload);
+      }
+    });
+    // Silent background GitHub update check (delayed 2.5s, max once per 24h, never blocks or pops errors)
+    const updateTimer = window.setTimeout(() => {
+      invoke<UpdateCheckResult | null>("check_app_update", { silent: true })
+        .then((res) => {
+          if (res) setAppUpdateInfo(res);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      window.clearTimeout(updateTimer);
+      if (incrementalToastTimerRef.current) {
+        window.clearTimeout(incrementalToastTimerRef.current);
+        incrementalToastTimerRef.current = null;
+      }
+      unlistenAcc.then((fn) => fn());
+      unlistenProxyCap.then((fn) => fn());
+      unlistenProxyInc.then((fn) => fn());
+      unlistenProxyErr.then((fn) => fn());
+    };
+  }, []);
+
   const handleToggleFavoriteCe = async (id: number) => {
     const next = favoriteCeIds.includes(id)
       ? favoriteCeIds.filter((x) => x !== id)
@@ -484,9 +736,37 @@ export default function App() {
     }
   };
 
+  const hasJpData = Boolean(master?.hasJpData);
+  const effectiveServerMode: ServerProgressMode = hasJpData ? serverMode : "cn";
+
+  const effectiveServants = useMemo(
+    () =>
+      filterServantsForProgressMode(
+        master?.servants ?? [],
+        effectiveServerMode
+      ),
+    [master, effectiveServerMode]
+  );
+
+  const effectiveEquips = useMemo(
+    () =>
+      filterEquipsForProgressMode(master?.equips ?? [], effectiveServerMode),
+    [master, effectiveServerMode]
+  );
+
+  const cnServants = useMemo(
+    () => filterServantsForProgressMode(master?.servants ?? [], "cn"),
+    [master]
+  );
+
+  const cnEquips = useMemo(
+    () => filterEquipsForProgressMode(master?.equips ?? [], "cn"),
+    [master]
+  );
+
   const enrichedServants = useMemo(
-    () => enrichServants(master?.servants ?? [], account),
-    [master, account]
+    () => enrichServants(effectiveServants, account),
+    [effectiveServants, account]
   );
 
   const servantMap = useMemo(() => {
@@ -495,11 +775,20 @@ export default function App() {
     return m;
   }, [enrichedServants]);
 
+  const cnServantMap = useMemo(() => {
+    if (effectiveServerMode === "cn") return servantMap;
+    const m = new Map<number, EnrichedServant>();
+    for (const s of enrichServants(cnServants, account)) {
+      m.set(s.master.id, s);
+    }
+    return m;
+  }, [effectiveServerMode, servantMap, cnServants, account]);
+
   const equipMap = useMemo(() => {
     const m = new Map<number, MasterEquip>();
-    for (const c of master?.equips ?? []) m.set(c.id, c);
+    for (const c of effectiveEquips) m.set(c.id, c);
     return m;
-  }, [master]);
+  }, [effectiveEquips]);
 
   const selectedEventPreset = useMemo(() => {
     if (!selectedEventId || !master?.eventBonuses) return null;
@@ -576,27 +865,26 @@ export default function App() {
   };
 
   const traitBondCes = useMemo(() => {
-    if (!master) return [];
-    return master.equips.filter(
+    return effectiveEquips.filter(
       (c) =>
         c.isBondCe &&
         !c.isEventLimited &&
         c.bonusType === "trait" &&
         c.bonusValue >= 0.19
     );
-  }, [master]);
+  }, [effectiveEquips]);
 
   const lockedCes: MasterEquip[] = useMemo(() => {
-    if (lockedCeIds.length === 0 || !master) return [];
+    if (lockedCeIds.length === 0) return [];
     const s = new Set(lockedCeIds);
-    return master.equips.filter((c) => s.has(c.id));
-  }, [lockedCeIds, master]);
+    return effectiveEquips.filter((c) => s.has(c.id));
+  }, [lockedCeIds, effectiveEquips]);
 
   const optionalCes: MasterEquip[] = useMemo(() => {
-    if (optionalCeIds.length === 0 || !master) return [];
+    if (optionalCeIds.length === 0) return [];
     const s = new Set(optionalCeIds);
-    return master.equips.filter((c) => s.has(c.id));
-  }, [optionalCeIds, master]);
+    return effectiveEquips.filter((c) => s.has(c.id));
+  }, [optionalCeIds, effectiveEquips]);
 
   const toggleCeOptional = (id: number) => {
     if (lockedCeIds.includes(id)) {
@@ -643,7 +931,7 @@ export default function App() {
   const allTraitOptions = useMemo(() => {
     if (!master) return [];
     const counts = new Map<string, number>();
-    for (const s of master.servants) {
+    for (const s of effectiveServants) {
       for (const t of s.traits) {
         if (
           t.startsWith("svt:") ||
@@ -662,12 +950,11 @@ export default function App() {
         count,
       }))
       .sort((a, b) => b.count - a.count);
-  }, [master]);
+  }, [master, effectiveServants]);
 
   const allSpecialTargetOptions: SpecialTargetOption[] = useMemo(() => {
-    if (!master) return [];
     const map = new Map<string, { label: string; svts: Set<number> }>();
-    for (const s of master.servants) {
+    for (const s of effectiveServants) {
       const addTarget = (key: string, label: string) => {
         let entry = map.get(key);
         if (!entry) {
@@ -690,7 +977,7 @@ export default function App() {
     return [...map.entries()]
       .map(([key, v]) => ({ key, label: v.label, count: v.svts.size }))
       .sort((a, b) => b.count - a.count);
-  }, [master, includeSkillSpecial]);
+  }, [effectiveServants, includeSkillSpecial]);
 
   const bondStats = useMemo(() => {
     let active = 0;
@@ -1020,20 +1307,31 @@ export default function App() {
     sortBy,
   ]);
 
+  // Own-slot servants (support slot allows duplicates with own slots for double-support combos)
   const teamSvtIds = useMemo(
     () =>
       new Set(
-        teamSlots.map((s) => s.svtId).filter((x): x is number => x !== null)
+        teamSlots
+          .filter((s) => !s.isSupport && s.svtId !== null)
+          .map((s) => s.svtId as number)
       ),
+    [teamSlots]
+  );
+
+  const teamFilledCount = useMemo(
+    () => teamSlots.filter((s) => s.svtId !== null).length,
     [teamSlots]
   );
 
   const handleAddToTeam = (svtId: number) => {
     setTeamDrawerOpen(true);
-    if (teamSvtIds.has(svtId)) {
-      setTeamSlots((prev) =>
-        prev.map((s) =>
-          s.svtId === svtId
+    setTeamSlots((prev) => {
+      const ownIdx = prev.findIndex(
+        (s) => !s.isSupport && s.svtId === svtId
+      );
+      if (ownIdx >= 0) {
+        return prev.map((s, i) =>
+          i === ownIdx
             ? {
                 ...s,
                 svtId: null,
@@ -1042,26 +1340,39 @@ export default function App() {
                 grandBondCeMode: "none",
               }
             : s
-        )
+        );
+      }
+      const emptyOwnIdx = prev.findIndex(
+        (s) => !s.isSupport && s.svtId === null
       );
-      return;
-    }
-    setTeamSlots((prev) => {
-      const idx = prev.findIndex((s) => !s.isSupport && s.svtId === null);
-      const targetIdx =
-        idx >= 0 ? idx : prev.findIndex((s) => s.svtId === null);
-      if (targetIdx < 0) return prev;
-      return prev.map((s, i) =>
-        i === targetIdx
-          ? {
-              ...s,
-              svtId,
-              personalBonus: 0,
-              auraBonus: 0,
-              grandBondCeMode: "none",
-            }
-          : s
-      );
+      if (emptyOwnIdx >= 0) {
+        return prev.map((s, i) =>
+          i === emptyOwnIdx
+            ? {
+                ...s,
+                svtId,
+                personalBonus: 0,
+                auraBonus: 0,
+                grandBondCeMode: "none",
+              }
+            : s
+        );
+      }
+      // All own slots full: toggle support slot if empty or already holding this servant
+      const supIdx = prev.findIndex((s) => s.isSupport);
+      if (supIdx >= 0) {
+        if (prev[supIdx].svtId === svtId) {
+          return prev.map((s, i) =>
+            i === supIdx ? { ...s, svtId: null } : s
+          );
+        }
+        if (prev[supIdx].svtId === null) {
+          return prev.map((s, i) =>
+            i === supIdx ? { ...s, svtId } : s
+          );
+        }
+      }
+      return prev;
     });
   };
 
@@ -1188,8 +1499,8 @@ export default function App() {
 
   const totalActiveFilters =
     (searchText.trim() ? 1 : 0) +
-    lockedCeIds.length +
-    optionalCeIds.length +
+    lockedCes.length +
+    optionalCes.length +
     selectedClasses.length +
     selectedRarities.length +
     selectedNpCards.length +
@@ -1232,6 +1543,17 @@ export default function App() {
     });
     switchPage("codex");
   };
+
+  // Clear stale overlay ID when switching from JP -> CN hides a jp_only servant
+  useEffect(() => {
+    if (
+      detailOverlaySvtId !== null &&
+      master !== null &&
+      !servantMap.has(detailOverlaySvtId)
+    ) {
+      setDetailOverlaySvtId(null);
+    }
+  }, [detailOverlaySvtId, master, servantMap]);
 
   const overlayServant = detailOverlaySvtId
     ? servantMap.get(detailOverlaySvtId) ?? null
@@ -1297,10 +1619,10 @@ export default function App() {
         setSelectedClasses(selectedClasses.filter((x) => x !== cls)),
     });
   }
-  if (lockedCeIds.length + optionalCeIds.length > 0) {
+  if (lockedCes.length + optionalCes.length > 0) {
     activeChips.push({
       id: "ce20",
-      label: `20%礼装(${lockedCeIds.length + optionalCeIds.length})`,
+      label: `20%礼装(${lockedCes.length + optionalCes.length})`,
       onRemove: () => {
         setLockedCeIds([]);
         setOptionalCeIds([]);
@@ -1373,7 +1695,7 @@ export default function App() {
       eventBonuses={master?.eventBonuses ?? []}
       costMax={account?.userInfo.costMax ?? 113}
       servantMap={servantMap}
-      equips={master?.equips ?? []}
+      equips={effectiveEquips}
       ceHoldings={account?.ceHoldings}
       quests={master?.quests ?? []}
       clearedQuestIds={clearedQuestIdSet}
@@ -1398,7 +1720,7 @@ export default function App() {
         <div className="fgo-backdrop" />
 
         {/* Top Header */}
-        <header className="sticky top-0 z-30 h-[54px] chaldea-header backdrop-blur-md px-4 flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 h-[var(--app-header-h)] chaldea-header backdrop-blur-md px-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src="/app-icon.png"
@@ -1422,7 +1744,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.7.3</span>
+                  <span>v0.8.0</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -1501,6 +1823,107 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label="进度模式"
+              title={
+                hasJpData
+                  ? `切换进度模式（当前含日服未来视：+${
+                      master?.jpServantCount ?? 0
+                    } 从者 / +${master?.jpEquipCount ?? 0} 礼装）`
+                  : "切换国服 / 日服未来视（点击「日服」自动拉取最新日服数据）"
+              }
+              className="inline-flex items-center rounded-lg border p-0.5 text-[0.6875rem] shrink-0"
+              style={{
+                background: "var(--bg-control)",
+                borderColor:
+                  effectiveServerMode === "jp" || jpFetching
+                    ? "var(--accent-cyan-border)"
+                    : "var(--border-subtle)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setJpFetchError(null);
+                  setServerMode("cn");
+                }}
+                title="严格按国服当前已开放进度筛选与展示"
+                className="px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer"
+                style={
+                  effectiveServerMode === "cn"
+                    ? {
+                        background: "var(--accent-gold-bg)",
+                        color: "var(--accent-gold)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
+              >
+                国服
+              </button>
+              <button
+                type="button"
+                disabled={masterLoading}
+                onClick={handleSelectJpMode}
+                title={
+                  jpFetching
+                    ? "正在拉取日服未来视数据，请稍候..."
+                    : hasJpData
+                    ? `含日服未来视（+${master?.jpServantCount ?? 0} 从者 / +${
+                        master?.jpEquipCount ?? 0
+                      } 礼装 / 后续强化与灵衣）`
+                    : "点击自动拉取并切换至日服未来视（含未实装从者、礼装与强化）"
+                }
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 ${
+                  masterLoading
+                    ? "opacity-60 cursor-wait"
+                    : "cursor-pointer"
+                }`}
+                style={
+                  effectiveServerMode === "jp" || jpFetching
+                    ? {
+                        background: "var(--accent-cyan-bg)",
+                        color: "var(--accent-cyan)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
+              >
+                {jpFetching && <RefreshCw className="w-3 h-3 animate-spin" />}
+                <span>{jpFetching ? "拉取中..." : "日服"}</span>
+              </button>
+            </div>
+
+            <div
+              role="group"
+              aria-label="界面缩放"
+              title="界面字体缩放（100% 标准 / 110% 舒适 / 120% 大字）"
+              className="inline-flex items-center rounded-lg border p-0.5 text-[0.6875rem] shrink-0"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              {uiScaleOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setUiScale(opt.value)}
+                  title={opt.label}
+                  className="px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer"
+                  style={
+                    uiScale === opt.value
+                      ? {
+                          background: "var(--accent-gold-bg)",
+                          color: "var(--accent-gold)",
+                        }
+                      : { color: "var(--text-secondary)" }
+                  }
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
+
             <button
               onClick={handleToggleTheme}
               title={
@@ -1521,6 +1944,8 @@ export default function App() {
                 <Moon className="w-4 h-4" />
               )}
             </button>
+
+            <LightweightButton />
 
             <button
               onClick={() => setResourceModalOpen(true)}
@@ -1553,7 +1978,7 @@ export default function App() {
                 <HardDrive className="w-3.5 h-3.5" style={{ color: "var(--accent-cyan)" }} />
               )}
               {master
-                ? `资源/离线 (${master.servants.length})`
+                ? `资源/离线 (${effectiveServants.length})`
                 : masterLoading
                 ? "同步中..."
                 : "同步资源"}
@@ -1582,9 +2007,9 @@ export default function App() {
             >
               <Users className="w-3.5 h-3.5" />
               {teamDrawerOpen ? "收起配队" : "唤出配队"}
-              {teamSvtIds.size > 0 && (
+              {teamFilledCount > 0 && (
                 <span className="px-1.5 rounded-full bg-black/15 text-[10px]">
-                  {teamSvtIds.size}/6
+                  {teamFilledCount}/6
                 </span>
               )}
             </button>
@@ -1639,7 +2064,7 @@ export default function App() {
 
         {/* Main Page Content */}
         {activePage === "servants" ? (
-          <div className="h-[calc(100vh-54px)] flex overflow-hidden anim-page-enter">
+          <div className="h-[calc(100vh-var(--app-header-h))] flex overflow-hidden anim-page-enter">
             {/* Left Collapsible Filter Sidebar */}
             {sidebarOpen && (
               <ServantFilterSidebar
@@ -1966,6 +2391,7 @@ export default function App() {
                           inTeam={teamSvtIds.has(servant.master.id)}
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="minimal"
+                          serverMode={effectiveServerMode}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2005,6 +2431,7 @@ export default function App() {
                           inTeam={teamSvtIds.has(servant.master.id)}
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="card"
+                          serverMode={effectiveServerMode}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2060,6 +2487,7 @@ export default function App() {
                               inTeam={teamSvtIds.has(servant.master.id)}
                               teamDrawerOpen={teamDrawerOpen}
                               viewMode="table"
+                              serverMode={effectiveServerMode}
                               onAddToTeam={handleAddToTeam}
                               onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                             />
@@ -2090,10 +2518,12 @@ export default function App() {
             onSaveScrollTop={(top) => {
               scrollTopByPageRef.current.codex = top;
             }}
+            serverMode={effectiveServerMode}
+            clearedQuestIds={clearedQuestIdSet}
           />
         ) : activePage === "equips" ? (
           <CeCodexPage
-            equips={master?.equips ?? []}
+            equips={effectiveEquips}
             account={account}
             servantMap={servantMap}
             ownedCeIds={ownedCeIdSet}
@@ -2108,13 +2538,14 @@ export default function App() {
             onSaveScrollTop={(top) => {
               scrollTopByPageRef.current.equips = top;
             }}
+            serverMode={effectiveServerMode}
           />
         ) : (
           <main className="flex-1 p-4 space-y-3 max-w-[1720px] w-full mx-auto anim-page-enter">
             <InventoryStatsPage
               account={account}
-              servantMap={servantMap}
-              equips={master?.equips ?? []}
+              servantMap={cnServantMap}
+              equips={cnEquips}
               items={master?.items ?? []}
               commandCodes={master?.commandCodes ?? []}
               onOpenImport={() => setImportOpen(true)}
@@ -2150,6 +2581,8 @@ export default function App() {
                 onFilterByTrait={handleFilterByTraitFromDetail}
                 onFilterBySpecialTarget={handleFilterBySpecialTargetFromDetail}
                 mode="overlay"
+                serverMode={effectiveServerMode}
+                clearedQuestIds={clearedQuestIdSet}
               />
             </div>
           </div>
@@ -2206,34 +2639,155 @@ export default function App() {
                     条图鉴羁绊记录。
                   </p>
                   <p
-                    className="text-[11px]"
+                    className="text-[11px] leading-relaxed"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    点击确认将自动停止本机代理并清除模拟器 ADB 代理，让游戏恢复直连。
+                    保持代理开启可在后续刷本时自动实时同步羁绊与资源；如无需挂机同步，可关闭代理以恢复模拟器直连。
                   </p>
                 </div>
               </div>
-              <div className="flex items-center justify-end gap-2 pt-1">
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
+                  type="button"
                   onClick={() => setProxySuccessPrompt(null)}
-                  className="px-3 py-1.5 rounded-lg border text-xs"
+                  className="px-3 py-2 rounded-lg border text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
                   style={{
-                    background: "var(--bg-control)",
-                    borderColor: "var(--border-subtle)",
-                    color: "var(--text-secondary)",
+                    background: "var(--accent-cyan-bg)",
+                    borderColor: "var(--accent-cyan-border)",
+                    color: "var(--accent-cyan)",
                   }}
                 >
-                  保持代理继续
+                  保持代理（实时同步）
                 </button>
                 <button
-                  onClick={handleConfirmCloseProxy}
-                  className="px-4 py-1.5 rounded-lg font-semibold text-xs text-white"
-                  style={{ background: "var(--status-safe)" }}
+                  type="button"
+                  onClick={handleConfirmStopProxyAfterCapture}
+                  className="px-3 py-2 rounded-lg border text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+                  style={{
+                    background: "var(--status-safe-bg)",
+                    borderColor: "var(--status-safe)",
+                    color: "var(--status-safe)",
+                  }}
                 >
-                  确认并自动关闭代理
+                  关闭代理（恢复直连）
                 </button>
               </div>
             </div>
+          </div>
+        )}
+        {/* Non-intrusive live proxy incremental toast & dismissible proxy / JP fetch error banners */}
+        {(proxyErrorBanner || jpFetchError || incrementalToast) && (
+          <div className="fixed bottom-4 right-4 z-[60] flex flex-col items-end gap-2 max-w-md pointer-events-none">
+            {jpFetchError && (
+              <div
+                role="alert"
+                className="pointer-events-auto rounded-xl border px-3.5 py-2.5 text-xs shadow-xl backdrop-blur-md flex items-start gap-2.5 anim-modal-pop"
+                style={{
+                  background: "var(--bg-panel)",
+                  borderColor: "var(--status-danger)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <AlertTriangle
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: "var(--status-danger)" }}
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div
+                    className="font-semibold"
+                    style={{ color: "var(--status-danger)" }}
+                  >
+                    日服未来视拉取失败
+                  </div>
+                  <div
+                    className="leading-snug break-words"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {jpFetchError}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={masterLoading}
+                  onClick={handleSelectJpMode}
+                  className="px-2 py-0.5 rounded-md font-medium text-[11px] shrink-0 cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-control)",
+                    color: "var(--accent-cyan)",
+                  }}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setJpFetchError(null)}
+                  aria-label="关闭日服拉取错误提示"
+                  className="p-0.5 rounded-md hover:opacity-80 cursor-pointer shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {proxyErrorBanner && (
+              <div
+                role="alert"
+                className="pointer-events-auto rounded-xl border px-3.5 py-2.5 text-xs shadow-xl backdrop-blur-md flex items-start gap-2.5 anim-modal-pop"
+                style={{
+                  background: "var(--bg-panel)",
+                  borderColor: "var(--status-warn)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <AlertTriangle
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: "var(--status-warn)" }}
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div
+                    className="font-semibold"
+                    style={{ color: "var(--status-warn)" }}
+                  >
+                    抓包代理网络异常
+                  </div>
+                  <div
+                    className="leading-snug break-words"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {proxyErrorBanner}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setProxyErrorBanner(null)}
+                  aria-label="关闭代理错误提示"
+                  className="p-0.5 rounded-md hover:opacity-80 cursor-pointer shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {incrementalToast && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="pointer-events-auto rounded-xl border px-3 py-2 text-xs shadow-lg backdrop-blur-md flex items-center gap-2 anim-modal-pop"
+                style={{
+                  background: "var(--bg-panel)",
+                  borderColor: "var(--status-safe)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <CheckCircle2
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: "var(--status-safe)" }}
+                />
+                <span className="font-medium">{incrementalToast}</span>
+              </div>
+            )}
           </div>
         )}
       </div>

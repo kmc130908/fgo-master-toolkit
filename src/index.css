@@ -8,6 +8,8 @@
 
 :root,
 [data-theme="dark"] {
+  --ui-scale: 1;
+  --app-header-h: 54px;
   --bg-canvas: #070c18;
   --bg-header: rgba(11, 18, 34, 0.94);
   --bg-panel: rgba(15, 24, 44, 0.92);
@@ -107,14 +109,43 @@
   --scrollbar-hover: rgba(45, 76, 128, 0.42);
 }
 
+[data-ui-scale="100"] {
+  font-size: 100%;
+  --ui-scale: 1;
+  --app-header-h: 54px;
+}
+
+[data-ui-scale="110"] {
+  font-size: 110%;
+  --ui-scale: 1.1;
+  --app-header-h: 58px;
+}
+
+[data-ui-scale="120"] {
+  font-size: 120%;
+  --ui-scale: 1.2;
+  --app-header-h: 62px;
+}
+
 @layer base {
+  html {
+    font-size: 100%;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
   html,
   body {
     font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-variant-numeric: tabular-nums;
+    line-height: 1.45;
     margin: 0;
+  }
+
+  body {
+    font-size: 0.875rem;
   }
 
   ::-webkit-scrollbar {

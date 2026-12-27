@@ -16,10 +16,23 @@ export type DragPayload =
       face: string;
     }
   | {
+      kind: "servant-from-pool";
+      svtId: number;
+      name: string;
+      face: string;
+    }
+  | {
       kind: "team-slot";
       fromPos: number;
       label: string;
       face?: string;
+    }
+  | {
+      kind: "team-servant";
+      fromPos: number;
+      svtId: number;
+      name: string;
+      face: string;
     }
   | {
       kind: "team-ce";
@@ -31,7 +44,7 @@ export type DragPayload =
     };
 
 export interface DropTargetInfo {
-  kind: "team-slot" | "team-ce";
+  kind: "team-slot" | "team-ce" | "team-servant";
   pos: number;
   which?: "ce1" | "ce2";
   isSupport: boolean;
@@ -44,7 +57,9 @@ export interface DragDropHandlers {
     targetPos: number,
     targetWhich: "ce1" | "ce2"
   ) => void;
+  onDropServantToTeam?: (svtId: number, targetPos: number) => void;
   onSwapTeamSlots?: (fromPos: number, toPos: number) => void;
+  onSwapTeamServant?: (fromPos: number, toPos: number) => void;
   onSwapTeamCe?: (
     fromPos: number,
     fromWhich: "ce1" | "ce2",
@@ -75,6 +90,69 @@ function detectDropTarget(
   payload: DragPayload
 ): DropTargetInfo | null {
   const els = document.elementsFromPoint(clientX, clientY);
+
+  if (payload.kind === "team-servant") {
+    let fallbackSlot: DropTargetInfo | null = null;
+    for (const el of els) {
+      const htmlEl = el as HTMLElement;
+      const dropKind = htmlEl.dataset?.dropKind;
+      if (!dropKind) continue;
+      if (dropKind === "team-servant") {
+        const pos = Number(htmlEl.dataset.dropPos);
+        if (Number.isNaN(pos)) continue;
+        return {
+          kind: "team-servant",
+          pos,
+          isSupport: htmlEl.dataset.dropSupport === "true",
+          forbidden: false,
+        };
+      }
+      if (!fallbackSlot && dropKind === "team-slot") {
+        const pos = Number(htmlEl.dataset.dropPos);
+        if (!Number.isNaN(pos)) {
+          fallbackSlot = {
+            kind: "team-servant",
+            pos,
+            isSupport: htmlEl.dataset.dropSupport === "true",
+            forbidden: false,
+          };
+        }
+      }
+    }
+    return fallbackSlot;
+  }
+
+  if (payload.kind === "servant-from-pool") {
+    let fallbackSlot: DropTargetInfo | null = null;
+    for (const el of els) {
+      const htmlEl = el as HTMLElement;
+      const dropKind = htmlEl.dataset?.dropKind;
+      if (!dropKind) continue;
+      if (dropKind === "team-servant") {
+        const pos = Number(htmlEl.dataset.dropPos);
+        if (Number.isNaN(pos)) continue;
+        return {
+          kind: "team-servant",
+          pos,
+          isSupport: htmlEl.dataset.dropSupport === "true",
+          forbidden: false,
+        };
+      }
+      if (!fallbackSlot && dropKind === "team-slot") {
+        const pos = Number(htmlEl.dataset.dropPos);
+        if (!Number.isNaN(pos)) {
+          fallbackSlot = {
+            kind: "team-slot",
+            pos,
+            isSupport: htmlEl.dataset.dropSupport === "true",
+            forbidden: false,
+          };
+        }
+      }
+    }
+    return fallbackSlot;
+  }
+
   for (const el of els) {
     const htmlEl = el as HTMLElement;
     const dropKind = htmlEl.dataset?.dropKind;
@@ -156,6 +234,7 @@ export const AppDragProvider: React.FC<{ children: React.ReactNode }> = ({
         const dy = e.clientY - p.startY;
         if (Math.hypot(dx, dy) < 6) return;
         p.active = true;
+        window.getSelection?.()?.removeAllRanges();
         setActiveDrag(p.payload);
       }
       setCursor({ x: e.clientX, y: e.clientY });
@@ -181,11 +260,28 @@ export const AppDragProvider: React.FC<{ children: React.ReactNode }> = ({
               target.which
             );
           } else if (
+            p.payload.kind === "servant-from-pool" &&
+            (target.kind === "team-servant" || target.kind === "team-slot")
+          ) {
+            handlersRef.current.onDropServantToTeam?.(
+              p.payload.svtId,
+              target.pos
+            );
+          } else if (
             p.payload.kind === "team-slot" &&
             target.kind === "team-slot" &&
             p.payload.fromPos !== target.pos
           ) {
             handlersRef.current.onSwapTeamSlots?.(p.payload.fromPos, target.pos);
+          } else if (
+            p.payload.kind === "team-servant" &&
+            target.kind === "team-servant" &&
+            p.payload.fromPos !== target.pos
+          ) {
+            handlersRef.current.onSwapTeamServant?.(
+              p.payload.fromPos,
+              target.pos
+            );
           } else if (
             p.payload.kind === "team-ce" &&
             target.kind === "team-ce" &&
@@ -243,6 +339,10 @@ export const AppDragProvider: React.FC<{ children: React.ReactNode }> = ({
             background: "var(--bg-panel-solid)",
             borderColor: hoverTarget?.forbidden
               ? "var(--status-danger)"
+              : hoverTarget?.isSupport &&
+                (activeDrag.kind === "servant-from-pool" ||
+                  activeDrag.kind === "team-servant")
+              ? "var(--accent-cyan-border)"
               : "var(--accent-gold-border)",
             color: "var(--text-primary)",
           }}
@@ -256,9 +356,15 @@ export const AppDragProvider: React.FC<{ children: React.ReactNode }> = ({
             />
           )}
           <div className="flex flex-col">
-            <span className="max-w-[160px] truncate">
+            <span className="max-w-[180px] truncate">
               {activeDrag.kind === "team-slot"
-                ? `换位：${activeDrag.label}`
+                ? `整槽换位：${activeDrag.label}`
+                : activeDrag.kind === "team-servant"
+                ? `仅换从者：${activeDrag.name}`
+                : activeDrag.kind === "servant-from-pool"
+                ? hoverTarget?.isSupport
+                  ? `设为助战：${activeDrag.name}`
+                  : `放入编队：${activeDrag.name}`
                 : activeDrag.name}
             </span>
             {hoverTarget?.forbidden && (

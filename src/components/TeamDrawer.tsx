@@ -29,12 +29,14 @@ import {
 } from "../types";
 import {
   applyCeSelectionToSlots,
+  applyServantDropToSlots,
   evaluateTeamBond,
   formatPercent,
   getClassDisplayLabel,
   normalizeServantId,
   normalizeTeamOwnCesToInventory,
   reconcileOwnSlotsAfterSupportChange,
+  swapTeamServantsOnly,
 } from "../utils/bondCalc";
 import { CePickerModal } from "./CePickerModal";
 import { QuestPickerModal } from "./QuestPickerModal";
@@ -175,7 +177,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     if (!cePicker) return map;
     for (const s of slots) {
       if (s.isSupport) continue;
-      const lbl = s.position < 3 ? `前${s.position + 1}` : `后${s.position + 1}`;
+      const lbl = `${s.position + 1}号位`;
       if (s.ceId && !(s.position === cePicker.pos && cePicker.which === "ce1")) {
         const arr = map.get(s.ceId) ?? [];
         arr.push(lbl);
@@ -219,6 +221,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         );
         onChangeSlots(next);
       },
+      onDropServantToTeam: (svtId, targetPos) => {
+        const next = applyServantDropToSlots(slots, svtId, targetPos);
+        onChangeSlots(next);
+      },
       onSwapTeamSlots: (fromPos, toPos) => {
         const next = [...slots];
         const a = next[fromPos];
@@ -226,6 +232,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         if (!a || !b) return;
         next[fromPos] = { ...b, position: fromPos };
         next[toPos] = { ...a, position: toPos };
+        onChangeSlots(next);
+      },
+      onSwapTeamServant: (fromPos, toPos) => {
+        const next = swapTeamServantsOnly(slots, fromPos, toPos);
         onChangeSlots(next);
       },
       onSwapTeamCe: (fromPos, fromWhich, toPos, toWhich) => {
@@ -317,9 +327,29 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
       }
       return s;
     });
-    // Reconcile own-slot CEs cleanly when support slot changes:
-    // keep existing occupied own servants' CEs first, never let empty former-support slot evict real CEs (R04)
+    // Reconcile own-slot CEs and duplicate own servants cleanly when support slot changes:
+    // keep existing occupied own servants' CEs first, never let empty former-support slot evict real CEs (R04),
+    // and clear duplicate svtId on a former-support slot if it duplicates an existing own servant.
     if (patch.isSupport !== undefined) {
+      const prevSupportPos = new Set(
+        slots.filter((s) => s.isSupport).map((s) => s.position)
+      );
+      const existingOwnSvts = new Set<number>();
+      for (const s of next) {
+        if (!s.isSupport && !prevSupportPos.has(s.position)) {
+          const nid = normalizeServantId(s.svtId);
+          if (nid) existingOwnSvts.add(nid);
+        }
+      }
+      next = next.map((s) => {
+        if (!s.isSupport && prevSupportPos.has(s.position)) {
+          const nid = normalizeServantId(s.svtId);
+          if (nid && existingOwnSvts.has(nid)) {
+            return { ...s, svtId: null };
+          }
+        }
+        return s;
+      });
       next = reconcileOwnSlotsAfterSupportChange(
         slots,
         next,
@@ -367,7 +397,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     ceId: number | null,
     ceMlb: boolean | null | undefined,
     isSupport: boolean,
-    placeholder: string
+    placeholder: string,
+    compact = false
   ) => {
     const ce = ceId ? ceMap.get(ceId) : undefined;
     const isDropTarget =
@@ -395,6 +426,229 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             Math.abs(ce.supportBonus - ce.baseSupportBonus) > 1e-6))
     );
 
+    const mlbBtnStyle = !effectiveMlb
+      ? {
+          background: "var(--status-warn-bg)",
+          borderColor: "var(--status-warn)",
+          color: "var(--status-warn)",
+        }
+      : isSimulatedMlb
+      ? {
+          background: "var(--status-np-bg)",
+          borderColor: "var(--status-np)",
+          color: "var(--status-np)",
+        }
+      : isAssumedMlb
+      ? {
+          background: "var(--bg-card)",
+          borderColor: "var(--border-strong)",
+          color: "var(--text-muted)",
+        }
+      : {
+          background: "var(--accent-gold-bg)",
+          borderColor: "var(--accent-gold-border)",
+          color: "var(--accent-gold)",
+        };
+
+    const mlbBtnTitle = isSimulatedMlb
+      ? "超出仓库满破库存，当前按假设满破模拟计算；点击可切回未满破"
+      : isAssumedMlb
+      ? "旧方案未记录突破状态，默认按满破计算；点击切换满破/未满破"
+      : "点击切换此礼装为满破或未满破";
+
+    const tooltipText = ce
+      ? `${ce.name} (${isGrandFreeCe ? "0C · 冠位第2礼装免Cost" : `C${ce.cost}`})\n${ce.detail}\n${
+          isSupport
+            ? "（助战礼装：可点击更换或从礼装页拖入，不可与自有从者礼装互换）"
+            : "（点击更换｜按住可拖到其他自有从者互换礼装｜点右侧 × 单独卸下）"
+        }`
+      : `${placeholder}（点击选择或从礼装页直接拖入）`;
+
+    const handleCePointerDown = (e: React.PointerEvent) => {
+      e.stopPropagation();
+      if ((e.target as HTMLElement).closest("button")) return;
+      if (!canDragCeOut || !ce) return;
+      beginPointerDrag(
+        {
+          kind: "team-ce",
+          fromPos: pos,
+          fromWhich: which,
+          ceId: ce.id,
+          name: ce.name,
+          face: resolveFgoImageUrl(ce.face),
+        },
+        e
+      );
+    };
+
+    const cellSurfaceStyle: React.CSSProperties = {
+      background: isForbidden
+        ? "var(--status-danger-bg)"
+        : isAccepting
+        ? "var(--accent-gold-bg)"
+        : "var(--bg-control)",
+      borderColor: isForbidden
+        ? "var(--status-danger)"
+        : isAccepting
+        ? "var(--accent-gold-border)"
+        : "var(--border-subtle)",
+      borderStyle: isDropTarget ? "dashed" : "solid",
+    };
+
+    if (compact) {
+      return (
+        <div
+          role="button"
+          tabIndex={0}
+          data-drop-kind="team-ce"
+          data-drop-pos={pos}
+          data-drop-which={which}
+          data-drop-support={String(isSupport)}
+          onClick={() => setCePicker({ pos, which })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setCePicker({ pos, which });
+            }
+          }}
+          onPointerDown={handleCePointerDown}
+          title={tooltipText}
+          className={`relative min-w-0 w-full rounded-lg p-1 flex flex-col justify-center gap-0.5 text-left transition-colors duration-150 border ${
+            canDragCeOut ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+          }`}
+          style={cellSurfaceStyle}
+        >
+          {ce ? (
+            <>
+              <div className="flex items-center gap-1 min-w-0 pr-3.5">
+                <div className="relative w-6 h-6 shrink-0">
+                  <img
+                    src={resolveFgoImageUrl(ce.face)}
+                    alt={ce.name}
+                    draggable={false}
+                    className="w-6 h-6 rounded border object-cover"
+                    style={{ borderColor: "var(--rarity-5)" }}
+                  />
+                  {isGrandFreeCe && (
+                    <span className="absolute -bottom-0.5 -right-0.5 px-0.5 rounded bg-emerald-950/95 border border-emerald-400/70 text-[0.5625rem] font-bold leading-none text-emerald-200">
+                      0C
+                    </span>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className="text-[0.6875rem] font-medium truncate leading-tight"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {ce.name}
+                  </div>
+                  <div
+                    className="text-[0.625rem] truncate leading-tight"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {ceEval?.effectiveBonusText ? (
+                      <span
+                        className="font-semibold"
+                        style={{ color: "var(--status-bond)" }}
+                      >
+                        {ceEval.effectiveBonusText}
+                      </span>
+                    ) : ceEval?.inactiveReason ? (
+                      <span
+                        className="font-medium"
+                        style={{ color: "var(--status-danger)" }}
+                      >
+                        {ceEval.inactiveReason}
+                      </span>
+                    ) : isGrandFreeCe ? (
+                      <span style={{ color: "var(--status-safe)" }}>0C免</span>
+                    ) : isSupport ? (
+                      <span>助战</span>
+                    ) : (
+                      <span>C{ce.cost}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              {hasMlbDiff && !isDuplicateIgnored && (
+                <div className="flex items-center justify-between gap-1 text-[0.625rem] leading-none pt-0.5">
+                  <span
+                    className="truncate"
+                    style={{
+                      color: isGrandFreeCe
+                        ? "var(--status-safe)"
+                        : "var(--text-muted)",
+                    }}
+                  >
+                    {isGrandFreeCe ? "0C" : isSupport ? "助战" : `C${ce.cost}`}
+                  </span>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const nextMlb = !effectiveMlb;
+                      if (which === "ce1") updateSlot(pos, { ceMlb: nextMlb });
+                      else updateSlot(pos, { secondCeMlb: nextMlb });
+                    }}
+                    title={mlbBtnTitle}
+                    className="shrink-0 whitespace-nowrap px-1 py-0.2 rounded border text-[0.625rem] font-semibold cursor-pointer"
+                    style={mlbBtnStyle}
+                  >
+                    {!effectiveMlb
+                      ? "未满"
+                      : isSimulatedMlb
+                      ? "模拟"
+                      : isAssumedMlb
+                      ? "默满"
+                      : "满破"}
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (which === "ce1")
+                    updateSlot(pos, { ceId: null, ceMlb: undefined });
+                  else
+                    updateSlot(pos, { secondCeId: null, secondCeMlb: undefined });
+                }}
+                title="单独卸下此礼装"
+                className="absolute top-0.5 right-0.5 p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer transition-colors"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </>
+          ) : (
+            <div
+              className="flex items-center justify-center gap-1 text-[10px] py-1 min-w-0"
+              style={{
+                color: isForbidden
+                  ? "var(--status-danger)"
+                  : isAccepting
+                  ? "var(--accent-gold)"
+                  : "var(--text-muted)",
+              }}
+            >
+              <ImagePlus className="w-3 h-3 shrink-0" />
+              <span className="truncate">
+                {isForbidden
+                  ? "不可互换"
+                  : isAccepting
+                  ? "松手装备"
+                  : which === "ce2"
+                  ? "礼装2(0C)"
+                  : "礼装1"}
+              </span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div
         role="button"
@@ -410,47 +664,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             setCePicker({ pos, which });
           }
         }}
-        onPointerDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          if (!canDragCeOut || !ce) return;
-          e.stopPropagation();
-          beginPointerDrag(
-            {
-              kind: "team-ce",
-              fromPos: pos,
-              fromWhich: which,
-              ceId: ce.id,
-              name: ce.name,
-              face: resolveFgoImageUrl(ce.face),
-            },
-            e
-          );
-        }}
-        title={
-          ce
-            ? `${ce.name} (${isGrandFreeCe ? "0C · 冠位第2礼装免Cost" : `C${ce.cost}`})\n${ce.detail}\n${
-                isSupport
-                  ? "（助战礼装：可点击更换或从礼装页拖入，不可与自有从者礼装互换）"
-                  : "（点击更换｜按住可拖到其他自有从者互换礼装｜点右侧 × 单独卸下）"
-              }`
-            : `${placeholder}（点击选择或从礼装页直接拖入）`
-        }
+        onPointerDown={handleCePointerDown}
+        title={tooltipText}
         className={`w-full rounded-lg px-1.5 py-1 flex items-center gap-1.5 text-left transition-colors duration-150 border ${
           canDragCeOut ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
         }`}
-        style={{
-          background: isForbidden
-            ? "var(--status-danger-bg)"
-            : isAccepting
-            ? "var(--accent-gold-bg)"
-            : "var(--bg-control)",
-          borderColor: isForbidden
-            ? "var(--status-danger)"
-            : isAccepting
-            ? "var(--accent-gold-border)"
-            : "var(--border-subtle)",
-          borderStyle: isDropTarget ? "dashed" : "solid",
-        }}
+        style={cellSurfaceStyle}
       >
         {ce ? (
           <>
@@ -463,13 +682,13 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             />
             <div className="min-w-0 flex-1">
               <div
-                className="text-[10px] font-medium truncate leading-tight"
+                className="text-[0.6875rem] font-medium truncate leading-tight"
                 style={{ color: "var(--text-primary)" }}
               >
                 {ce.name}
               </div>
               <div
-                className="text-[9px] leading-tight flex items-center gap-1 min-w-0"
+                className="text-[0.6875rem] leading-tight flex items-center gap-1 min-w-0"
                 style={{ color: "var(--text-secondary)" }}
               >
                 <span className="truncate min-w-0">
@@ -504,39 +723,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       if (which === "ce1") updateSlot(pos, { ceMlb: nextMlb });
                       else updateSlot(pos, { secondCeMlb: nextMlb });
                     }}
-                    title={
-                      isSimulatedMlb
-                        ? "超出仓库满破库存，当前按假设满破模拟计算；点击可切回未满破"
-                        : isAssumedMlb
-                        ? "旧方案未记录突破状态，默认按满破计算；点击切换满破/未满破"
-                        : "点击切换此礼装为满破或未满破"
-                    }
-                    className="shrink-0 px-1 rounded border text-[8px] font-semibold cursor-pointer"
-                    style={
-                      !effectiveMlb
-                        ? {
-                            background: "var(--status-warn-bg)",
-                            borderColor: "var(--status-warn)",
-                            color: "var(--status-warn)",
-                          }
-                        : isSimulatedMlb
-                        ? {
-                            background: "var(--status-np-bg)",
-                            borderColor: "var(--status-np)",
-                            color: "var(--status-np)",
-                          }
-                        : isAssumedMlb
-                        ? {
-                            background: "var(--bg-card)",
-                            borderColor: "var(--border-strong)",
-                            color: "var(--text-muted)",
-                          }
-                        : {
-                            background: "var(--accent-gold-bg)",
-                            borderColor: "var(--accent-gold-border)",
-                            color: "var(--accent-gold)",
-                          }
-                    }
+                    title={mlbBtnTitle}
+                    className="shrink-0 whitespace-nowrap px-1 rounded border text-[0.625rem] font-semibold cursor-pointer"
+                    style={mlbBtnStyle}
                   >
                     {!effectiveMlb
                       ? "未满破"
@@ -595,7 +784,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         className={
           embedded
             ? "shrink-0 z-20 border-b backdrop-blur-md shadow-lg max-h-[56vh] overflow-y-auto"
-            : "sticky top-[54px] z-20 border-b backdrop-blur-md shadow-xl max-h-[56vh] overflow-y-auto"
+            : "sticky top-[var(--app-header-h)] z-20 border-b backdrop-blur-md shadow-xl max-h-[56vh] overflow-y-auto"
         }
         style={{
           background: "var(--bg-panel)",
@@ -897,8 +1086,44 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
               activeDrag?.kind === "team-slot" &&
               activeDrag.fromPos !== idx;
 
+            const isServantSwapHover =
+              activeDrag?.kind === "team-servant" &&
+              hoverTarget?.kind === "team-servant" &&
+              hoverTarget.pos === idx &&
+              activeDrag.fromPos !== idx;
+
+            const isServantPoolHover =
+              activeDrag?.kind === "servant-from-pool" &&
+              (hoverTarget?.kind === "team-servant" ||
+                hoverTarget?.kind === "team-slot") &&
+              hoverTarget.pos === idx;
+
+            const isServantRowHighlight =
+              isServantSwapHover || isServantPoolHover;
+
             const isBeingDragged =
               activeDrag?.kind === "team-slot" && activeDrag.fromPos === idx;
+
+            const isServantBeingDragged =
+              activeDrag?.kind === "team-servant" && activeDrag.fromPos === idx;
+
+            const startSlotDrag = (e: React.PointerEvent) => {
+              const el = e.target as HTMLElement;
+              if (el.closest("button, input, select")) return;
+              beginPointerDrag(
+                {
+                  kind: "team-slot",
+                  fromPos: idx,
+                  label: svt
+                    ? `${idx + 1}号位 · ${svt.master.name}`
+                    : slot.isSupport
+                    ? `${idx + 1}号位 · 助战位`
+                    : `${idx + 1}号位`,
+                  face: svt ? resolveFgoImageUrl(svt.master.face) : undefined,
+                },
+                e
+              );
+            };
 
             return (
               <div
@@ -906,6 +1131,14 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 data-drop-kind="team-slot"
                 data-drop-pos={idx}
                 data-drop-support={String(slot.isSupport)}
+                onDragStart={(e) => e.preventDefault()}
+                onPointerDown={(e) => {
+                  const el = e.target as HTMLElement;
+                  if (el.closest("button, input, select")) return;
+                  if (el.closest("[data-drop-kind='team-ce']")) return;
+                  if (svt && el.closest("[data-drop-kind='team-servant']")) return;
+                  startSlotDrag(e);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setSlotMenu({ x: e.clientX, y: e.clientY, pos: idx });
@@ -920,6 +1153,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     : "var(--bg-card)",
                   borderColor: isSlotDropHover
                     ? "var(--accent-gold-border)"
+                    : isServantPoolHover
+                    ? slot.isSupport
+                      ? "var(--accent-cyan-border)"
+                      : "var(--accent-gold-border)"
                     : slot.isGrand
                     ? "var(--accent-gold-border)"
                     : slot.isSupport
@@ -930,50 +1167,31 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 }}
                 className="rounded-xl border p-2 flex flex-col gap-1.5 text-xs select-none transition-[border-color,background-color,opacity] duration-150"
               >
-                {/* Draggable Slot Header */}
+                {/* Layer C — Compact Single-Line Draggable Slot Header */}
                 <div
-                  onPointerDown={(e) => {
-                    if ((e.target as HTMLElement).closest("button")) return;
-                    beginPointerDrag(
-                      {
-                        kind: "team-slot",
-                        fromPos: idx,
-                        label: svt
-                          ? svt.master.name
-                          : slot.isSupport
-                          ? "助战位"
-                          : isFront
-                          ? `前排 ${idx + 1}`
-                          : `后排 ${idx + 1}`,
-                        face: svt ? resolveFgoImageUrl(svt.master.face) : undefined,
-                      },
-                      e
-                    );
-                  }}
-                  title="按住拖动可与任意槽位互换位置（助战位整体联动）"
-                  className="flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing"
+                  title="按住拖动整列槽位换位（含从者、礼装、冠位与助战身份）"
+                  className="flex items-center justify-between gap-1 flex-nowrap min-w-0 cursor-grab active:cursor-grabbing"
                 >
                   <span
-                    className="text-[10px] font-semibold flex items-center gap-1"
-                    style={{ color: "var(--text-secondary)" }}
+                    className="text-[0.75rem] font-bold flex items-center gap-0.5 whitespace-nowrap shrink-0 tabular-nums"
+                    style={{
+                      color: isFront
+                        ? "var(--text-primary)"
+                        : "var(--text-secondary)",
+                    }}
+                    title={
+                      isFront
+                        ? `前排 ${idx + 1} 号位（按住拖动整列换位）`
+                        : `后排 ${idx + 1} 号位（按住拖动整列换位）`
+                    }
                   >
-                    <GripHorizontal className="w-3 h-3 opacity-55" />
-                    {isFront ? `前${idx + 1}` : `后${idx + 1}`}
-                    {slot.isGrand && (
-                      <span
-                        className="inline-flex items-center gap-0.5 px-1 rounded"
-                        style={{
-                          background: "var(--accent-gold-bg)",
-                          color: "var(--accent-gold)",
-                        }}
-                      >
-                        <Crown className="w-2.5 h-2.5" />
-                        冠位
-                      </span>
-                    )}
+                    <GripHorizontal className="w-3 h-3 opacity-55 shrink-0" />
+                    {idx + 1}
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 shrink-0 flex-nowrap">
                     <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
                       onClick={() =>
                         updateSlot(idx, {
                           isGrand: !slot.isGrand,
@@ -983,8 +1201,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             : "none",
                         })
                       }
-                      title="切换冠位模式（2张自选礼装 + 专属10绊礼装）"
-                      className="p-0.5 rounded border"
+                      title="切换冠位模式（2张自选礼装并排 + 专属10绊礼装）"
+                      className={`inline-flex items-center gap-0.5 rounded border text-[0.625rem] leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        slot.isGrand ? "px-1.5 py-0.5 font-semibold" : "p-0.5"
+                      }`}
                       style={
                         slot.isGrand
                           ? {
@@ -999,19 +1219,23 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             }
                       }
                     >
-                      <Crown className="w-3 h-3" />
+                      <Crown className="w-3 h-3 shrink-0" />
+                      {slot.isGrand && <span>冠位</span>}
                     </button>
                     <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
                       onClick={() =>
                         updateSlot(idx, { isSupport: !slot.isSupport })
                       }
-                      className="px-1 py-0.5 rounded text-[9px] border"
+                      className="px-1 py-0.5 rounded text-[0.625rem] leading-none border whitespace-nowrap shrink-0 cursor-pointer"
                       style={
                         slot.isSupport
                           ? {
                               background: "var(--accent-cyan-bg)",
                               borderColor: "var(--accent-cyan-border)",
                               color: "var(--accent-cyan)",
+                              fontWeight: 600,
                             }
                           : {
                               background: "var(--bg-control)",
@@ -1025,6 +1249,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     {(slot.svtId || slot.ceId || slot.secondCeId) && (
                       <button
                         type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
                         onClick={() =>
                           updateSlot(idx, {
                             svtId: null,
@@ -1036,7 +1261,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           })
                         }
                         title="清空整槽（从者与礼装）"
-                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
+                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] transition-colors cursor-pointer shrink-0"
                         style={{ color: "var(--text-muted)" }}
                       >
                         <X className="w-3 h-3" />
@@ -1045,27 +1270,52 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   </div>
                 </div>
 
-                {/* Servant Area (also draggable to swap slots!) */}
+                {/* Layer A — Precision Servant Row (Swaps ONLY svtId; preserves CEs, isGrand & bonuses!) */}
                 <div
+                  data-drop-kind="team-servant"
+                  data-drop-pos={idx}
+                  data-drop-support={String(slot.isSupport)}
                   onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    if (!svt) return;
+                    e.stopPropagation();
                     beginPointerDrag(
                       {
-                        kind: "team-slot",
+                        kind: "team-servant",
                         fromPos: idx,
-                        label: svt
-                          ? svt.master.name
-                          : slot.isSupport
-                          ? "助战位"
-                          : isFront
-                          ? `前排 ${idx + 1}`
-                          : `后排 ${idx + 1}`,
-                        face: svt ? resolveFgoImageUrl(svt.master.face) : undefined,
+                        svtId: svt.master.id,
+                        name: svt.master.name,
+                        face: resolveFgoImageUrl(svt.master.face),
                       },
                       e
                     );
                   }}
-                  title="按住可拖动此从者换位"
-                  className="cursor-grab active:cursor-grabbing"
+                  title={
+                    svt
+                      ? "按住仅交换从者（保留两槽原有的礼装、冠位与加成设置）"
+                      : slot.isSupport
+                      ? "可将从者直接拖入助战位（允许与自有从者重复，支持双杀狐/双C呆等）"
+                      : "点下方从者或直接从列表拖入此位"
+                  }
+                  style={{
+                    background: isServantRowHighlight
+                      ? slot.isSupport
+                        ? "var(--accent-cyan-bg)"
+                        : "var(--accent-gold-bg)"
+                      : undefined,
+                    borderColor: isServantRowHighlight
+                      ? slot.isSupport
+                        ? "var(--accent-cyan-border)"
+                        : "var(--accent-gold-border)"
+                      : "transparent",
+                    borderStyle: isServantRowHighlight ? "dashed" : "solid",
+                    opacity: isServantBeingDragged ? 0.45 : 1,
+                  }}
+                  className={`rounded-lg border transition-[border-color,background-color,opacity] duration-150 ${
+                    svt
+                      ? "p-0.5 cursor-grab active:cursor-grabbing"
+                      : "cursor-grab active:cursor-grabbing"
+                  }`}
                 >
                   {svt ? (
                     <div className="flex items-center gap-1.5">
@@ -1074,49 +1324,72 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         alt={svt.master.name}
                         draggable={false}
                         className="w-8 h-8 rounded border object-cover shrink-0"
-                        style={{ borderColor: "var(--rarity-5)" }}
+                        style={{
+                          borderColor: slot.isSupport
+                            ? "var(--accent-cyan-border)"
+                            : "var(--rarity-5)",
+                        }}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1">
                           <div
-                            className="font-medium truncate text-[11px]"
+                            className="font-medium truncate text-[0.75rem]"
                             style={{ color: "var(--text-primary)" }}
                           >
                             {svt.master.name}
                           </div>
-                          {svt.bestOwned && (
+                          {slot.isSupport ? (
                             <span
-                              className="shrink-0 px-1 py-0 rounded text-[9px] font-bold leading-tight"
+                              className="shrink-0 px-1 py-0 rounded text-[0.625rem] font-bold leading-tight whitespace-nowrap"
                               style={{
-                                background:
-                                  svt.bestOwned.npLv >= 5
-                                    ? "var(--accent-gold-bg)"
-                                    : "var(--accent-cyan-bg)",
-                                color:
-                                  svt.bestOwned.npLv >= 5
-                                    ? "var(--accent-gold)"
-                                    : "var(--accent-cyan)",
+                                background: "var(--accent-cyan-bg)",
+                                color: "var(--accent-cyan)",
                               }}
                             >
-                              宝{svt.bestOwned.npLv}
+                              助战
                             </span>
+                          ) : (
+                            svt.bestOwned && (
+                              <span
+                                className="shrink-0 px-1 py-0 rounded text-[0.625rem] font-bold leading-tight whitespace-nowrap"
+                                style={{
+                                  background:
+                                    svt.bestOwned.npLv >= 5
+                                      ? "var(--accent-gold-bg)"
+                                      : "var(--accent-cyan-bg)",
+                                  color:
+                                    svt.bestOwned.npLv >= 5
+                                      ? "var(--accent-gold)"
+                                      : "var(--accent-cyan)",
+                                }}
+                              >
+                                宝{svt.bestOwned.npLv}
+                              </span>
+                            )
                           )}
                         </div>
                         <div
-                          className="text-[9px] truncate flex items-center gap-1"
+                          className="text-[0.6875rem] truncate flex items-center gap-1"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          <span>
-                            {getClassDisplayLabel(svt.master.className)} · C
-                            {svt.master.cost} · 绊{svt.bondRank}/{svt.bondCap}
-                          </span>
+                          {slot.isSupport ? (
+                            <span>
+                              {getClassDisplayLabel(svt.master.className)} · 0C
+                              不计自费
+                            </span>
+                          ) : (
+                            <span>
+                              {getClassDisplayLabel(svt.master.className)} · C
+                              {svt.master.cost} · 绊{svt.bondRank}/{svt.bondCap}
+                            </span>
+                          )}
                           {svt.master.npForms?.[0] && (
                             <span
                               style={{
                                 color: npCardStyle(svt.master.npForms[0].card)
                                   .text,
                               }}
-                              className="font-semibold"
+                              className="font-semibold shrink-0"
                             >
                               {npCardStyle(svt.master.npForms[0].card).short}
                               {npTargetShort(svt.master.npForms[0].targetType)}
@@ -1129,14 +1402,23 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
-                          updateSlot(idx, {
-                            svtId: null,
-                            personalBonus: 0,
-                            auraBonus: 0,
-                            grandBondCeMode: "none",
-                          });
+                          updateSlot(
+                            idx,
+                            slot.isSupport
+                              ? { svtId: null }
+                              : {
+                                  svtId: null,
+                                  personalBonus: 0,
+                                  auraBonus: 0,
+                                  grandBondCeMode: "none",
+                                }
+                          );
                         }}
-                        title="单独卸下此从者（保留礼装）"
+                        title={
+                          slot.isSupport
+                            ? "清空助战从者（保留助战礼装）"
+                            : "单独卸下此从者（保留礼装）"
+                        }
                         className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
                         style={{ color: "var(--text-muted)" }}
                       >
@@ -1177,36 +1459,54 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                   ) : (
                     <div
-                      className="h-8 rounded-lg border border-dashed flex items-center justify-center text-[10px]"
+                      className="h-8 rounded-lg border border-dashed flex items-center justify-center text-[10px] px-1 text-center"
                       style={{
-                        borderColor: "var(--border-subtle)",
-                        color: "var(--text-muted)",
+                        borderColor: isServantRowHighlight
+                          ? "transparent"
+                          : "var(--border-subtle)",
+                        color: isServantRowHighlight
+                          ? slot.isSupport
+                            ? "var(--accent-cyan)"
+                            : "var(--accent-gold)"
+                          : "var(--text-muted)",
                       }}
                     >
-                      {slot.isSupport ? "助战位（可拖换位）" : "点下方从者加入"}
+                      {isServantRowHighlight
+                        ? slot.isSupport
+                          ? "松手设为助战从者"
+                          : isServantSwapHover
+                          ? "松手仅交换从者"
+                          : "松手放入此位"
+                        : slot.isSupport
+                        ? "助战位（可拖入从者）"
+                        : "点下方或拖入从者"}
                     </div>
                   )}
                 </div>
 
-                {renderCeButton(
-                  idx,
-                  "ce1",
-                  slot.ceId,
-                  slot.ceMlb,
-                  slot.isSupport,
-                  "选择/拖入礼装 1"
-                )}
-
-                {slot.isGrand && (
-                  <div className="space-y-1 pt-0.5 border-t chaldea-divider">
-                    {renderCeButton(
-                      idx,
-                      "ce2",
-                      slot.secondCeId,
-                      slot.secondCeMlb,
-                      slot.isSupport,
-                      "冠位礼装 2 (0C)"
-                    )}
+                {/* Layer B — CE Cells (Grand renders CE1 + CE2 side-by-side in 1 compact row) */}
+                {slot.isGrand ? (
+                  <div className="space-y-1">
+                    <div className="grid grid-cols-2 gap-1.5 items-stretch">
+                      {renderCeButton(
+                        idx,
+                        "ce1",
+                        slot.ceId,
+                        slot.ceMlb,
+                        slot.isSupport,
+                        "礼装 1",
+                        true
+                      )}
+                      {renderCeButton(
+                        idx,
+                        "ce2",
+                        slot.secondCeId,
+                        slot.secondCeMlb,
+                        slot.isSupport,
+                        "冠位礼装 2 (0C)",
+                        true
+                      )}
+                    </div>
                     <div
                       className="rounded-lg p-1 space-y-1 border"
                       style={{
@@ -1214,9 +1514,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         borderColor: "var(--accent-gold-border)",
                       }}
                     >
-                      <div className="flex items-center justify-between text-[9px]">
+                      <div className="flex items-center justify-between text-[0.6875rem] gap-1">
                         <span
-                          className="truncate max-w-[95px] font-medium"
+                          className="truncate font-medium min-w-0"
                           style={{ color: "var(--accent-gold)" }}
                           title={
                             svt?.master.bondEquipDetail ||
@@ -1227,13 +1527,16 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             ? `绊礼装: ${svt.master.bondEquipName}`
                             : "专属10绊礼装(0C)"}
                         </span>
-                        {!canUseBondCe && (
-                          <span style={{ color: "var(--status-danger)" }}>
+                        {!slot.isSupport && !canUseBondCe && (
+                          <span
+                            className="shrink-0 whitespace-nowrap"
+                            style={{ color: "var(--status-danger)" }}
+                          >
                             未满10绊
                           </span>
                         )}
                       </div>
-                      <div className="grid grid-cols-3 gap-0.5 text-[9px]">
+                      <div className="grid grid-cols-3 gap-0.5 text-[0.625rem]">
                         {(
                           [
                             ["none", "不带"],
@@ -1243,10 +1546,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         ).map(([mode, lbl]) => (
                           <button
                             key={mode}
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
                             onClick={() =>
                               updateSlot(idx, { grandBondCeMode: mode })
                             }
-                            className="py-0.5 rounded border transition-colors duration-150"
+                            className="py-0.5 rounded border transition-colors duration-150 whitespace-nowrap cursor-pointer"
                             style={
                               slot.grandBondCeMode === mode
                                 ? mode === "np50"
@@ -1275,11 +1580,21 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       </div>
                     </div>
                   </div>
+                ) : (
+                  renderCeButton(
+                    idx,
+                    "ce1",
+                    slot.ceId,
+                    slot.ceMlb,
+                    slot.isSupport,
+                    "选择/拖入礼装 1",
+                    false
+                  )
                 )}
 
                 {!slot.isSupport && svt && (
                   <div className="pt-1 border-t chaldea-divider space-y-0.5">
-                    <div className="flex items-center justify-between text-[10px]">
+                    <div className="flex items-center justify-between text-[0.6875rem]">
                       <span
                         className="inline-flex items-center"
                         style={{ color: "var(--text-secondary)" }}
@@ -1299,7 +1614,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                               ),
                             })
                           }
-                          className="w-8 mx-0.5 rounded chaldea-input px-0.5 text-[9px] text-right"
+                          className="w-8 mx-0.5 rounded chaldea-input px-0.5 text-[0.6875rem] text-right"
                         />
                         %
                       </span>
@@ -1312,7 +1627,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                     {ev.eventAutoPersonalBonus > 0 && (
                       <div
-                        className="text-[9px] font-medium truncate"
+                        className="text-[0.6875rem] font-medium truncate"
                         style={{ color: "var(--status-bond)" }}
                       >
                         活动自动 +{formatPercent(ev.eventAutoPersonalBonus)}
@@ -1320,7 +1635,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     )}
                     {ev.matchedTraitCeNames.length > 0 && (
                       <div
-                        className="text-[9px] truncate"
+                        className="text-[0.6875rem] truncate"
                         style={{ color: "var(--status-safe)" }}
                         title={ev.matchedTraitCeNames.join(" / ")}
                       >
@@ -1330,7 +1645,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     )}
                     {ev.conditionalStageHints.length > 0 && (
                       <div
-                        className="text-[9px] truncate font-medium"
+                        className="text-[0.6875rem] truncate font-medium"
                         style={{ color: "var(--status-warn)" }}
                         title={`该从者需切换至【${ev.conditionalStageHints.join(" / ")}】形态才可触发 +${formatPercent(ev.traitCeBonus)} 特性羁绊`}
                       >
@@ -1339,7 +1654,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     )}
                     {willOverflow && (
                       <div
-                        className="text-[9px] flex items-center gap-0.5 font-medium"
+                        className="text-[0.6875rem] flex items-center gap-0.5 font-medium"
                         style={{ color: "var(--status-warn)" }}
                       >
                         <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
@@ -1350,7 +1665,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 )}
                 {slot.isSupport && (
                   <div
-                    className="text-[9px]"
+                    className="text-[0.6875rem]"
                     style={{ color: "var(--accent-cyan)" }}
                   >
                     {idx < 3 ? "前排助战：全队+4%" : "后排助战"}
@@ -1792,11 +2107,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         isOpen={cePicker !== null}
         title={
           cePicker
-            ? `为 ${
-                cePicker.pos < 3
-                  ? `前排 ${cePicker.pos + 1}`
-                  : `后排 ${cePicker.pos + 1}`
-              } 选择${cePicker.which === "ce2" ? "冠位礼装 2" : "礼装"}`
+            ? `为 ${cePicker.pos + 1} 号位选择${
+                cePicker.which === "ce2" ? "冠位礼装 2" : "礼装"
+              }`
             : ""
         }
         selectedCeId={

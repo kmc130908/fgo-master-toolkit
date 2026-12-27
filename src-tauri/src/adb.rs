@@ -260,6 +260,11 @@ impl AdbProxyTracker {
         keys
     }
 
+    /// Unconditionally remove a serial from managed tracking (e.g. after explicit force-clear).
+    pub fn remove_serial(&self, serial: &str) -> bool {
+        self.managed.lock().unwrap().remove(serial).is_some()
+    }
+
     pub fn enable_proxy_with<G, S>(
         &self,
         serial: &str,
@@ -565,5 +570,19 @@ mod tests {
         assert!(w3.is_empty());
         assert!(tracker3.managed_serials().is_empty());
         assert_eq!(writes.borrow().len(), before_writes, "User-changed proxy must not be overwritten!");
+    }
+
+    #[test]
+    fn test_adb_tracker_remove_serial_handles_tracked_and_untracked() {
+        let tracker = AdbProxyTracker::from_entries(vec![ManagedAdbProxyEntry {
+            serial: "127.0.0.1:16384".into(),
+            original_proxy: None,
+            applied_proxy: "192.168.1.10:8888".into(),
+        }]);
+        assert!(!tracker.remove_serial("untracked-device"));
+        assert_eq!(tracker.managed_serials(), vec!["127.0.0.1:16384"]);
+        assert!(tracker.remove_serial("127.0.0.1:16384"));
+        assert!(tracker.managed_serials().is_empty());
+        assert!(!tracker.remove_serial("127.0.0.1:16384"));
     }
 }

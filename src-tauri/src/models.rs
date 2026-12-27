@@ -5,6 +5,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cn_status() -> String {
+    "cn".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MasterUserInfo {
@@ -205,6 +209,12 @@ pub struct ServantSkillDetail {
     pub detail: String,
     pub cool_down: Vec<u32>,
     pub scalings: Vec<SkillEffectScaling>,
+    #[serde(default = "default_cn_status")]
+    pub availability: String, // "cn" | "cn_upcoming" | "jp_only"
+    #[serde(default)]
+    pub cond_quest_id: u32,
+    #[serde(default)]
+    pub open_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +237,12 @@ pub struct ServantNpDetail {
     pub np_damage_values: Vec<u32>,
     pub special_oc_values: Vec<u32>,
     pub oc_scalings: Vec<SkillEffectScaling>,
+    #[serde(default = "default_cn_status")]
+    pub availability: String, // "cn" | "cn_upcoming" | "jp_only"
+    #[serde(default)]
+    pub cond_quest_id: u32,
+    #[serde(default)]
+    pub open_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +260,10 @@ pub struct CharaGraphEntry {
     pub stage: String,
     pub label: String,
     pub url: String,
+    #[serde(default = "default_cn_status")]
+    pub availability: String, // "cn" | "cn_upcoming" | "jp_only"
+    #[serde(default)]
+    pub open_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +357,30 @@ pub struct MasterServant {
     pub bond_equip_name: String,
     pub bond_equip_detail: String,
     pub bond_equip_face: String,
+    #[serde(default = "default_cn_status")]
+    pub server_status: String, // "cn" | "jp_only"
+    #[serde(default)]
+    pub has_upcoming_cn_content: bool,
+    #[serde(default)]
+    pub has_jp_upgrade: bool,
+    #[serde(default)]
+    pub upcoming_costume_open_at: Option<i64>,
+    #[serde(default)]
+    pub jp_traits: Vec<String>,
+    #[serde(default)]
+    pub jp_stage_traits: Vec<StageTraitVariant>,
+    #[serde(default)]
+    pub jp_buff_tags: Vec<BuffTag>,
+    #[serde(default)]
+    pub jp_np_forms: Vec<NpFormSummary>,
+    #[serde(default)]
+    pub jp_self_np_charge: u32,
+    #[serde(default)]
+    pub jp_conditional_self_np_charge: u32,
+    #[serde(default)]
+    pub jp_conditional_charge_hint: String,
+    #[serde(default)]
+    pub jp_skill_special_targets: Vec<NpSpecialTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +460,8 @@ pub struct MasterEquip {
     pub trigger_trait_groups: Vec<Vec<String>>,
     pub effect_tags: Vec<String>,
     pub initial_np: u32,
+    #[serde(default = "default_cn_status")]
+    pub server_status: String, // "cn" | "jp_only"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +537,12 @@ pub struct MasterData {
     #[serde(default)]
     pub event_bonuses: Vec<EventBondPreset>,
     pub trait_names: HashMap<String, String>,
+    #[serde(default)]
+    pub has_jp_data: bool,
+    #[serde(default)]
+    pub jp_servant_count: u32,
+    #[serde(default)]
+    pub jp_equip_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
