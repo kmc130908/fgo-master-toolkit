@@ -3,9 +3,11 @@ use anyhow::{anyhow, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -82,6 +84,61 @@ pub fn find_adb_path(custom_path: Option<&str>) -> Option<PathBuf> {
     None
 }
 
+fn is_local_port_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok()
+}
+
+/// Probe common local Android emulator ADB ports and `adb connect` when no online device is visible
+/// (fixes cases where an older adb daemon like LDPlayer's squats on port 5037 and doesn't auto-discover restarted MuMu).
+/// Stops after connecting the first primary alias in the MuMu/default group (16384/7555/5555) to avoid duplicate entries.
+fn auto_connect_local_emulators(adb: &Path) -> bool {
+    let primary_group: &[u16] = &[16384, 7555, 5555];
+    let other_ports: &[u16] = &[16416, 62001, 21503];
+    let mut connected_any = false;
+
+    for &port in primary_group {
+        if is_local_port_listening(port) {
+            let target = format!("127.0.0.1:{}", port);
+            if let Ok(out) = run_adb(adb, &["connect", &target]) {
+                let low = out.to_ascii_lowercase();
+                if low.contains("connected to") || low.contains("already connected") {
+                    connected_any = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for &port in other_ports {
+        if is_local_port_listening(port) {
+            let target = format!("127.0.0.1:{}", port);
+            if let Ok(out) = run_adb(adb, &["connect", &target]) {
+                let low = out.to_ascii_lowercase();
+                if low.contains("connected to") || low.contains("already connected") {
+                    connected_any = true;
+                }
+            }
+        }
+    }
+
+    connected_any
+}
+
+pub fn ensure_local_emulators_connected(custom_adb: Option<&str>) {
+    if let Some(adb) = find_adb_path(custom_adb) {
+        let raw = run_adb(&adb, &["devices", "-l"]).unwrap_or_default();
+        let has_online = raw.lines().skip(1).any(|line| {
+            let mut parts = line.trim().split_whitespace();
+            let _serial = parts.next();
+            parts.next() == Some("device")
+        });
+        if !has_online {
+            let _ = auto_connect_local_emulators(&adb);
+        }
+    }
+}
+
 pub fn discover_devices(custom_adb: Option<&str>) -> AdbDiscovery {
     let Some(adb) = find_adb_path(custom_adb) else {
         return AdbDiscovery {
@@ -90,7 +147,16 @@ pub fn discover_devices(custom_adb: Option<&str>) -> AdbDiscovery {
         };
     };
 
-    let raw = run_adb(&adb, &["devices", "-l"]).unwrap_or_default();
+    let mut raw = run_adb(&adb, &["devices", "-l"]).unwrap_or_default();
+    let has_online = raw.lines().skip(1).any(|line| {
+        let mut parts = line.trim().split_whitespace();
+        let _serial = parts.next();
+        parts.next() == Some("device")
+    });
+    if !has_online && auto_connect_local_emulators(&adb) {
+        raw = run_adb(&adb, &["devices", "-l"]).unwrap_or_default();
+    }
+
     let mut devices = Vec::new();
     for line in raw.lines().skip(1) {
         let line = line.trim();
@@ -373,6 +439,48 @@ impl AdbProxyTracker {
     }
 }
 
+/// Returns true when the ADB serial belongs to a local PC Android emulator
+/// (where `adb reverse tcp:<port> tcp:<port>` + `127.0.0.1:<port>` works reliably
+/// even when the host switches Wi-Fi networks or changes LAN IP).
+pub fn is_local_emulator_serial(serial: &str) -> bool {
+    let s = serial.trim();
+    s.starts_with("emulator-") || s.starts_with("127.0.0.1:") || s.starts_with("localhost:")
+}
+
+/// Forward device localhost:<port> -> host localhost:<port> via `adb reverse`.
+pub fn setup_adb_reverse(serial: &str, port: u16, custom_adb: Option<&str>) -> Result<()> {
+    let adb = find_adb_path(custom_adb).ok_or_else(|| anyhow!("未找到 adb.exe"))?;
+    let spec = format!("tcp:{}", port);
+    run_adb(&adb, &["-s", serial, "reverse", &spec, &spec])?;
+    Ok(())
+}
+
+/// Best-effort removal of `adb reverse tcp:<port>`.
+pub fn remove_adb_reverse(serial: &str, port: u16, custom_adb: Option<&str>) {
+    if let Some(adb) = find_adb_path(custom_adb) {
+        let spec = format!("tcp:{}", port);
+        let _ = run_adb(&adb, &["-s", serial, "reverse", "--remove", &spec]);
+    }
+}
+
+/// Check whether our CA cert (`<hash>.0`) is already present in the device's system cacerts
+/// (supports both Android 14/15 `/apex/com.android.conscrypt/cacerts` and legacy `/system/etc/security/cacerts`).
+pub fn is_system_cert_installed(
+    serial: &str,
+    cert_path: &Path,
+    custom_adb: Option<&str>,
+) -> Result<bool> {
+    let adb = find_adb_path(custom_adb).ok_or_else(|| anyhow!("未找到 adb.exe"))?;
+    let cert_pem = std::fs::read_to_string(cert_path)?;
+    let hash_name = android_cert_hash_name(&cert_pem)?;
+    let check_cmd = format!(
+        "if [ -f /apex/com.android.conscrypt/cacerts/{n} ] || [ -f /system/etc/security/cacerts/{n} ]; then echo YES; else echo NO; fi",
+        n = hash_name
+    );
+    let out = run_adb(&adb, &["-s", serial, "shell", &check_cmd])?;
+    Ok(out.trim().contains("YES"))
+}
+
 /// Compute Android/OpenSSL `-subject_hash_old` (MD5 of raw Subject DN DER, first 4 bytes LE hex).
 pub fn android_cert_hash_name(cert_pem: &str) -> Result<String> {
     let mut reader = std::io::BufReader::new(cert_pem.as_bytes());
@@ -584,5 +692,14 @@ mod tests {
         assert!(tracker.remove_serial("127.0.0.1:16384"));
         assert!(tracker.managed_serials().is_empty());
         assert!(!tracker.remove_serial("127.0.0.1:16384"));
+    }
+
+    #[test]
+    fn test_is_local_emulator_serial() {
+        assert!(is_local_emulator_serial("emulator-5554"));
+        assert!(is_local_emulator_serial("127.0.0.1:16384"));
+        assert!(is_local_emulator_serial("localhost:5555"));
+        assert!(!is_local_emulator_serial("192.168.1.88:5555"));
+        assert!(!is_local_emulator_serial("R58M123456A"));
     }
 }

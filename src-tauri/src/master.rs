@@ -94,14 +94,14 @@ struct CostumeOpenInfo {
 }
 
 fn cache_path(app_data_dir: &PathBuf) -> PathBuf {
-    app_data_dir.join("master_cn_v11.json")
+    app_data_dir.join("master_cn_v12.json")
 }
 
 pub fn save_master_json(app_data_dir: &PathBuf, data: &MasterData) -> Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
     let path = cache_path(app_data_dir);
     let tmp_path = app_data_dir.join(format!(
-        "master_cn_v11.{}.tmp",
+        "master_cn_v12.{}.tmp",
         std::process::id()
     ));
     let serialized = serde_json::to_string(data)?;
@@ -578,9 +578,34 @@ fn describe_func_scaling_label(func: &Value, trait_names: &HashMap<String, Strin
                         Some("指令卡性能提升".to_string())
                     }
                 }
-                "downDefencecommandall" | "downCommandall" | "downTolerance" => {
-                    Some("耐性下降".to_string())
+                "downDefencecommandall" => {
+                    let ck: Vec<String> = b
+                        .get("ckOpIndv")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| {
+                                    x.get("name")
+                                        .and_then(|n| n.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let has_b = ck.iter().any(|t| t == "cardBuster");
+                    let has_a = ck.iter().any(|t| t == "cardArts");
+                    let has_q = ck.iter().any(|t| t == "cardQuick");
+                    if has_b && !has_a && !has_q {
+                        Some("红卡耐性下降".to_string())
+                    } else if has_a && !has_b && !has_q {
+                        Some("蓝卡耐性下降".to_string())
+                    } else if has_q && !has_b && !has_a {
+                        Some("绿卡耐性下降".to_string())
+                    } else {
+                        Some("指令卡耐性下降".to_string())
+                    }
                 }
+                "downCommandall" | "downTolerance" => Some("耐性下降".to_string()),
                 "regainNp" => return Some(("每回合NP获得".to_string(), "np")),
                 "regainStar" => return Some(("每回合产星".to_string(), "int")),
                 "regainHp" => return Some(("每回合HP回复".to_string(), "int")),
@@ -1019,7 +1044,86 @@ fn extract_event_title_from_detail(detail: &str) -> Option<String> {
     }
 }
 
-fn extract_func_condition_text(func: &Value, trait_names: &HashMap<String, String>) -> String {
+#[derive(Default)]
+struct SelfFieldSources {
+    skill_fields: HashSet<String>,
+    np_fields: HashSet<String>,
+}
+
+impl SelfFieldSources {
+    fn provides_in(set: &HashSet<String>, field_trait: &str) -> bool {
+        if set.contains(field_trait) {
+            return true;
+        }
+        if field_trait == "fieldShoreOrImaginarySpace" {
+            return set.contains("fieldShore") || set.contains("fieldImaginarySpace");
+        }
+        false
+    }
+
+    fn format_field_condition(&self, field_trait: &str, compact_cn: &str) -> String {
+        let from_skill = Self::provides_in(&self.skill_fields, field_trait);
+        let from_np = Self::provides_in(&self.np_fields, field_trait);
+        match (from_skill, from_np) {
+            (true, true) => format!("{}(技能/宝具自带)", compact_cn),
+            (true, false) => format!("{}(技能自带)", compact_cn),
+            (false, true) => format!("{}(宝具自带)", compact_cn),
+            (false, false) => format!("需{}场地", compact_cn),
+        }
+    }
+}
+
+fn collect_granted_fields_from_functions(
+    functions: &[Value],
+    trait_id_map: &HashMap<u32, String>,
+    out: &mut HashSet<String>,
+) {
+    for func in functions {
+        let ftype = val_str(func.get("funcType"));
+        let is_field_func = ftype == "addFieldChangeToField";
+        let mut has_field_buff = is_field_func;
+        if let Some(buffs) = func.get("buffs").and_then(|v| v.as_array()) {
+            for b in buffs {
+                let btype = val_str(b.get("type"));
+                if is_field_func || btype == "fieldIndividuality" || btype == "toFieldChangeField" {
+                    has_field_buff = true;
+                    if let Some(vals) = b.get("vals").and_then(|v| v.as_array()) {
+                        for t in vals {
+                            let tn = val_str(t.get("name"));
+                            if !tn.is_empty() && tn != "unknown" && tn != "buffChangeField" {
+                                out.insert(tn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has_field_buff {
+            if let Some(svals) = func.get("svals").and_then(|v| v.as_array()) {
+                for sv in svals {
+                    for key in ["FieldIndividuality", "Value"] {
+                        if let Some(tid) = sv.get(key).and_then(|x| x.as_u64()) {
+                            if let Some(name) = trait_id_map.get(&(tid as u32)) {
+                                if !name.is_empty()
+                                    && name != "unknown"
+                                    && name != "buffChangeField"
+                                {
+                                    out.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_func_condition_text(
+    func: &Value,
+    trait_names: &HashMap<String, String>,
+    self_fields: &SelfFieldSources,
+) -> String {
     let mut labels: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -1045,6 +1149,24 @@ fn extract_func_condition_text(func: &Value, trait_names: &HashMap<String, Strin
         }
     }
 
+    if let Some(fqvals) = func.get("funcquestTvals").and_then(|v| v.as_array()) {
+        for t in fqvals {
+            let tn = val_str(t.get("name"));
+            if tn.is_empty() || tn == "unknown" {
+                continue;
+            }
+            let cn = trait_names
+                .get(&tn)
+                .cloned()
+                .unwrap_or_else(|| tn.clone());
+            let compact = cn.replace("场地:", "");
+            let formatted = self_fields.format_field_condition(&tn, &compact);
+            if seen.insert(formatted.clone()) {
+                labels.push(formatted);
+            }
+        }
+    }
+
     labels.join("·")
 }
 
@@ -1054,6 +1176,7 @@ fn parse_functions_into_buffs(
     skill_num: Option<u32>,
     skill_name: &str,
     trait_names: &HashMap<String, String>,
+    self_fields: &SelfFieldSources,
     out: &mut Vec<BuffTag>,
     seen: &mut HashSet<String>,
 ) -> f64 {
@@ -1064,7 +1187,7 @@ fn parse_functions_into_buffs(
         let target_raw = val_str(func.get("funcTargetType"));
         let target = map_target(&target_raw);
         let sval = extract_sval_value(func);
-        let cond_text = extract_func_condition_text(func, trait_names);
+        let cond_text = extract_func_condition_text(func, trait_names, self_fields);
 
         if func_type == "servantFriendshipUp" {
             let rate = func
@@ -1174,7 +1297,34 @@ fn parse_functions_into_buffs(
                     | "upDamageIndividuality"
                     | "upDamageIndividualityActiveonly" => Some(("special_atk", "特攻")),
                     "downDefence" => Some(("def_down", "降防")),
-                    "downCommandall" | "downTolerance" => Some(("card_res_down", "降耐性")),
+                    "downDefencecommandall" => {
+                        let ck_op: Vec<String> = b
+                            .get("ckOpIndv")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| {
+                                        x.get("name")
+                                            .and_then(|n| n.as_str())
+                                            .map(|s| s.to_string())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let has_b = ck_op.iter().any(|t| t == "cardBuster");
+                        let has_a = ck_op.iter().any(|t| t == "cardArts");
+                        let has_q = ck_op.iter().any(|t| t == "cardQuick");
+                        if has_b && !has_a && !has_q {
+                            Some(("card_res_down", "降红耐性"))
+                        } else if has_a && !has_b && !has_q {
+                            Some(("card_res_down", "降蓝耐性"))
+                        } else if has_q && !has_b && !has_a {
+                            Some(("card_res_down", "降绿耐性"))
+                        } else {
+                            Some(("card_res_down", "降耐性"))
+                        }
+                    }
+                    "downCommandall" => Some(("card_res_down", "降耐性")),
                     "upCommandall" => {
                         let has_b = ck_tvals.iter().any(|t| t == "cardBuster");
                         let has_a = ck_tvals.iter().any(|t| t == "cardArts");
@@ -2016,6 +2166,7 @@ fn compute_skill_summary(
     skills: &[&Value],
     trait_id_map: &HashMap<u32, String>,
     trait_names: &HashMap<String, String>,
+    self_fields: &SelfFieldSources,
 ) -> SkillSummaryResult {
     let mut latest_skills: HashMap<u32, &Value> = HashMap::new();
     for sk in skills {
@@ -2059,6 +2210,7 @@ fn compute_skill_summary(
                     Some(num),
                     &sname,
                     trait_names,
+                    self_fields,
                     &mut buff_tags,
                     &mut seen_buffs,
                 );
@@ -2719,9 +2871,6 @@ fn build_single_servant(
             .then(b.id.cmp(&a.id))
     });
 
-    let mut cn_skill_sum =
-        compute_skill_summary(&cn_open_raw_skills, ctx.trait_id_map, ctx.trait_names);
-
     // --- Noble Phantasms (CN-open, CN-upcoming, and JP-only additions) ---
     let (mut np_forms, mut np_details, np_has_upcoming) = parse_servant_nps_with_availability(
         raw,
@@ -2734,6 +2883,41 @@ fn build_single_servant(
     if np_has_upcoming {
         has_upcoming_cn_content = true;
     }
+
+    // Collect battlefield traits that this servant can grant themselves (via active skills or active NPs)
+    let mut cn_self_fields = SelfFieldSources::default();
+    for sk in &cn_open_raw_skills {
+        if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+            collect_granted_fields_from_functions(
+                fns,
+                ctx.trait_id_map,
+                &mut cn_self_fields.skill_fields,
+            );
+        }
+    }
+    if let Some(nps) = raw.get("noblePhantasms").and_then(|v| v.as_array()) {
+        let active_np_ids: HashSet<u32> = np_forms.iter().map(|f| f.id).collect();
+        for np in nps {
+            let np_id = val_u32(np.get("id"));
+            if !active_np_ids.is_empty() && !active_np_ids.contains(&np_id) {
+                continue;
+            }
+            if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
+                collect_granted_fields_from_functions(
+                    fns,
+                    ctx.trait_id_map,
+                    &mut cn_self_fields.np_fields,
+                );
+            }
+        }
+    }
+
+    let mut cn_skill_sum = compute_skill_summary(
+        &cn_open_raw_skills,
+        ctx.trait_id_map,
+        ctx.trait_names,
+        &cn_self_fields,
+    );
 
     let mut jp_extra_raw_nps: Vec<&Value> = Vec::new();
     if !is_jp_only_servant {
@@ -3018,6 +3202,7 @@ fn build_single_servant(
                     None,
                     &np_name,
                     ctx.trait_names,
+                    &cn_self_fields,
                     &mut cn_skill_sum.buff_tags,
                     &mut cn_skill_sum.seen_buffs,
                 );
@@ -3042,6 +3227,7 @@ fn build_single_servant(
                     None,
                     &pname,
                     ctx.trait_names,
+                    &cn_self_fields,
                     &mut cn_skill_sum.buff_tags,
                     &mut cn_skill_sum.seen_buffs,
                 );
@@ -3104,6 +3290,7 @@ fn build_single_servant(
                             None,
                             &bname,
                             ctx.trait_names,
+                            &cn_self_fields,
                             &mut cn_skill_sum.buff_tags,
                             &mut cn_skill_sum.seen_buffs,
                         );
@@ -3161,8 +3348,51 @@ fn build_single_servant(
             &costume_labels,
         );
 
-        let mut jp_skill_sum =
-            compute_skill_summary(&all_future_raw_skills, ctx.trait_id_map, ctx.trait_names);
+        // Best NP forms across CN (open + upcoming) + JP-only NPs
+        let mut j_np_forms = select_best_np_forms(&np_details);
+        for af in &alt_np_forms_extra {
+            if !j_np_forms.iter().any(|x| x.id == af.id) {
+                j_np_forms.push(af.clone());
+            }
+        }
+        let active_jp_np_ids: HashSet<u32> = j_np_forms.iter().map(|f| f.id).collect();
+
+        // Collect self-granted fields across all future skills & active JP NPs
+        let mut jp_self_fields = SelfFieldSources::default();
+        for sk in &all_future_raw_skills {
+            if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
+                collect_granted_fields_from_functions(
+                    fns,
+                    ctx.trait_id_map,
+                    &mut jp_self_fields.skill_fields,
+                );
+            }
+        }
+        for np in jp_extra_raw_nps.iter().copied().chain(
+            raw.get("noblePhantasms")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+        ) {
+            let np_id = val_u32(np.get("id"));
+            if !active_jp_np_ids.is_empty() && !active_jp_np_ids.contains(&np_id) {
+                continue;
+            }
+            if let Some(fns) = np.get("functions").and_then(|v| v.as_array()) {
+                collect_granted_fields_from_functions(
+                    fns,
+                    ctx.trait_id_map,
+                    &mut jp_self_fields.np_fields,
+                );
+            }
+        }
+
+        let mut jp_skill_sum = compute_skill_summary(
+            &all_future_raw_skills,
+            ctx.trait_id_map,
+            ctx.trait_names,
+            &jp_self_fields,
+        );
         if let Some(alt_np) = alt_total_np_bonus {
             if alt_np > jp_skill_sum.conditional_self_np_charge {
                 jp_skill_sum.conditional_self_np_charge = alt_np;
@@ -3172,14 +3402,6 @@ fn build_single_servant(
             }
         }
 
-        // Best NP forms across CN (open + upcoming) + JP-only NPs
-        let mut j_np_forms = select_best_np_forms(&np_details);
-        for af in &alt_np_forms_extra {
-            if !j_np_forms.iter().any(|x| x.id == af.id) {
-                j_np_forms.push(af.clone());
-            }
-        }
-        let active_jp_np_ids: HashSet<u32> = j_np_forms.iter().map(|f| f.id).collect();
         let mut seen_jp_np_raw: HashSet<u32> = HashSet::new();
         // Parse NP buffs from JP-only NPs first (preferring JP upgraded text) then CN NPs
         for np in jp_extra_raw_nps.iter().copied().chain(
@@ -3202,6 +3424,7 @@ fn build_single_servant(
                     None,
                     &np_name,
                     ctx.trait_names,
+                    &jp_self_fields,
                     &mut jp_skill_sum.buff_tags,
                     &mut jp_skill_sum.seen_buffs,
                 );
@@ -3217,6 +3440,7 @@ fn build_single_servant(
                         None,
                         &pname,
                         ctx.trait_names,
+                        &jp_self_fields,
                         &mut jp_skill_sum.buff_tags,
                         &mut jp_skill_sum.seen_buffs,
                     );
@@ -3234,6 +3458,7 @@ fn build_single_servant(
                             None,
                             &bname,
                             ctx.trait_names,
+                            &jp_self_fields,
                             &mut jp_skill_sum.buff_tags,
                             &mut jp_skill_sum.seen_buffs,
                         );
@@ -4094,7 +4319,7 @@ mod tests {
         );
 
         // 2. Inject JSON write failure by creating a directory at tmp JSON path
-        let blocking_tmp = tmp_dir.join(format!("master_cn_v11.{}.tmp", std::process::id()));
+        let blocking_tmp = tmp_dir.join(format!("master_cn_v12.{}.tmp", std::process::id()));
         std::fs::create_dir_all(&blocking_tmp).unwrap();
         let err = commit_master_update(&db, &tmp_dir, &mk_master("rev-2"), &[mk_detail(123456)]);
         assert!(err.is_err());
@@ -4543,6 +4768,133 @@ mod tests {
         assert!(!parsed.has_jp_data);
         assert_eq!(parsed.jp_servant_count, 0);
         assert_eq!(parsed.jp_equip_count, 0);
+    }
+
+    #[test]
+    fn test_field_conditional_buffs_and_card_res_down_parsing() {
+        let mut trait_names: HashMap<String, String> = HashMap::new();
+        trait_names.insert("fieldDarkness".to_string(), "黑暗".to_string());
+        trait_names.insert("fieldShore".to_string(), "场地:水边".to_string());
+        trait_names.insert("milleniumCastle".to_string(), "千年城".to_string());
+
+        let mut trait_id_map: HashMap<u32, String> = HashMap::new();
+        trait_id_map.insert(940001, "fieldShore".to_string());
+        trait_id_map.insert(940002, "milleniumCastle".to_string());
+
+        // 1. Phantom-like S3 (darkness field condition, cannot set field himself) + NP downTolerance (must NOT be card_res_down)
+        let phantom_skill_fns = vec![json!({
+            "funcType": "addState",
+            "funcTargetType": "ptAll",
+            "funcquestTvals": [{"id": 940003, "name": "fieldDarkness"}],
+            "buffs": [{"type": "upNpdamage"}],
+            "svals": [{"Value": 200}]
+        })];
+        let phantom_np_fns = vec![json!({
+            "funcType": "addState",
+            "funcTargetType": "enemyAll",
+            "buffs": [{"type": "downTolerance"}],
+            "svals": [{"Value": 500}]
+        })];
+        let empty_fields = SelfFieldSources::default();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        parse_functions_into_buffs(
+            &phantom_skill_fns,
+            "skill",
+            Some(3),
+            "赫色的死之面具 A+",
+            &trait_names,
+            &empty_fields,
+            &mut out,
+            &mut seen,
+        );
+        parse_functions_into_buffs(
+            &phantom_np_fns,
+            "np",
+            None,
+            "地狱之歌",
+            &trait_names,
+            &empty_fields,
+            &mut out,
+            &mut seen,
+        );
+        assert_eq!(out.len(), 1, "downTolerance must NOT be added as card_res_down");
+        assert_eq!(out[0].category, "np_dmg_up");
+        assert_eq!(out[0].condition_text, "需黑暗场地");
+
+        // 2. Saber Medb S2 (downDefencecommandall + cardArts -> 降蓝耐性)
+        let medb_fns = vec![json!({
+            "funcType": "addState",
+            "funcTargetType": "enemyAll",
+            "buffs": [{
+                "type": "downDefencecommandall",
+                "ckOpIndv": [{"name": "cardArts"}]
+            }],
+            "svals": [{"Value": 200}]
+        })];
+        let mut medb_out = Vec::new();
+        let mut medb_seen = HashSet::new();
+        parse_functions_into_buffs(
+            &medb_fns,
+            "skill",
+            Some(2),
+            "白色甜心淡香水 B",
+            &trait_names,
+            &empty_fields,
+            &mut medb_out,
+            &mut medb_seen,
+        );
+        assert_eq!(medb_out.len(), 1);
+        assert_eq!(medb_out[0].category, "card_res_down");
+        assert_eq!(medb_out[0].label, "降蓝耐性");
+        assert_eq!(medb_out[0].value_text, "20%");
+
+        // 3. Self-provided fields: skill grants fieldShore, NP grants milleniumCastle
+        let skill_grant_fns = vec![json!({
+            "funcType": "addState",
+            "buffs": [{"type": "fieldIndividuality", "vals": [{"name": "fieldShore"}]}],
+            "svals": [{"Value": 940001}]
+        })];
+        let np_grant_fns = vec![json!({
+            "funcType": "addFieldChangeToField",
+            "buffs": [{"type": "toFieldChangeField", "vals": [{"name": "milleniumCastle"}]}],
+            "svals": [{"FieldIndividuality": 940002}]
+        })];
+        let mut self_fields = SelfFieldSources::default();
+        collect_granted_fields_from_functions(&skill_grant_fns, &trait_id_map, &mut self_fields.skill_fields);
+        collect_granted_fields_from_functions(&np_grant_fns, &trait_id_map, &mut self_fields.np_fields);
+
+        let cond_fns = vec![
+            json!({
+                "funcType": "addState",
+                "funcTargetType": "ptAll",
+                "funcquestTvals": [{"name": "fieldShore"}],
+                "buffs": [{"type": "upAtk"}],
+                "svals": [{"Value": 200}]
+            }),
+            json!({
+                "funcType": "addState",
+                "funcTargetType": "ptAll",
+                "funcquestTvals": [{"name": "milleniumCastle"}],
+                "buffs": [{"type": "upNpdamage"}],
+                "svals": [{"Value": 300}]
+            }),
+        ];
+        let mut self_out = Vec::new();
+        let mut self_seen = HashSet::new();
+        parse_functions_into_buffs(
+            &cond_fns,
+            "skill",
+            Some(1),
+            "测试技能",
+            &trait_names,
+            &self_fields,
+            &mut self_out,
+            &mut self_seen,
+        );
+        assert_eq!(self_out.len(), 2);
+        assert_eq!(self_out[0].condition_text, "水边(技能自带)");
+        assert_eq!(self_out[1].condition_text, "千年城(宝具自带)");
     }
 
     #[tokio::test]

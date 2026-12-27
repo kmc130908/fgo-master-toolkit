@@ -432,19 +432,20 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         setProxyStatus(st);
       }
       const addr = `${st.lanIp}:${st.port}`;
-      await invoke<string>("adb_set_proxy", {
+      const setupDetail = await invoke<string>("adb_set_proxy", {
         serial: selectedSerial,
         proxyAddr: addr,
         customAdb: null,
       });
       const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
       setProxyStatus(updatedSt);
+      const detailSuffix = setupDetail ? `（${setupDetail}）` : "";
       setMessage({
         type: "ok",
         text:
           mode === "auto_stop"
-            ? `已连接 ${selectedSerial}，打开 FGO 登录同步完成后将自动关闭代理并恢复直连。`
-            : `已连接 ${selectedSerial}，登录同步完成后将保持代理开启，后续刷本自动实时增量同步。`,
+            ? `已连接 ${selectedSerial}${detailSuffix}，打开 FGO 登录同步完成后将自动关闭代理并恢复直连。`
+            : `已连接 ${selectedSerial}${detailSuffix}，登录同步完成后将保持代理开启，后续刷本自动实时增量同步。`,
       });
       handleRefreshAdb();
     } catch (e) {
@@ -620,7 +621,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         <div className="p-5 overflow-y-auto space-y-4 flex-1">
           {message && (
             <div
-              className="flex items-start gap-2 rounded-xl p-3 text-xs border"
+              className="flex items-start justify-between gap-2 rounded-xl p-3 text-xs border"
               style={
                 message.type === "ok"
                   ? {
@@ -635,12 +636,27 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     }
               }
             >
-              {message.type === "ok" ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              )}
-              <span className="break-all leading-relaxed">{message.text}</span>
+              <div className="flex items-start gap-2 min-w-0">
+                {message.type === "ok" ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span className="break-all leading-relaxed">{message.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMessage(null);
+                  if (message.type === "err") {
+                    invoke("dismiss_proxy_restore_warnings").catch(() => {});
+                  }
+                }}
+                title="关闭此提示"
+                className="p-0.5 rounded hover:bg-black/10 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -963,7 +979,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                    提示：在 FGO 游戏内「个人空间 → 返回标题界面」重新进入也可触发完整登录同步，无需重启游戏；关闭本软件时会自动撤销代理。
+                    提示：点击上方任意抓包模式时会自动检测并注入系统证书（重启模拟器后也会自动补装），本地模拟器优先走 adb reverse 本机隧道（切 Wi-Fi 不断线）；游戏内「个人空间 → 返回标题界面」即可触发完整同步，关闭本软件时自动撤销代理。
                   </p>
                 </div>
               </div>
@@ -1023,6 +1039,19 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                           <Download className="w-3.5 h-3.5" />
                           导出证书
                         </button>
+                        {selectedSerial && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleAdbInstallCert}
+                            title="手动重新向当前模拟器注入系统 CA 证书"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs disabled:opacity-50 cursor-pointer"
+                            style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            重装证书
+                          </button>
+                        )}
                       </div>
                     </div>
                     <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>

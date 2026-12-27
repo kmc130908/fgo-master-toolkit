@@ -8,6 +8,8 @@ import {
   Crown,
   Zap,
   Crosshair,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import {
   BuffTag,
@@ -56,6 +58,8 @@ interface ServantCardProps {
   inTeam: boolean;
   teamDrawerOpen: boolean;
   viewMode: "minimal" | "card" | "table";
+  isHidden?: boolean;
+  onToggleHide?: (svtId: number) => void;
   onAddToTeam: (svtId: number) => void;
   onOpenDetail: (svtId: number) => void;
 }
@@ -209,6 +213,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   inTeam,
   teamDrawerOpen,
   viewMode,
+  isHidden = false,
+  onToggleHide,
   onAddToTeam,
   onOpenDetail,
 }) => {
@@ -469,7 +475,12 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   : "自"}
                 {hasCond && (
                   <span style={{ color: "var(--status-warn)" }}>
-                    [限{b.conditionText}]
+                    [
+                    {(b.conditionText ?? "").startsWith("需") ||
+                    (b.conditionText ?? "").includes("自带")
+                      ? b.conditionText
+                      : `限${b.conditionText}`}
+                    ]
                   </span>
                 )}
                 ·{b.label}
@@ -582,35 +593,63 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             )}
           </div>
 
-          {/* Independent Team Add/Remove button (stops propagation so card click opens Detail) */}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAddToTeam(master.id);
-            }}
-            title={inTeam ? "移出当前配队" : "加入当前配队"}
-            className="absolute top-0.5 right-0.5 w-5 h-5 rounded-md flex items-center justify-center border transition-transform duration-150 hover:scale-110 cursor-pointer"
-            style={
-              inTeam
-                ? {
-                    background: "rgba(240, 194, 100, 0.95)",
-                    color: "#090f1d",
-                    borderColor: "rgba(255, 232, 160, 0.95)",
-                  }
-                : {
-                    background: "rgba(9, 16, 31, 0.82)",
-                    color: "#eef4fc",
-                    borderColor: "rgba(148, 179, 224, 0.45)",
-                  }
-            }
-          >
-            {inTeam ? (
-              <CheckCircle2 className="w-3.5 h-3.5" />
-            ) : (
-              <Plus className="w-3.5 h-3.5" />
+          {/* Independent Hide + Team Add/Remove buttons */}
+          <div className="absolute top-0.5 right-0.5 flex items-center gap-0.5">
+            {onToggleHide && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleHide(master.id);
+                }}
+                title={isHidden ? "取消屏蔽此从者" : "临时屏蔽此从者"}
+                className={`w-5 h-5 rounded-md flex items-center justify-center border transition-opacity duration-150 cursor-pointer ${
+                  isHidden
+                    ? "opacity-100"
+                    : "opacity-0 group-hover:opacity-100 focus:opacity-100"
+                }`}
+                style={{
+                  background: "rgba(9, 16, 31, 0.82)",
+                  color: isHidden ? "#f5d07a" : "#cbd5e1",
+                  borderColor: "rgba(148, 179, 224, 0.4)",
+                }}
+              >
+                {isHidden ? (
+                  <Eye className="w-3 h-3" />
+                ) : (
+                  <EyeOff className="w-3 h-3" />
+                )}
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAddToTeam(master.id);
+              }}
+              title={inTeam ? "移出当前配队" : "加入当前配队"}
+              className="w-5 h-5 rounded-md flex items-center justify-center border transition-transform duration-150 hover:scale-110 cursor-pointer"
+              style={
+                inTeam
+                  ? {
+                      background: "rgba(240, 194, 100, 0.95)",
+                      color: "#090f1d",
+                      borderColor: "rgba(255, 232, 160, 0.95)",
+                    }
+                  : {
+                      background: "rgba(9, 16, 31, 0.82)",
+                      color: "#eef4fc",
+                      borderColor: "rgba(148, 179, 224, 0.45)",
+                    }
+              }
+            >
+              {inTeam ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
 
           {/* NP Level Badge */}
           {npLv > 0 && (
@@ -944,35 +983,59 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         {showBuffTags && (
           <td className="py-2 px-2 max-w-xs">{renderBuffBadges(4)}</td>
         )}
-        <td className="py-2 px-2 text-right">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAddToTeam(master.id);
-            }}
-            className="px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
-            style={
-              inTeam
-                ? {
-                    background: "var(--accent-gold-bg)",
-                    color: "var(--accent-gold)",
-                    border: "1px solid var(--accent-gold-border)",
-                  }
-                : {
-                    background: "var(--bg-control)",
-                    color: "var(--text-primary)",
-                    border: "1px solid var(--border-subtle)",
-                  }
-            }
-          >
-            {inTeam ? (
-              <CheckCircle2 className="w-3.5 h-3.5" />
-            ) : (
-              <Plus className="w-3.5 h-3.5" />
+        <td className="py-2 px-2 text-right whitespace-nowrap">
+          <div className="inline-flex items-center gap-1">
+            {onToggleHide && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleHide(master.id);
+                }}
+                title={isHidden ? "取消屏蔽此从者" : "临时屏蔽此从者"}
+                className="p-1 rounded-lg border transition-colors duration-150 cursor-pointer hover:bg-[var(--bg-subtle)]"
+                style={{
+                  background: "var(--bg-control)",
+                  borderColor: "var(--border-subtle)",
+                  color: isHidden ? "var(--accent-gold)" : "var(--text-muted)",
+                }}
+              >
+                {isHidden ? (
+                  <Eye className="w-3.5 h-3.5" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                )}
+              </button>
             )}
-            {inTeam ? "已在队" : "入队"}
-          </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAddToTeam(master.id);
+              }}
+              className="px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
+              style={
+                inTeam
+                  ? {
+                      background: "var(--accent-gold-bg)",
+                      color: "var(--accent-gold)",
+                      border: "1px solid var(--accent-gold-border)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      color: "var(--text-primary)",
+                      border: "1px solid var(--border-subtle)",
+                    }
+              }
+            >
+              {inTeam ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
+              {inTeam ? "已在队" : "入队"}
+            </button>
+          </div>
         </td>
       </tr>
     );
@@ -1091,39 +1154,63 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onAddToTeam(master.id);
-              }}
-              className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition-opacity duration-150 hover:opacity-90 cursor-pointer"
-              style={
-                inTeam
-                  ? {
-                      background: "var(--accent-gold-bg)",
-                      color: "var(--accent-gold)",
-                      border: "1px solid var(--accent-gold-border)",
-                    }
-                  : teamDrawerOpen
-                  ? {
-                      background: "var(--accent-gold)",
-                      color: "var(--accent-gold-ink)",
-                    }
-                  : {
-                      background: "var(--bg-control)",
-                      color: "var(--text-secondary)",
-                      border: "1px solid var(--border-subtle)",
-                    }
-              }
-            >
-              {inTeam ? (
-                <CheckCircle2 className="w-3 h-3" />
-              ) : (
-                <Plus className="w-3 h-3" />
+            <div className="shrink-0 flex items-center gap-1">
+              {onToggleHide && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleHide(master.id);
+                  }}
+                  title={isHidden ? "取消屏蔽此从者" : "临时屏蔽（不参与列表展示，可随时恢复）"}
+                  className="p-0.5 rounded-md border transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: isHidden ? "var(--accent-gold)" : "var(--text-muted)",
+                  }}
+                >
+                  {isHidden ? (
+                    <Eye className="w-3 h-3" />
+                  ) : (
+                    <EyeOff className="w-3 h-3" />
+                  )}
+                </button>
               )}
-              {inTeam ? "在队" : "入队"}
-            </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddToTeam(master.id);
+                }}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+                style={
+                  inTeam
+                    ? {
+                        background: "var(--accent-gold-bg)",
+                        color: "var(--accent-gold)",
+                        border: "1px solid var(--accent-gold-border)",
+                      }
+                    : teamDrawerOpen
+                    ? {
+                        background: "var(--accent-gold)",
+                        color: "var(--accent-gold-ink)",
+                      }
+                    : {
+                        background: "var(--bg-control)",
+                        color: "var(--text-secondary)",
+                        border: "1px solid var(--border-subtle)",
+                      }
+                }
+              >
+                {inTeam ? (
+                  <CheckCircle2 className="w-3 h-3" />
+                ) : (
+                  <Plus className="w-3 h-3" />
+                )}
+                {inTeam ? "在队" : "入队"}
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-1 text-[11px]">
@@ -1248,16 +1335,14 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         </div>
       </div>
 
-      {/* NP Summary Strip (Card + Single/AOE/Support + Self Charge + NP Special Attack) */}
-      {npForms.length > 0 && (
-        <div className="pt-1 border-t chaldea-divider">
-          {renderNpPills(false)}
+      {/* Combined Single Row: Left NP/Charge/Special-Attack Pills (wraps up to 2 lines), Right 20% Trait CE Thumbnails */}
+      <div className="pt-1 border-t chaldea-divider flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          {npForms.length > 0 ? renderNpPills(false) : null}
         </div>
-      )}
-
-      {/* 20% Trait CE Strip */}
-      <div className="pt-1 border-t chaldea-divider">
-        {renderCeIcons("w-6 h-6")}
+        <div className="shrink-0 flex justify-end">
+          {renderCeIcons("w-6 h-6")}
+        </div>
       </div>
 
       {/* Buff Tags */}

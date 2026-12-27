@@ -1633,16 +1633,62 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         活动自动 +{formatPercent(ev.eventAutoPersonalBonus)}
                       </div>
                     )}
-                    {ev.matchedTraitCeNames.length > 0 && (
-                      <div
-                        className="text-[0.6875rem] truncate"
-                        style={{ color: "var(--status-safe)" }}
-                        title={ev.matchedTraitCeNames.join(" / ")}
-                      >
-                        <Sparkles className="w-2.5 h-2.5 inline mr-0.5" />
-                        特性 +{formatPercent(ev.traitCeBonus)}
-                      </div>
-                    )}
+                    <div className="flex items-center justify-between gap-1 text-[0.6875rem]">
+                      {ev.matchedTraitCeNames.length > 0 ? (
+                        <div
+                          className="truncate min-w-0"
+                          style={{ color: "var(--status-safe)" }}
+                          title={ev.matchedTraitCeNames.join(" / ")}
+                        >
+                          <Sparkles className="w-2.5 h-2.5 inline mr-0.5" />
+                          特性 +{formatPercent(ev.traitCeBonus)}
+                        </div>
+                      ) : (
+                        <span />
+                      )}
+                      {svt.bondCategory === "max15" ? (
+                        <span
+                          className="shrink-0 font-medium whitespace-nowrap"
+                          style={{ color: "var(--accent-gold)" }}
+                        >
+                          15绊满
+                        </span>
+                      ) : svt.bondCategory === "capped" ? (
+                        <span
+                          className="shrink-0 font-medium whitespace-nowrap"
+                          style={{ color: "var(--status-danger)" }}
+                        >
+                          已满上限
+                        </span>
+                      ) : (
+                        (() => {
+                          const slotSafeRuns =
+                            ev.bondPoints > 0
+                              ? Math.floor(svt.needCurrentCap / ev.bondPoints)
+                              : 0;
+                          const nearCap =
+                            willOverflow ||
+                            (ev.bondPoints > 0 && slotSafeRuns <= 3);
+                          return (
+                            <span
+                              className="shrink-0 tabular-nums whitespace-nowrap font-medium"
+                              style={{
+                                color: nearCap
+                                  ? "var(--status-warn)"
+                                  : "var(--text-secondary)",
+                              }}
+                              title={`距上限 ${svt.needCurrentCap.toLocaleString()}｜距下级 ${svt.needNextLv.toLocaleString()}${
+                                ev.bondPoints > 0
+                                  ? `｜按本队单次 +${ev.bondPoints.toLocaleString()} 可安全蹭 ${slotSafeRuns} 次`
+                                  : ""
+                              }`}
+                            >
+                              距满 {svt.needCurrentCap.toLocaleString()}
+                            </span>
+                          );
+                        })()
+                      )}
+                    </div>
                     {ev.conditionalStageHints.length > 0 && (
                       <div
                         className="text-[0.6875rem] truncate font-medium"

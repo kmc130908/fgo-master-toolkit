@@ -21,6 +21,10 @@ import {
   BookOpen,
   PanelLeftOpen,
   HardDrive,
+  ArrowUp,
+  ArrowDown,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import {
   AppSettings,
@@ -88,6 +92,70 @@ type ActivePage = "servants" | "codex" | "equips" | "stats";
 const TEAM_DRAFT_STORAGE_KEY = "fgo-team-draft-v1";
 const SERVER_MODE_STORAGE_KEY = "fgo-server-progress-mode";
 const PROXY_POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
+const HIDDEN_BOND_SVTS_KEY = "fgo-hidden-bond-svts";
+const BOND_SORT_STORAGE_KEY = "fgo-bond-sort-v1";
+
+type BondSortKey =
+  | "cap"
+  | "next"
+  | "ce_hits"
+  | "np_lv"
+  | "atk"
+  | "cost"
+  | "rank"
+  | "no";
+type SortDir = "asc" | "desc";
+
+const BOND_SORT_DEFAULT_DIR: Record<BondSortKey, SortDir> = {
+  cap: "asc",
+  next: "asc",
+  ce_hits: "desc",
+  np_lv: "desc",
+  atk: "desc",
+  cost: "asc",
+  rank: "desc",
+  no: "asc",
+};
+
+function loadInitialBondSort(): { key: BondSortKey; dir: SortDir } {
+  try {
+    const raw = localStorage.getItem(BOND_SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { key?: string; dir?: string };
+      const validKeys: BondSortKey[] = [
+        "cap",
+        "next",
+        "ce_hits",
+        "np_lv",
+        "atk",
+        "cost",
+        "rank",
+        "no",
+      ];
+      if (
+        parsed.key &&
+        validKeys.includes(parsed.key as BondSortKey) &&
+        (parsed.dir === "asc" || parsed.dir === "desc")
+      ) {
+        return { key: parsed.key as BondSortKey, dir: parsed.dir };
+      }
+    }
+  } catch {}
+  return { key: "cap", dir: "asc" };
+}
+
+function loadInitialHiddenSvts(): number[] {
+  try {
+    const raw = localStorage.getItem(HIDDEN_BOND_SVTS_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return arr.filter((x): x is number => typeof x === "number" && x > 0);
+      }
+    }
+  } catch {}
+  return [];
+}
 
 interface PersistedTeamDraft {
   slots: CustomTeamSlot[];
@@ -381,20 +449,17 @@ export default function App() {
   const [quickMode, setQuickMode] = useState<
     "all" | "safe" | "overflow" | "harvest"
   >("all");
-  const [sortBy, setSortBy] = useState<
-    | "cap_asc"
-    | "cap_desc"
-    | "next_asc"
-    | "ce_hits_desc"
-    | "np_lv_desc"
-    | "atk_desc"
-    | "cost_asc"
-    | "rank_desc"
-    | "no_asc"
-  >("cap_asc");
-  const [viewMode, setViewMode] = useState<"minimal" | "card" | "table">(
-    "minimal"
+  const [bondSort, setBondSort] = useState<{ key: BondSortKey; dir: SortDir }>(
+    () => loadInitialBondSort()
   );
+  const [viewMode, setViewMode] = useState<"minimal" | "card" | "table">(
+    "card"
+  );
+  const [hiddenSvtIds, setHiddenSvtIds] = useState<number[]>(() =>
+    loadInitialHiddenSvts()
+  );
+  const [showHiddenPopover, setShowHiddenPopover] = useState(false);
+  const [showHiddenInList, setShowHiddenInList] = useState(false);
 
   // Buff Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K) (Default Closed!)
   const [showBuffFilter, setShowBuffFilter] = useState(false);
@@ -414,6 +479,37 @@ export default function App() {
     "enemy_one",
   ]);
   const [includeConditionalBuffs, setIncludeConditionalBuffs] = useState(true);
+  const [excludeExternalFieldBuffs, setExcludeExternalFieldBuffs] =
+    useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BOND_SORT_STORAGE_KEY, JSON.stringify(bondSort));
+    } catch {}
+  }, [bondSort]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HIDDEN_BOND_SVTS_KEY, JSON.stringify(hiddenSvtIds));
+    } catch {}
+    if (hiddenSvtIds.length === 0) {
+      setShowHiddenPopover(false);
+      setShowHiddenInList(false);
+    }
+  }, [hiddenSvtIds]);
+
+  const hiddenSvtIdSet = useMemo(
+    () => new Set<number>(hiddenSvtIds),
+    [hiddenSvtIds]
+  );
+
+  const handleToggleHideServant = (svtId: number) => {
+    setHiddenSvtIds((prev) =>
+      prev.includes(svtId)
+        ? prev.filter((id) => id !== svtId)
+        : [...prev, svtId]
+    );
+  };
 
   // Apply theme attribute to root & sync to localStorage for zero-flash startup
   useEffect(() => {
@@ -984,6 +1080,7 @@ export default function App() {
     let capped = 0;
     let max15 = 0;
     for (const s of enrichedServants) {
+      if (!showHiddenInList && hiddenSvtIdSet.has(s.master.id)) continue;
       if (onlyOwned && account && !s.owned) continue;
       if (!includeStorage && s.inStorageOnly) continue;
       if (s.bondCategory === "active") active++;
@@ -1030,6 +1127,7 @@ export default function App() {
     }[] = [];
 
     for (const s of enrichedServants) {
+      if (!showHiddenInList && hiddenSvtIdSet.has(s.master.id)) continue;
       if (onlyOwned && account && !s.owned) continue;
       if (!includeStorage && s.inStorageOnly) continue;
 
@@ -1130,7 +1228,12 @@ export default function App() {
         (b) =>
           sourceSet.has(b.source) &&
           targetSet.has(b.target) &&
-          (includeConditionalBuffs || !b.conditionText)
+          (includeConditionalBuffs || !b.conditionText) &&
+          (!excludeExternalFieldBuffs ||
+            !(
+              b.conditionText?.includes("需") &&
+              b.conditionText?.includes("场地")
+            ))
       );
       if (lockedBuffCats.length > 0 || optionalBuffCats.length > 0) {
         const hasCats = new Set(eligibleBuffs.map((b) => b.category));
@@ -1197,71 +1300,84 @@ export default function App() {
     out.sort((a, b) => {
       const sa = a.servant;
       const sb = b.servant;
-      switch (sortBy) {
-        case "ce_hits_desc":
-          if (ceCountOwnedOnly && account) {
-            return (
-              b.active20Count - a.active20Count ||
-              b.selectedCeHitCount - a.selectedCeHitCount ||
-              sa.needCurrentCap - sb.needCurrentCap
-            );
-          }
+      const sign = bondSort.dir === "asc" ? 1 : -1;
+      switch (bondSort.key) {
+        case "ce_hits": {
+          const primary =
+            ceCountOwnedOnly && account
+              ? a.active20Count - b.active20Count ||
+                a.selectedCeHitCount - b.selectedCeHitCount
+              : a.selectedCeHitCount - b.selectedCeHitCount ||
+                a.active20Count - b.active20Count;
+          if (primary !== 0) return primary * sign;
+          return sa.needCurrentCap - sb.needCurrentCap;
+        }
+        case "np_lv": {
+          const primary =
+            (sa.bestOwned?.npLv ?? 0) - (sb.bestOwned?.npLv ?? 0);
+          if (primary !== 0) return primary * sign;
           return (
-            b.selectedCeHitCount - a.selectedCeHitCount ||
-            b.active20Count - a.active20Count ||
-            sa.needCurrentCap - sb.needCurrentCap
-          );
-        case "np_lv_desc":
-          return (
-            (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0) ||
             (sb.master.atkMax ?? 0) - (sa.master.atkMax ?? 0) ||
             sa.master.collectionNo - sb.master.collectionNo
           );
-        case "atk_desc":
-          return (
-            (sb.master.atkMax ?? 0) - (sa.master.atkMax ?? 0) ||
-            (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0)
-          );
-        case "cap_asc": {
-          const ga =
-            sa.bondCategory === "active"
-              ? 0
-              : sa.bondCategory === "capped"
-              ? 1
-              : 2;
-          const gb =
-            sb.bondCategory === "active"
-              ? 0
-              : sb.bondCategory === "capped"
-              ? 1
-              : 2;
-          if (ga !== gb) return ga - gb;
+        }
+        case "atk": {
+          const primary = (sa.master.atkMax ?? 0) - (sb.master.atkMax ?? 0);
+          if (primary !== 0) return primary * sign;
+          return (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0);
+        }
+        case "cap": {
+          if (bondSort.dir === "asc") {
+            const ga =
+              sa.bondCategory === "active"
+                ? 0
+                : sa.bondCategory === "capped"
+                ? 1
+                : 2;
+            const gb =
+              sb.bondCategory === "active"
+                ? 0
+                : sb.bondCategory === "capped"
+                ? 1
+                : 2;
+            if (ga !== gb) return ga - gb;
+          }
+          const primary = sa.needCurrentCap - sb.needCurrentCap;
+          if (primary !== 0) return primary * sign;
+          return sa.master.collectionNo - sb.master.collectionNo;
+        }
+        case "next": {
+          if (bondSort.dir === "asc") {
+            const ga = sa.bondCategory === "active" ? 0 : 1;
+            const gb = sb.bondCategory === "active" ? 0 : 1;
+            if (ga !== gb) return ga - gb;
+          }
+          const primary = sa.needNextLv - sb.needNextLv;
+          if (primary !== 0) return primary * sign;
+          return sa.master.collectionNo - sb.master.collectionNo;
+        }
+        case "cost": {
+          const primary = sa.master.cost - sb.master.cost;
+          if (primary !== 0) return primary * sign;
           return sa.needCurrentCap - sb.needCurrentCap;
         }
-        case "cap_desc":
-          return sb.needCurrentCap - sa.needCurrentCap;
-        case "next_asc": {
-          const ga = sa.bondCategory === "active" ? 0 : 1;
-          const gb = sb.bondCategory === "active" ? 0 : 1;
-          if (ga !== gb) return ga - gb;
-          return sa.needNextLv - sb.needNextLv;
-        }
-        case "cost_asc":
-          return (
-            sa.master.cost - sb.master.cost ||
-            sa.needCurrentCap - sb.needCurrentCap
-          );
-        case "rank_desc":
-          return sb.bondRank - sa.bondRank || sb.bondPoints - sa.bondPoints;
-        case "no_asc":
-        default:
+        case "rank": {
+          const primary =
+            sa.bondRank - sb.bondRank || sa.bondPoints - sb.bondPoints;
+          if (primary !== 0) return primary * sign;
           return sa.master.collectionNo - sb.master.collectionNo;
+        }
+        case "no":
+        default:
+          return (sa.master.collectionNo - sb.master.collectionNo) * sign;
       }
     });
 
     return out;
   }, [
     enrichedServants,
+    showHiddenInList,
+    hiddenSvtIdSet,
     onlyOwned,
     account,
     includeStorage,
@@ -1301,10 +1417,11 @@ export default function App() {
     allowedSources,
     allowedTargets,
     includeConditionalBuffs,
+    excludeExternalFieldBuffs,
     lockedBuffCats,
     optionalBuffCats,
     optionalBuffMin,
-    sortBy,
+    bondSort,
   ]);
 
   // Own-slot servants (support slot allows duplicates with own slots for double-support combos)
@@ -1744,7 +1861,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.0</span>
+                  <span>v0.8.1</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -2096,7 +2213,7 @@ export default function App() {
                 quickMode={quickMode}
                 onChangeQuickMode={(m) => {
                   setQuickMode(m);
-                  if (m === "harvest") setSortBy("next_asc");
+                  if (m === "harvest") setBondSort({ key: "next", dir: "asc" });
                 }}
                 traitBondCes={traitBondCes}
                 lockedCeIds={lockedCeIds}
@@ -2157,6 +2274,8 @@ export default function App() {
                 setAllowedTargets={setAllowedTargets}
                 includeConditionalBuffs={includeConditionalBuffs}
                 setIncludeConditionalBuffs={setIncludeConditionalBuffs}
+                excludeExternalFieldBuffs={excludeExternalFieldBuffs}
+                setExcludeExternalFieldBuffs={setExcludeExternalFieldBuffs}
                 openTraitSection={openTraitSection}
                 setOpenTraitSection={setOpenTraitSection}
                 traitMode={traitMode}
@@ -2204,6 +2323,126 @@ export default function App() {
                     位从者
                   </span>
 
+                  {hiddenSvtIds.length > 0 && (
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setShowHiddenPopover((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium cursor-pointer transition-colors"
+                        style={
+                          showHiddenInList
+                            ? {
+                                background: "var(--accent-cyan-bg)",
+                                borderColor: "var(--accent-cyan-border)",
+                                color: "var(--accent-cyan)",
+                              }
+                            : {
+                                background: "var(--accent-gold-bg)",
+                                borderColor: "var(--accent-gold-border)",
+                                color: "var(--accent-gold)",
+                              }
+                        }
+                        title="查看或恢复已临时屏蔽的从者"
+                      >
+                        <EyeOff className="w-3 h-3" />
+                        已屏蔽 {hiddenSvtIds.length} 人
+                      </button>
+
+                      {showHiddenPopover && (
+                        <div
+                          className="absolute left-0 top-full mt-1.5 z-30 w-72 rounded-xl border shadow-xl p-2.5 space-y-2"
+                          style={{
+                            background: "var(--bg-card)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 pb-1.5 border-b chaldea-divider">
+                            <span
+                              className="text-xs font-semibold"
+                              style={{ color: "var(--text-primary)" }}
+                            >
+                              已临时屏蔽 ({hiddenSvtIds.length})
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setShowHiddenInList((v) => !v)}
+                                className="px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                                style={
+                                  showHiddenInList
+                                    ? {
+                                        background: "var(--accent-cyan-bg)",
+                                        borderColor: "var(--accent-cyan-border)",
+                                        color: "var(--accent-cyan)",
+                                      }
+                                    : {
+                                        background: "var(--bg-control)",
+                                        borderColor: "var(--border-subtle)",
+                                        color: "var(--text-secondary)",
+                                      }
+                                }
+                              >
+                                {showHiddenInList ? "隐藏已屏蔽" : "列表中显示"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setHiddenSvtIds([])}
+                                className="px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer"
+                                style={{
+                                  background: "var(--status-safe-bg)",
+                                  borderColor: "var(--status-safe)",
+                                  color: "var(--status-safe)",
+                                }}
+                              >
+                                全部恢复
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowHiddenPopover(false)}
+                                className="p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-56 overflow-y-auto space-y-1">
+                            {hiddenSvtIds.map((id) => {
+                              const svt = servantMap.get(id);
+                              return (
+                                <div
+                                  key={id}
+                                  className="flex items-center justify-between gap-2 px-1.5 py-1 rounded-lg hover:bg-[var(--bg-subtle)]"
+                                >
+                                  <span
+                                    className="text-xs truncate"
+                                    style={{ color: "var(--text-primary)" }}
+                                  >
+                                    {svt?.master.name ?? `从者 #${id}`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleHideServant(id)}
+                                    className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                                    style={{
+                                      background: "var(--bg-control)",
+                                      borderColor: "var(--border-subtle)",
+                                      color: "var(--accent-gold)",
+                                    }}
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    恢复
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Active Filter Chips for quick 1-click removal */}
                   {activeChips.slice(0, 6).map((ch) => (
                     <span
@@ -2247,21 +2486,59 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <select
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-                    className="rounded-lg chaldea-input px-2 py-1 text-xs"
-                  >
-                    <option value="cap_asc">距上限剩余 ↑（先看快满）</option>
-                    <option value="cap_desc">距上限剩余 ↓（空间最大）</option>
-                    <option value="ce_hits_desc">命中礼装数 ↓（吃最多20%）</option>
-                    <option value="np_lv_desc">宝具等级 ↓（高宝打手优先）</option>
-                    <option value="atk_desc">满级 ATK ↓（输出白值优先）</option>
-                    <option value="next_asc">距下级剩余 ↑（收菜优先）</option>
-                    <option value="cost_asc">Cost 从低到高</option>
-                    <option value="rank_desc">羁绊等级从高到低</option>
-                    <option value="no_asc">图鉴编号</option>
-                  </select>
+                  <div className="inline-flex items-center rounded-lg border chaldea-divider overflow-hidden">
+                    <select
+                      value={bondSort.key}
+                      onChange={(e) => {
+                        const nextKey = e.target.value as BondSortKey;
+                        setBondSort({
+                          key: nextKey,
+                          dir: BOND_SORT_DEFAULT_DIR[nextKey],
+                        });
+                      }}
+                      className="chaldea-input border-0 rounded-none px-2 py-1 text-xs"
+                    >
+                      <option value="cap">距上限剩余</option>
+                      <option value="next">距下级剩余</option>
+                      <option value="ce_hits">命中 20% 礼装数</option>
+                      <option value="np_lv">宝具等级</option>
+                      <option value="atk">满级 ATK</option>
+                      <option value="rank">羁绊等级</option>
+                      <option value="cost">Cost 费用</option>
+                      <option value="no">图鉴编号</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBondSort((prev) => ({
+                          ...prev,
+                          dir: prev.dir === "asc" ? "desc" : "asc",
+                        }))
+                      }
+                      title={
+                        bondSort.dir === "asc"
+                          ? "当前升序（小→大），点击切换降序"
+                          : "当前降序（大→小），点击切换升序"
+                      }
+                      className="inline-flex items-center gap-0.5 px-2 py-1 text-xs font-medium border-l chaldea-divider cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors"
+                      style={{
+                        background: "var(--bg-control)",
+                        color: "var(--accent-gold)",
+                      }}
+                    >
+                      {bondSort.dir === "asc" ? (
+                        <>
+                          <ArrowUp className="w-3.5 h-3.5" />
+                          升序
+                        </>
+                      ) : (
+                        <>
+                          <ArrowDown className="w-3.5 h-3.5" />
+                          降序
+                        </>
+                      )}
+                    </button>
+                  </div>
 
                   {account && (
                     <button
@@ -2392,6 +2669,8 @@ export default function App() {
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="minimal"
                           serverMode={effectiveServerMode}
+                          isHidden={hiddenSvtIdSet.has(servant.master.id)}
+                          onToggleHide={handleToggleHideServant}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2432,6 +2711,8 @@ export default function App() {
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="card"
                           serverMode={effectiveServerMode}
+                          isHidden={hiddenSvtIdSet.has(servant.master.id)}
+                          onToggleHide={handleToggleHideServant}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2488,6 +2769,8 @@ export default function App() {
                               teamDrawerOpen={teamDrawerOpen}
                               viewMode="table"
                               serverMode={effectiveServerMode}
+                              isHidden={hiddenSvtIdSet.has(servant.master.id)}
+                              onToggleHide={handleToggleHideServant}
                               onAddToTeam={handleAddToTeam}
                               onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                             />

@@ -219,6 +219,8 @@ export interface ServantFilterSidebarProps {
   setAllowedTargets: (v: BuffTarget[]) => void;
   includeConditionalBuffs: boolean;
   setIncludeConditionalBuffs: (v: boolean) => void;
+  excludeExternalFieldBuffs: boolean;
+  setExcludeExternalFieldBuffs: (v: boolean) => void;
 
   // Custom Traits (Default Closed!)
   openTraitSection: boolean;
@@ -998,23 +1000,46 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               })}
             </div>
 
-            <label
-              className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-              style={{
-                color: props.includeConditionalBuffs
-                  ? "var(--status-warn)"
-                  : "var(--text-muted)",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={props.includeConditionalBuffs}
-                onChange={(e) =>
-                  props.setIncludeConditionalBuffs(e.target.checked)
-                }
-              />
-              含特性限定拐
-            </label>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
+                style={{
+                  color: props.includeConditionalBuffs
+                    ? "var(--status-warn)"
+                    : "var(--text-muted)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={props.includeConditionalBuffs}
+                  onChange={(e) =>
+                    props.setIncludeConditionalBuffs(e.target.checked)
+                  }
+                />
+                含特性限定拐
+              </label>
+
+              {props.includeConditionalBuffs && (
+                <label
+                  className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
+                  style={{
+                    color: props.excludeExternalFieldBuffs
+                      ? "var(--accent-cyan)"
+                      : "var(--text-secondary)",
+                  }}
+                  title="排除需要外部提供场地才能触发的增伤（保留自带场地与普通特性限定）"
+                >
+                  <input
+                    type="checkbox"
+                    checked={props.excludeExternalFieldBuffs}
+                    onChange={(e) =>
+                      props.setExcludeExternalFieldBuffs(e.target.checked)
+                    }
+                  />
+                  排除非自带场地限定
+                </label>
+              )}
+            </div>
           </div>
         </AccordionSection>
 

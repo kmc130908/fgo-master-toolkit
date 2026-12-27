@@ -71,10 +71,20 @@ fn load_managed_adb_proxies(db: &Database) -> Vec<ManagedAdbProxyEntry> {
 /// Verifies current device proxy before overwriting, keeps failed devices persisted for retry,
 /// and never wipes unresolved warnings when no restore attempt ran (R02).
 pub(crate) fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
+    let entries_snapshot = state.adb_tracker.entries();
     let (attempted, warnings) = state.adb_tracker.restore_all_verified_with(
         |serial| adb::get_device_proxy(serial, None),
         |serial, orig| adb::restore_device_proxy(serial, orig, None),
     );
+    for entry in entries_snapshot {
+        if let Some(port) = entry
+            .applied_proxy
+            .strip_prefix("127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            adb::remove_adb_reverse(&entry.serial, port, None);
+        }
+    }
     persist_managed_adb_proxies(&state.db, &state.adb_tracker);
     if attempted > 0 {
         if warnings.is_empty() {
@@ -637,17 +647,66 @@ fn adb_set_proxy(
     custom_adb: Option<String>,
     state: State<AppState>,
 ) -> Result<String, String> {
-    let res = state
+    // 1. Auto-verify & auto-inject CA system cert BEFORE touching device http_proxy,
+    //    so a rebooted Android 14/15 emulator (tmpfs cacerts) never loses internet!
+    let cert_path = state
+        .proxy
+        .ensure_ca(&state.app_data_dir)
+        .map_err(|e| e.to_string())?;
+    let mut cert_auto_installed = false;
+    match adb::is_system_cert_installed(&serial, &cert_path, custom_adb.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => {
+            adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref()).map_err(|e| {
+                format!("自动注入系统证书失败（已中止代理设置，不会导致断网）：{}", e)
+            })?;
+            cert_auto_installed = true;
+        }
+        Err(e) => {
+            return Err(format!("检测模拟器证书状态失败（已中止代理设置）：{}", e));
+        }
+    }
+
+    // 2. For local emulators, prefer `adb reverse tcp:<port> tcp:<port>` + `127.0.0.1:<port>`
+    //    so switching Wi-Fi or LAN IP never breaks the game connection.
+    let parsed_port = proxy_addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok());
+    let mut effective_proxy_addr = proxy_addr.clone();
+    let mut used_reverse = false;
+    if adb::is_local_emulator_serial(&serial) {
+        if let Some(port) = parsed_port {
+            if adb::setup_adb_reverse(&serial, port, custom_adb.as_deref()).is_ok() {
+                effective_proxy_addr = format!("127.0.0.1:{}", port);
+                used_reverse = true;
+            }
+        }
+    }
+
+    let _res = state
         .adb_tracker
         .enable_proxy_with(
             &serial,
-            &proxy_addr,
+            &effective_proxy_addr,
             |s| adb::get_device_proxy(s, custom_adb.as_deref()),
             |s, p| adb::set_device_proxy(s, p, custom_adb.as_deref()),
         )
         .map_err(|e| e.to_string())?;
     persist_managed_adb_proxies(&state.db, &state.adb_tracker);
-    Ok(res)
+    // Clear stale previous-session restore warnings once user actively reconnects cleanly
+    let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+
+    let mut notes: Vec<String> = Vec::new();
+    if cert_auto_installed {
+        notes.push("已自动注入系统证书".to_string());
+    }
+    if used_reverse {
+        notes.push(format!("已启用本机隧道 {}", effective_proxy_addr));
+    } else {
+        notes.push(format!("代理地址 {}", effective_proxy_addr));
+    }
+    Ok(notes.join("，"))
 }
 
 #[tauri::command]
@@ -664,6 +723,10 @@ fn adb_clear_proxy(
             |s, orig| adb::restore_device_proxy(s, orig, custom_adb.as_deref()),
         )
         .map_err(|e| e.to_string())?;
+    let port = state.proxy.status().port;
+    if port > 0 {
+        adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
+    }
     persist_managed_adb_proxies(&state.db, &state.adb_tracker);
     match res {
         Some(msg) => Ok(msg),
@@ -678,6 +741,10 @@ fn adb_force_clear_proxy(
     state: State<AppState>,
 ) -> Result<String, String> {
     let msg = adb::clear_device_proxy(&serial, custom_adb.as_deref()).map_err(|e| e.to_string())?;
+    let port = state.proxy.status().port;
+    if port > 0 {
+        adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
+    }
     state.adb_tracker.remove_serial(&serial);
     persist_managed_adb_proxies(&state.db, &state.adb_tracker);
     if state.adb_tracker.managed_serials().is_empty() {
@@ -851,6 +918,9 @@ fn set_close_behavior(behavior: String, state: State<AppState>) -> Result<String
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = tray::show_or_recreate_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("fgoimg", |ctx, request, responder| {
             let app_handle = ctx.app_handle().clone();
@@ -943,8 +1013,9 @@ pub fn run() {
             });
 
             // Since proxy is never running at startup, any persisted managed ADB proxies are guaranteed
-            // orphans from an unclean shutdown (e.g. Ctrl+C / crash / kill). Automatically restore them
-            // in the background so emulators aren't left pointing at a dead proxy port.
+            // orphans from an unclean shutdown or emulator-closed-first scenario. Auto-connect local
+            // emulator ports first (in case an older adb daemon didn't auto-discover restarted MuMu),
+            // then restore both exact serials and renamed-serial matches (e.g. emulator-5554 -> 127.0.0.1:16384).
             if has_orphan_proxies {
                 let cleanup_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -952,7 +1023,45 @@ pub fn run() {
                     if state.proxy.status().running {
                         return;
                     }
-                    let warnings = cleanup_all_adb_proxies(&state);
+                    adb::ensure_local_emulators_connected(None);
+                    let mut warnings = cleanup_all_adb_proxies(&state);
+
+                    // Cross-restart serial alias fallback: if an orphan entry couldn't be reached under its
+                    // previous serial (e.g. emulator-5554), check newly discovered online devices whose
+                    // current_proxy matches the exact applied_proxy we recorded.
+                    let remaining = state.adb_tracker.entries();
+                    if !remaining.is_empty() && !state.proxy.status().running {
+                        let discovered = adb::discover_devices(None).devices;
+                        let mut resolved_any = false;
+                        for dev in discovered {
+                            if dev.current_proxy.is_empty() {
+                                continue;
+                            }
+                            if let Some(matched) = remaining
+                                .iter()
+                                .find(|e| e.applied_proxy == dev.current_proxy)
+                            {
+                                if adb::restore_device_proxy(
+                                    &dev.serial,
+                                    matched.original_proxy.as_deref(),
+                                    None,
+                                )
+                                .is_ok()
+                                {
+                                    state.adb_tracker.remove_serial(&matched.serial);
+                                    resolved_any = true;
+                                }
+                            }
+                        }
+                        if resolved_any {
+                            persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+                            if state.adb_tracker.entries().is_empty() {
+                                let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+                                warnings.clear();
+                            }
+                        }
+                    }
+
                     let mut st = state.proxy.status();
                     st.restore_warnings = warnings;
                     st.managed_devices = state.adb_tracker.managed_serials();
