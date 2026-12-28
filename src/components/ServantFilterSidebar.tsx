@@ -32,6 +32,7 @@ import {
   CLASS_CN_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
+  OFFICIAL_CLASS_ORDER,
 } from "../utils/bondCalc";
 import { BuffCategoryIcon, FgoClassIcon } from "./FgoIcons";
 import { FilterStepper } from "./FilterStepper";
@@ -140,7 +141,7 @@ export interface ServantFilterSidebarProps {
   searchText: string;
   setSearchText: (v: string) => void;
 
-  // Bond & Anti-overflow
+  // Bond status
   bondStats: { active: number; capped: number; max15: number };
   showActive: boolean;
   setShowActive: (v: boolean) => void;
@@ -152,12 +153,6 @@ export interface ServantFilterSidebarProps {
   setOnlyOwned: (v: boolean) => void;
   includeStorage: boolean;
   setIncludeStorage: (v: boolean) => void;
-  perRunBond: number;
-  setPerRunBond: (v: number) => void;
-  plannedRuns: number;
-  setPlannedRuns: (v: number) => void;
-  quickMode: "all" | "safe" | "overflow" | "harvest";
-  onChangeQuickMode: (m: "all" | "safe" | "overflow" | "harvest") => void;
 
   // 20% Trait Bond CEs
   traitBondCes: MasterEquip[];
@@ -373,9 +368,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
       {/* Independent Scrollable Accordion Body */}
       <div className="flex-1 overflow-y-auto">
-        {/* 1. Bond Status & Anti-Overflow */}
+        {/* 1. Bond Status */}
         <AccordionSection
-          title="羁绊状态 & 防溢出"
+          title="羁绊状态"
           icon={
             <Sparkles
               className="w-3.5 h-3.5 shrink-0"
@@ -383,7 +378,6 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             />
           }
           accentColor="var(--accent-cyan)"
-          badgeCount={props.quickMode !== "all" ? 1 : 0}
           open={openBond}
           onToggle={() => setOpenBond(!openBond)}
         >
@@ -449,80 +443,6 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               </label>
             </div>
           )}
-
-          <div
-            className="flex items-center gap-1 px-2 py-1 rounded-lg border chaldea-divider text-xs"
-            style={{ background: "var(--bg-control)" }}
-          >
-            <span style={{ color: "var(--text-secondary)" }}>单次</span>
-            <input
-              type="number"
-              min={0}
-              step={100}
-              value={props.perRunBond}
-              onChange={(e) =>
-                props.setPerRunBond(Math.max(0, Number(e.target.value) || 0))
-              }
-              className="w-16 rounded chaldea-input px-1.5 py-0.5 text-right font-semibold"
-              style={{ color: "var(--accent-gold)" }}
-            />
-            <span style={{ color: "var(--text-muted)" }}>×</span>
-            <input
-              type="number"
-              min={1}
-              max={999}
-              value={props.plannedRuns}
-              onChange={(e) =>
-                props.setPlannedRuns(Math.max(1, Number(e.target.value) || 1))
-              }
-              className="w-11 rounded chaldea-input px-1 py-0.5 text-right"
-            />
-            <span style={{ color: "var(--text-secondary)" }}>次</span>
-          </div>
-
-          <div
-            className="grid grid-cols-4 rounded-lg border chaldea-divider overflow-hidden text-xs"
-            style={{ background: "var(--bg-control)" }}
-          >
-            {(
-              [
-                ["all", "全部"],
-                ["safe", "不溢出"],
-                ["overflow", "将溢出"],
-                ["harvest", "快收菜"],
-              ] as const
-            ).map(([m, label]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => props.onChangeQuickMode(m)}
-                className="py-1 cursor-pointer transition-colors"
-                style={
-                  props.quickMode === m
-                    ? m === "overflow"
-                      ? {
-                          background: "var(--status-warn-bg)",
-                          color: "var(--status-warn)",
-                          fontWeight: 600,
-                        }
-                      : m === "harvest"
-                      ? {
-                          background: "var(--accent-gold-bg)",
-                          color: "var(--accent-gold)",
-                          fontWeight: 600,
-                        }
-                      : {
-                          background: "var(--accent-cyan-bg)",
-                          color: "var(--accent-cyan)",
-                          fontWeight: 600,
-                        }
-                    : { color: "var(--text-secondary)" }
-                }
-              >
-                {label}
-              </button>
-            ))}
-          </div>
         </AccordionSection>
 
         {/* 2. 20% Trait Bond CEs (2-Column Compact Grid) */}
@@ -551,34 +471,43 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="text-[0.6875rem]" style={{ color: "var(--text-muted)" }}>
-            左键加入备选池 · 右键或点锁设为必选
+          {/* Fixed-height slot prevents vertical layout shift when toggling locked/optional CEs */}
+          <div className="h-7 flex items-center gap-1.5 flex-nowrap overflow-hidden">
+            {props.lockedCeIds.length === 0 &&
+            props.optionalCeIds.length === 0 ? (
+              <span
+                className="text-[0.6875rem] truncate"
+                style={{ color: "var(--text-muted)" }}
+                title="左键加入备选池 · 右键或点锁设为必选"
+              >
+                左键加入备选池 · 右键或点锁设为必选
+              </span>
+            ) : (
+              <>
+                {props.lockedCeIds.length > 0 && (
+                  <span
+                    className="inline-flex items-center gap-0.5 h-7 px-1.5 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0"
+                    style={{
+                      background: "var(--accent-gold-bg)",
+                      borderColor: "var(--accent-gold-border)",
+                      color: "var(--accent-gold)",
+                    }}
+                  >
+                    <Lock className="w-3 h-3" />
+                    必选 {props.lockedCeIds.length}
+                  </span>
+                )}
+                {props.optionalCeIds.length > 0 && (
+                  <FilterStepper
+                    value={props.optionalCeMin}
+                    total={props.optionalCeIds.length}
+                    onChange={props.setOptionalCeMin}
+                    label="备选至少"
+                  />
+                )}
+              </>
+            )}
           </div>
-
-          {(props.lockedCeIds.length > 0 || props.optionalCeIds.length > 0) && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {props.lockedCeIds.length > 0 && (
-                <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
-                  style={{
-                    background: "var(--accent-gold-bg)",
-                    borderColor: "var(--accent-gold-border)",
-                    color: "var(--accent-gold)",
-                  }}
-                >
-                  <Lock className="w-3 h-3" />
-                  必选 {props.lockedCeIds.length}
-                </span>
-              )}
-              {props.optionalCeIds.length > 0 && (
-                <FilterStepper
-                  value={props.optionalCeMin}
-                  total={props.optionalCeIds.length}
-                  onChange={props.setOptionalCeMin}
-                />
-              )}
-            </div>
-          )}
 
           {props.traitBondCes.length === 0 ? (
             <div className="text-xs" style={{ color: "var(--text-muted)" }}>
@@ -742,25 +671,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             })}
           </div>
 
-          {/* 5x3 Compact Class Icon Grid */}
+          {/* 5x3 Compact Class Icon Grid (Official In-Game Order) */}
           <div className="grid grid-cols-5 gap-1">
-            {[
-              "saber",
-              "archer",
-              "lancer",
-              "rider",
-              "caster",
-              "assassin",
-              "berserker",
-              "ruler",
-              "avenger",
-              "alterEgo",
-              "moonCancer",
-              "foreigner",
-              "pretender",
-              "shielder",
-              "beast",
-            ].map((cls) => {
+            {OFFICIAL_CLASS_ORDER.map((cls) => {
               const active = props.selectedClasses.includes(cls);
               return (
                 <button
@@ -832,40 +745,49 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="text-[0.6875rem]" style={{ color: "var(--text-muted)" }}>
-            左键备选 · 右键设为必选（展开时卡片同步展示匹配标签）
+          {/* Fixed-height slot prevents vertical layout shift when toggling locked/optional buffs */}
+          <div className="h-7 flex items-center gap-1.5 flex-nowrap overflow-hidden">
+            {props.lockedBuffCats.length === 0 &&
+            props.optionalBuffCats.length === 0 ? (
+              <span
+                className="text-[0.6875rem] truncate"
+                style={{ color: "var(--text-muted)" }}
+                title="左键加入备选池 · 右键设为必选"
+              >
+                左键备选 · 右键设为必选
+              </span>
+            ) : (
+              <>
+                {props.lockedBuffCats.length > 0 && (
+                  <span
+                    className="inline-flex items-center gap-0.5 h-7 px-1.5 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0"
+                    style={{
+                      background: "var(--accent-gold-bg)",
+                      borderColor: "var(--accent-gold-border)",
+                      color: "var(--accent-gold)",
+                    }}
+                  >
+                    <Lock className="w-3 h-3" />
+                    必选 {props.lockedBuffCats.length}
+                  </span>
+                )}
+                {props.optionalBuffCats.length > 0 && (
+                  <FilterStepper
+                    value={props.optionalBuffMin}
+                    total={props.optionalBuffCats.length}
+                    onChange={props.setOptionalBuffMin}
+                    label="备选至少"
+                  />
+                )}
+              </>
+            )}
           </div>
 
-          {(props.lockedBuffCats.length > 0 ||
-            props.optionalBuffCats.length > 0) && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {props.lockedBuffCats.length > 0 && (
-                <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
-                  style={{
-                    background: "var(--accent-gold-bg)",
-                    borderColor: "var(--accent-gold-border)",
-                    color: "var(--accent-gold)",
-                  }}
-                >
-                  <Lock className="w-3 h-3" />
-                  必选 {props.lockedBuffCats.length}
-                </span>
-              )}
-              {props.optionalBuffCats.length > 0 && (
-                <FilterStepper
-                  value={props.optionalBuffMin}
-                  total={props.optionalBuffCats.length}
-                  onChange={props.setOptionalBuffMin}
-                />
-              )}
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-3 gap-1">
             {Object.entries(BUFF_CATEGORY_LABELS).map(([cat, label]) => {
               const isLocked = props.lockedBuffCats.includes(cat);
               const isOpt = props.optionalBuffCats.includes(cat);
+              const shortLabel = cat === "bond_aura" ? "绊光环" : label;
               return (
                 <div
                   key={cat}
@@ -876,7 +798,8 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   }}
                   role="button"
                   tabIndex={0}
-                  className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs border cursor-pointer select-none"
+                  title={label}
+                  className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] border cursor-pointer select-none min-w-0"
                   style={
                     isLocked
                       ? {
@@ -899,8 +822,8 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         }
                   }
                 >
-                  <BuffCategoryIcon category={cat} className="w-3.5 h-3.5" />
-                  <span className="truncate flex-1">{label}</span>
+                  <BuffCategoryIcon category={cat} className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate flex-1">{shortLabel}</span>
                   {isLocked && <Lock className="w-2.5 h-2.5 shrink-0" />}
                 </div>
               );
@@ -950,19 +873,20 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               <span style={{ color: "var(--text-muted)" }}>对象</span>
               {(
                 [
-                  "pt_all",
-                  "pt_one",
-                  "pt_other",
-                  "enemy_all",
-                  "enemy_one",
-                  "self",
-                ] as BuffTarget[]
-              ).map((tgt) => {
+                  ["pt_all", "全队"],
+                  ["pt_one", "己单"],
+                  ["pt_other", "除己外"],
+                  ["enemy_all", "敌全"],
+                  ["enemy_one", "敌单"],
+                  ["self", "自身"],
+                ] as [BuffTarget, string][]
+              ).map(([tgt, shortLbl]) => {
                 const active = props.allowedTargets.includes(tgt);
                 return (
                   <button
                     key={tgt}
                     type="button"
+                    title={BUFF_TARGET_LABELS[tgt]}
                     onClick={() =>
                       toggleItem(
                         props.allowedTargets,
@@ -970,7 +894,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         props.setAllowedTargets
                       )
                     }
-                    className="px-1.5 py-0.5 rounded border cursor-pointer"
+                    className="px-1.5 py-0.5 rounded border cursor-pointer whitespace-nowrap"
                     style={
                       active
                         ? {
@@ -994,7 +918,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           }
                     }
                   >
-                    {BUFF_TARGET_LABELS[tgt]}
+                    {shortLbl}
                   </button>
                 );
               })}
@@ -1218,7 +1142,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                             }
                       }
                     >
-                      宝{lv}
+                      {lv}宝
                     </button>
                   );
                 })}

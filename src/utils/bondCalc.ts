@@ -122,7 +122,8 @@ export function normalizeServantId(svtId: number | null | undefined): number | n
 export function applyServantDropToSlots(
   slots: CustomTeamSlot[],
   svtId: number,
-  targetPos: number
+  targetPos: number,
+  defaultCostOverride?: number | null
 ): CustomTeamSlot[] {
   const targetIdx = slots.findIndex((s) => s.position === targetPos);
   if (targetIdx < 0) return slots;
@@ -135,25 +136,32 @@ export function applyServantDropToSlots(
   const next = slots.map((s) => ({ ...s }));
   if (target.isSupport) {
     next[targetIdx].svtId = normId;
+    next[targetIdx].costOverride = undefined;
     return next;
   }
 
   // Own slot: prevent duplicate servant across own slots while leaving CEs & isGrand untouched
+  let carriedOverride: number | null | undefined = defaultCostOverride;
   for (let i = 0; i < next.length; i++) {
     if (
       i !== targetIdx &&
       !next[i].isSupport &&
       normalizeServantId(next[i].svtId) === normId
     ) {
+      if (carriedOverride === undefined && next[i].costOverride != null) {
+        carriedOverride = next[i].costOverride;
+      }
       next[i].svtId = null;
+      next[i].costOverride = undefined;
     }
   }
   next[targetIdx].svtId = normId;
+  next[targetIdx].costOverride = carriedOverride ?? undefined;
   return next;
 }
 
 /**
- * Layer A (Servant Row) precision swap: swaps ONLY `svtId` between two slots.
+ * Layer A (Servant Row) precision swap: swaps ONLY `svtId` (and servant-specific `costOverride`) between two slots.
  * `isGrand`, `ceId`, `ceMlb`, `secondCeId`, `secondCeMlb`, `grandBondCeMode`,
  * `isSupport`, `personalBonus`, and `auraBonus` ALL remain untouched on their original slots.
  * When swapping between an own slot and the support slot, ensures no duplicate servant remains among own slots.
@@ -171,9 +179,13 @@ export function swapTeamServantsOnly(
   const next = slots.map((s) => ({ ...s }));
   const fromSvt = normalizeServantId(next[fromIdx].svtId);
   const toSvt = normalizeServantId(next[toIdx].svtId);
+  const fromCostOv = next[fromIdx].costOverride;
+  const toCostOv = next[toIdx].costOverride;
 
   next[fromIdx].svtId = toSvt;
+  next[fromIdx].costOverride = next[fromIdx].isSupport ? undefined : toCostOv;
   next[toIdx].svtId = fromSvt;
+  next[toIdx].costOverride = next[toIdx].isSupport ? undefined : fromCostOv;
 
   // If swapping between support and an own slot, ensure the servant entering the own slot
   // does not duplicate another own slot.
@@ -639,6 +651,31 @@ export function matchesNpFilters(
   });
 }
 
+/**
+ * In-game official 5x3 class filter order:
+ * Row 1: Saber, Archer, Lancer, Rider, Caster
+ * Row 2: Assassin, Berserker, Shielder, Ruler, Avenger
+ * Row 3: MoonCancer, AlterEgo, Foreigner, Pretender, Beast
+ * (Matches EX1 = Shielder/Ruler/Avenger/MoonCancer, EX2 = AlterEgo/Foreigner/Pretender/Beast)
+ */
+export const OFFICIAL_CLASS_ORDER = [
+  "saber",
+  "archer",
+  "lancer",
+  "rider",
+  "caster",
+  "assassin",
+  "berserker",
+  "shielder",
+  "ruler",
+  "avenger",
+  "moonCancer",
+  "alterEgo",
+  "foreigner",
+  "pretender",
+  "beast",
+] as const;
+
 export const CLASS_CN_MAP: Record<string, string> = {
   saber: "剑",
   archer: "弓",
@@ -650,12 +687,86 @@ export const CLASS_CN_MAP: Record<string, string> = {
   shielder: "盾",
   ruler: "尺",
   avenger: "仇",
-  alterEgo: "丑",
   moonCancer: "月",
+  alterEgo: "丑",
   foreigner: "降",
   pretender: "伪",
   beast: "兽",
 };
+
+/**
+ * Resolve eligible servant filter class keys for a Grand Battle (冠位戴冠战) quest.
+ * Returns null for non-Grand quests or Salomon/unrestricted quests.
+ */
+export function getGrandQuestClasses(quest: {
+  category?: string;
+  warId?: number;
+  warName?: string;
+  name?: string;
+} | null | undefined): string[] | null {
+  if (!quest || quest.category !== "grand") return null;
+  switch (quest.warId) {
+    case 8396:
+      return ["saber"];
+    case 8406:
+      return ["archer"];
+    case 8399:
+      return ["lancer"];
+    case 8404:
+      return ["rider"];
+    case 8407:
+      return ["caster"];
+    case 8405:
+      return ["assassin"];
+    case 8398:
+      return ["berserker"];
+    case 8402:
+      return ["shielder", "ruler", "avenger", "moonCancer"];
+    case 8403:
+      return ["alterEgo", "foreigner", "pretender", "beast"];
+    case 8401:
+      return [
+        "shielder",
+        "ruler",
+        "avenger",
+        "moonCancer",
+        "alterEgo",
+        "foreigner",
+        "pretender",
+        "beast",
+      ];
+    default:
+      break;
+  }
+  const text = `${quest.warName ?? ""} ${quest.name ?? ""}`;
+  if (!text.includes("冠位")) return null;
+  if (text.includes("额外职阶Ⅱ") || text.includes("额外职阶2")) {
+    return ["alterEgo", "foreigner", "pretender", "beast"];
+  }
+  if (text.includes("额外职阶Ⅰ") || text.includes("额外职阶1")) {
+    return ["shielder", "ruler", "avenger", "moonCancer"];
+  }
+  if (text.includes("额外职阶")) {
+    return [
+      "shielder",
+      "ruler",
+      "avenger",
+      "moonCancer",
+      "alterEgo",
+      "foreigner",
+      "pretender",
+      "beast",
+    ];
+  }
+  if (text.includes("剑士")) return ["saber"];
+  if (text.includes("弓兵")) return ["archer"];
+  if (text.includes("枪兵")) return ["lancer"];
+  if (text.includes("骑兵")) return ["rider"];
+  if (text.includes("魔术师")) return ["caster"];
+  if (text.includes("暗匿者")) return ["assassin"];
+  if (text.includes("狂战士")) return ["berserker"];
+  return null;
+}
 
 /** Display badge label for any Atlas Academy className (handles Beast & UnBeast/OlgaMarie). */
 export function getClassDisplayLabel(className: string): string {
@@ -1452,7 +1563,10 @@ export function evaluateTeamBond(
     } else {
       const canContribute = Boolean(svt);
       if (svt) {
-        costUsed += svt.master.cost;
+        costUsed +=
+          typeof s.costOverride === "number" && s.costOverride >= 0
+            ? s.costOverride
+            : svt.master.cost;
         if (svt.bondCategory === "max15") {
           maxBond15Count += 1;
         }

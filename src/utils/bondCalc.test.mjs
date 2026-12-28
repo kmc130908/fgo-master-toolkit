@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  OFFICIAL_CLASS_ORDER,
   applyCeSelectionToSlots,
   applyServantDropToSlots,
   computeMaxSingleStageCeCount,
@@ -9,6 +10,7 @@ import {
   evaluateTeamBond,
   filterEquipsForProgressMode,
   filterServantsForProgressMode,
+  getGrandQuestClasses,
   isNearHarvest,
   matchesNpCardAndType,
   matchesNpFilters,
@@ -1462,4 +1464,77 @@ test("Batch 3: Server progress mode CN vs JP projection & filtering (Olga Marie 
     filterEquipsForProgressMode([cnCe, jpCe], "jp").map((e) => e.id),
     [9400001, 9409210]
   );
+});
+
+test("OFFICIAL_CLASS_ORDER matches in-game 5x3 order and getGrandQuestClasses maps EX1/EX2 accurately", () => {
+  assert.deepEqual([...OFFICIAL_CLASS_ORDER], [
+    "saber",
+    "archer",
+    "lancer",
+    "rider",
+    "caster",
+    "assassin",
+    "berserker",
+    "shielder",
+    "ruler",
+    "avenger",
+    "moonCancer",
+    "alterEgo",
+    "foreigner",
+    "pretender",
+    "beast",
+  ]);
+  assert.deepEqual(
+    getGrandQuestClasses({ category: "grand", warId: 8396, warName: "冠位戴冠战 剑士" }),
+    ["saber"]
+  );
+  assert.deepEqual(
+    getGrandQuestClasses({ category: "grand", warId: 8402, warName: "冠位戴冠战 额外职阶Ⅰ" }),
+    ["shielder", "ruler", "avenger", "moonCancer"]
+  );
+  assert.deepEqual(
+    getGrandQuestClasses({ category: "grand", warId: 8403, warName: "冠位戴冠战 额外职阶Ⅱ" }),
+    ["alterEgo", "foreigner", "pretender", "beast"]
+  );
+  assert.equal(
+    getGrandQuestClasses({ category: "grand", warId: 108, warName: "终局特异点 冠位时间神殿 所罗门" }),
+    null
+  );
+  assert.equal(
+    getGrandQuestClasses({ category: "bleached", warId: 400, warName: "白纸化地球" }),
+    null
+  );
+});
+
+test("v0.8.2: Mash Paladin costOverride (0C <-> 16C) affects costUsed and moves with servant swap", () => {
+  const mash = mkSvt(800100, 0);
+  const saber = mkSvt(100100, 16);
+  const map = new Map([
+    [800100, mash],
+    [100100, saber],
+  ]);
+
+  const baseSlots = [
+    mkSlot(0, { svtId: 800100 }),
+    mkSlot(1, { svtId: 100100 }),
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  assert.equal(evaluateTeamBond(baseSlots, 1000, 0, map, ceMap, null).costUsed, 16);
+
+  // Switch Mash to Paladin (16 Cost)
+  const paladinSlots = baseSlots.map((s) =>
+    s.position === 0 ? { ...s, costOverride: 16 } : s
+  );
+  assert.equal(evaluateTeamBond(paladinSlots, 1000, 0, map, ceMap, null).costUsed, 32);
+
+  // Swapping servant rows moves costOverride together with Mash
+  const swapped = swapTeamServantsOnly(paladinSlots, 0, 1);
+  assert.equal(swapped[0].svtId, 100100);
+  assert.equal(swapped[0].costOverride, undefined);
+  assert.equal(swapped[1].svtId, 800100);
+  assert.equal(swapped[1].costOverride, 16);
+  assert.equal(evaluateTeamBond(swapped, 1000, 0, map, ceMap, null).costUsed, 32);
 });

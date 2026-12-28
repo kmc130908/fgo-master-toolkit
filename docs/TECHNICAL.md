@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.0）** 的系统架构、模块职责、数据解析规范、本地图片缓存协议、内置只读代理与增量同步机制、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.2）** 的系统架构、模块职责、数据解析规范、本地图片缓存协议与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -26,24 +26,24 @@ flowchart TB
     subgraph IPC["Tauri v2 IPC & Custom Protocol"]
         CMD["Commands (lib.rs)"]
         PROTO["fgoimg:// 本地图片缓存协议 (img_cache.rs)"]
-        EVT["Events: account-updated / proxy-captured / proxy-incremental / proxy-error / proxy-status-changed / proxy-logs / offline-download-progress"]
+        EVT["Events: account-updated / proxy-captured / proxy-incremental / proxy-error / proxy-status-changed / proxy-logs / offline-download-progress / img-cache-migrate-progress"]
     end
 
     subgraph Backend["Rust 后端 (src-tauri/src)"]
-        Parser["parser.rs (ac.php 全量解析、100..104 附加技能与增量合并)"]
-        Master["master.rs (Atlas CN/JP 双波拉取、预载时间差过滤与差分聚合)"]
-        ImgCache["img_cache.rs (优先日服无和谐立绘/头像本地磁盘缓存)"]
-        DB["db.rs (SQLite 持久化 + shrink_memory)"]
+        Parser["parser.rs (ac.php 全量解析、脱敏原始抓包保存、100..104 附加技能与增量合并)"]
+        Master["master.rs (Atlas CN/JP 双波拉取、traitAdd 合并、自充+群充累加、灵基形态标签与差分聚合)"]
+        ImgCache["img_cache.rs (优先日服无和谐缓存 + 自定义存放目录与跨盘符无损迁移)"]
+        DB["db.rs (SQLite 持久化 + latest_raw_packet + shrink_memory)"]
         Proxy["proxy.rs (0 阻塞后台解析、证书缓存与长挂加固 MITM 代理)"]
         Tray["tray.rs (Windows 系统托盘、销毁 WebView2 轻量模式与工作集修剪)"]
-        ADB["adb.rs (模拟器发现/残留代理启动自愈/强制清理/Android 15 系统证书)"]
+        ADB["adb.rs (模拟器发现/adb reverse 隧道/残留代理启动自愈/Android 15 系统证书)"]
         Watch["watcher.rs (Reqable 目录监听)"]
     end
 
     subgraph External["外部输入与数据源"]
         Atlas["Atlas Academy CN / JP 静态资源"]
         Game["FGO 客户端 (模拟器 / 同 Wi-Fi 手机)"]
-        LocalDB["AppData SQLite + master_cn_v11.json + img_cache/"]
+        LocalDB["AppData SQLite + master_cn_v16.json + 自定义/默认 img_cache/"]
     end
 
     Frontend <--> IPC <--> Backend
@@ -66,15 +66,15 @@ flowchart TB
 |---|---|
 | `src/lib.rs` | Tauri 入口、全局 `AppState` 管理、全部 `#[tauri::command]` 注册、`fgoimg` 自定义协议注册、窗口尺寸记忆、启动时自动清理残留 ADB 代理与 `RunEvent::ExitRequested` 轻量驻留拦截 |
 | `src/tray.rs` | Windows 系统托盘图标与右键菜单、关闭窗口行为持久化（`exit` / `tray` / `lightweight`）、销毁 WebView2 真轻量模式与重建主窗口、以及进入轻量模式时的 `master_cache` 释放 + SQLite `PRAGMA shrink_memory` + Win32 `SetProcessWorkingSetSize` 内存修剪 |
-| `src/models.rs` | 前后端共享数据结构（`ParsedAccount`、`OwnedServant`、`MasterData`、`MasterServant` 含 `server_status`/`jp_*` 未来视影子字段、`ServantSkillDetail`/`ServantNpDetail`/`CharaGraphEntry` 含 `availability`/`cond_quest_id`/`open_at`、`CeHolding`、`MasterEquip`、`AppSettings`、`CustomTeam` 等），均启用 `#[serde(rename_all = "camelCase")]` 与向后兼容 `#[serde(default)]` |
-| `src/parser.rs` | `ac.php` 登录全量包解析（支持直出 JSON 与 URL-encoded Base64 JSON），准确解析 `userSvtAppendPassiveSkillLv`（平行数组 `appendPassiveSkillNums` / `appendPassiveSkillLvs`）与 `userSvtAppendPassiveSkill.unlockNums` 的 100 起跳槽位（`100..=104` → A1–A5）并兼容 `cache.updated`；同时提供 `merge_ac_incremental` 支持局后增量补丁（`cache.updated` / 局部 `replaced` / `deleted`）实时合并 |
-| `src/master.rs` | 采用两波并发 + 指数退避重试拉取 Atlas Academy CN/JP 数据（Wave 1：CN 从者/礼装/道具/纹章/枚举；Wave 2：CN `nice_war.json` 关卡开放时间戳、`nice_shop.json` 灵衣商店时间、JP 从者与礼装）；严格剥离国服未到开放时间的预载强化本与预载灵衣特性（含奥尔加玛丽 `4000100`）；合并日服未实装从者/礼装及日服强化差分；配合 SQLite 版本化详情表原子写入缓存 `master_cn_v11.json` |
-| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议透明服务前端图片请求，优先拉取日服（JP）无和谐立绘/头像并自动回退国服（CN），支持并发批量预下载与进度事件推送 |
-| `src/db.rs` | `rusqlite`（bundled）本地数据库，管理 `kv_store`（最新账号、应用设置、关闭行为、常用礼装池）、`custom_teams`、`import_history` 与版本化从者详情表，并提供 `shrink_memory()` |
-| `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 TLS 叶子证书、15s 连接超时与 120s 空闲超时、HTTP/1.1 Keep-Alive 余留缓冲与 RFC 9112 Chunked 解析；响应解压/全量或增量解析/写库全部放入 `tokio::task::spawn_blocking`（串行锁保护），对游戏转发 0 阻塞；仅对 FGO 游戏接口域名解密，其余流量纯 TCP 透传 |
-| `src/adb.rs` | 自动发现本机模拟器（MuMu 12/15、雷电、夜神、蓝叠、逍遥）与 USB 设备；支持安全托管代理开关、`adb_force_clear_proxy` 强制清除残留代理，以及 Android 14/15 Conscrypt APEX 系统证书推送 |
-| `src/watcher.rs` | 基于 `notify` 监听 Reqable / MuMu 共享目录，发现新的 `ac.php` 文件自动解析并推送 `account-updated` 事件 |
-| `data/quests_cn.json` | 内嵌的 541 个国服当前有效关卡精确羁绊表（含 `isRepeatable` 标记，体积约 130 KB） |
+| `src/models.rs` | 前后端共享数据结构（`ParsedAccount`、`RawPacketMeta`、`MasterData`、`MasterServant` 含 `server_status`/`jp_*` 影子字段、`ServantSkillDetail` 含 `form_label`、`MasterQuest` 含 `is_ended`、`CustomTeamSlot` 含 `cost_override`、`AppSettings` 含 `image_cache_dir` 等），均启用 `#[serde(rename_all = "camelCase")]` 与 `#[serde(default)]` |
+| `src/parser.rs` | `ac.php` 登录全量包解析（直出 JSON 与 Base64）、100..104 附加技能与局后增量合并 `merge_ac_incremental`；并提供 `sanitize_raw_ac_packet`（剔除登录凭证）与 `merge_raw_ac_incremental`（将局后增量按 FGO 主键合并回原始 JSON 供第三方工具导出） |
+| `src/master.rs` | 两波并发拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`（修复暗之高扬斯卡娅等 23 骑兽科从者及德拉科/术呆/玛修等特性）、精确累加同技能 `self + party` 充能（修复奥尔加玛丽、太公望等 9 骑自充并标注多条 NP 目标）、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容，原子写入缓存 `master_cn_v16.json` |
+| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；支持自定义缓存目录、同盘符原子重命名与跨盘符（如 C→D）逐文件校验复制迁移、迁移进度推送 `img-cache-migrate-progress` 与父子目录防重叠校验 |
+| `src/db.rs` | `rusqlite`（bundled）本地数据库，管理 `kv_store`（最新账号、最新脱敏原始抓包 `latest_raw_packet` 及元数据、应用设置、关闭行为、常用礼装池）、`custom_teams`、`import_history` 与版本化从者详情表 |
+| `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 TLS 叶子证书、超时与 Chunked/Keep-Alive 加固、0 阻塞后台解析，全量抓包与局后增量均同步更新脱敏原始抓包缓存 |
+| `src/adb.rs` | 自动发现本机模拟器与 USB 设备；优先 `adb reverse` 本机隧道、自动检测并补装 Android 14/15 Conscrypt APEX 系统证书、托管代理自愈与强制清理 |
+| `src/watcher.rs` | 基于 `notify` 监听 Reqable / MuMu 共享目录，发现新的 `ac.php` 文件自动解析并同步保存脱敏原始抓包 |
+| `data/quests_cn.json` | 内嵌的 541 个国服关卡精确羁绊表（含 `isRepeatable` 与 `isEnded` 标记，终章 8 组已结束空想树追忆战默认折叠） |
 | `data/trait_names.json` | FGO 特性英文键到中文显示名映射表 |
 | `data/svt_true_names.json` | 国服和谐从者 ID 到原名映射表 |
 | `data/jp_names.json` | 日服未实装从者及重点 20% 特性礼装中文译名补充映射表 |
@@ -83,28 +83,28 @@ flowchart TB
 
 | 路径 | 职责说明 |
 |---|---|
-| `src/App.tsx` | 顶栏四分页导航（从者羁绊 / 从者图鉴 / 礼装图鉴 / 资产统计）、全局「国服 \| 日服」进度开关（缺日服缓存时点击自动拉取）、`100% / 110% / 120%` 缩放切换、主题切换、`LightweightButton` 挂载、配队草稿自动持久化、`proxy-incremental` / `proxy-error` / `proxy-captured` 双模式处理与严格滚动位置恢复 |
-| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `ServerProgressMode`、`ContentAvailability`） |
+| `src/App.tsx` | 顶栏四分页导航、全局「国服 \| 日服」进度开关、单按钮循环「小/中/大」缩放切换、主题切换、独立 `[增伤标签]` 展示开关、玛修帕拉丁形态同步、选冠位戴冠战自动职阶筛选、配队草稿持久化与增量事件处理 |
+| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`formLabel`、`isEnded`） |
 | `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配与纯合成层轻量过渡动效 |
-| `src/utils/uiScale.ts` | 全局界面缩放管理（`100% / 110% / 120%`），通过根 `html { font-size }` 与 CSS 变量缩放（不使用 CSS `zoom`，确保全高分栏与 `elementsFromPoint` 拖拽坐标 100% 精准） |
-| `src/utils/bondCalc.ts` | 从者数据聚合（`enrichServants`）、国/日服进度数据投影（`projectServantForProgressMode` / `filterServantsForProgressMode` / `filterEquipsForProgressMode`）、1:1 精确游戏羁绊与冠位 Cost 计算（`evaluateTeamBond`）、助战位 Cost/羁绊隔离、三层拖拽纯函数（`applyServantDropToSlots` / `swapTeamServantsOnly`） |
+| `src/utils/uiScale.ts` | 全局界面缩放管理（`小 100% / 中 110% / 大 120%` 单按钮循环），通过根 `html { font-size }` 与 CSS 变量缩放 |
+| `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算及三层拖拽纯函数 |
 | `src/utils/fgoAliases.ts` | FGO 国服高频黑话与别名词典（支持从者与礼装双向模糊搜索） |
 | `src/utils/imageUrl.ts` | 将远程 Atlas 图片 URL 映射为 `fgoimg://` 本地缓存协议地址 |
-| `src/utils/dragContext.tsx` | 三层自定义指针拖拽上下文（`AppDragProvider`），支持 `servant-from-pool`、`team-servant`、`ce-from-pool`、`team-ce`、`team-slot` 五种载荷与分层悬停高亮 |
+| `src/utils/dragContext.tsx` | 三层自定义指针拖拽上下文（`AppDragProvider`），支持 `servant-from-pool`、`team-servant`、`ce-from-pool`、`team-ce`（含助战冠位同槽互换）、`team-slot` |
 | `src/utils/useSmoothScroll.ts` | 轻量平滑滚轮滚动钩子 |
-| `src/components/ServantFilterSidebar.tsx` | 可折叠左侧筛选栏（羁绊状态 / 20% 特性礼装 / 职阶&星级 / 挂件增伤 / 宝具筛选 / 宝具特攻 / 自定义特性） |
-| `src/components/ServantCard.tsx` | 从者展示组件（极简头像墙 / 紧凑详细卡 / 表格行）：支持按住拖拽入队、日服/日服强化徽章展示，点卡片看详情、点 `+` 按钮速加入队 |
-| `src/components/ServantCodexPage.tsx` | 全量从者图鉴页：支持「网格总览 ↔ 分栏详情」双视图切换（严格保留网格滚动进度）、8 维升降序排序、从者拖拽入队与「仅看日服/新强化」快捷筛 |
-| `src/components/ServantDetailPanel.tsx` | 从者全量详情面板：无和谐立绘/灵衣切换（标示未开放灵衣状态）、多形态切换、国服当前 / 即将开放 / 日服强化对比、结合 `clearedQuestIds` 提示「强化本未通关」、主动技能与附加技能 A1–A5 真实等级表 |
-| `src/components/CeCodexPage.tsx` | 统一「礼装图鉴」页：9 维升降序排序、默认隐藏活动限定、列表卡片优先展示个人当前最高练度白值、详情弹窗对比 Lv.1 / 当前最高 / 满级满破三段白值，支持日服未实装筛选 |
-| `src/components/TeamDrawer.tsx` | 顶部吸顶冻结配队栏：三层精确拖拽（拖从者行仅换从者且冠位留原槽位、拖礼装换礼装、拖顶栏/空白换整列）、助战位支持双拐与独立清除、槽位标号 `1~6`、合并冠位按钮、冠位双礼装左右并排一行 |
-| `src/components/LightweightButton.tsx` | 顶栏 `轻量` 快捷按钮（左键直接进轻量模式销毁 WebView2，右键弹出菜单切换关闭窗口默认行为） |
-| `src/components/QuestPickerModal.tsx` | 固定高度关卡选择器：一次性关卡开关 + 同关卡多档位折叠与行内切换 |
+| `src/components/ServantFilterSidebar.tsx` | 可折叠左侧筛选栏：精简羁绊状态、20% 特性礼装/挂件技能固定高度零弹跳槽位、官方 5×3 职阶网格、3×4 技能网格与单行对象筛选、宝具/特攻/自定义特性筛选 |
+| `src/components/ServantCard.tsx` | 从者展示组件（极简/详细/表格）：统一 `1宝~5宝` 文案、玛修卡片直接一键切换 `常规 0C ↔ 帕拉丁 16C`、支持拖拽入队与隐藏管理 |
+| `src/components/ServantCodexPage.tsx` | 全量从者图鉴页：网格/分栏双视图、官方职阶顺序排序、日服/新强化快捷筛 |
+| `src/components/ServantDetailPanel.tsx` | 从者全量详情面板：无和谐立绘/灵衣切换、精准区分强化本（`强化后/强化前`）与灵基切换技能（`1~2再临/3再临`、`帕拉丁/奥尔特瑙斯/常规`）、多条 NP 增加目标标注、主动与附加技能 A1–A5 真实等级表 |
+| `src/components/CeCodexPage.tsx` | 统一「礼装图鉴」页：9 维升降序排序、个人当前最高练度白值对比、日服未实装筛选 |
+| `src/components/TeamDrawer.tsx` | 冻结配队栏：`@container` 响应式排版全面适配小/中/大缩放、右侧 `×` 四行对齐、从者头像左下角 Cost（玛修可点切 `0C/16C`）+ 右下角 `N宝`、冠位双礼装等宽纯图标+右下 `[满]`、单行冠位绊装、「清空 ▾」分项清空菜单、助战冠位双礼装同槽互换 |
+| `src/components/LightweightButton.tsx` | 顶栏 `轻量` 快捷按钮，同步 `localStorage` 缓存关闭窗口行为消除首帧闪烁 |
+| `src/components/QuestPickerModal.tsx` | 固定高度关卡选择器：默认隐藏一次性与已结束的终章空想树追忆战（`isEnded`），点开关可查并打 `已结束` 标签，选戴冠战自动联动职阶筛选 |
 | `src/components/CePickerModal.tsx` | 固定高度配队槽位礼装选择器 |
-| `src/components/ResourceCenterModal.tsx` | 离线资源与设置中心：刷新图鉴、批量离线预下载图片、GitHub 更新检查与下载、关闭窗口默认行为三选一 |
-| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（严格使用纯国服数据，避免日服未来视污染个人资产统计） |
-| `src/components/FilterStepper.tsx` | 统一的「备选至少命中 − K +」步进器组件 |
-| `src/components/ImportModal.tsx` | 三合一数据导入中心（手动导入 / 目录监控 / 内置只读抓包 + ADB 双模式一键按钮与残留代理救援提示） |
+| `src/components/ResourceCenterModal.tsx` | 离线资源与设置中心：刷新图鉴、自定义图片缓存目录与跨盘符无损迁移进度条、批量离线下载、GitHub 更新下载、无闪烁关闭行为三选一 |
+| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（纯国服数据，遵循官方职阶顺序） |
+| `src/components/FilterStepper.tsx` | 紧凑固定高度 `h-7`「备选至少 − K/N +」步进器组件 |
+| `src/components/ImportModal.tsx` | 三合一数据导入与导出中心（一键抓包 / 目录监控 / 手动导入 + **导出最新脱敏抓包 JSON / 一键复制**，已自动合入局后实时增量，兼容 Chaldea 等第三方软件） |
 | `src/components/FgoIcons.tsx` | 游戏内官方职阶图标与 Buff 图标组件（资源位于 `public/fgo-icons/`） |
 
 ---
@@ -126,20 +126,26 @@ FGO 登录响应（`ac.php?_key=toplogin` 或 `login`）主体为 URL-encoded Ba
   - `userSvtAppendPassiveSkill`：按 `svtId` 解析 `unlockNums`（已解锁保底 Lv.1）；
   - 真实 FGO 协议采用 **100 起跳编号（`100..=104` 对应 A1–A5）**，解析器同时兼容 `100..=104` 与历史 `1..=5`，并同时扫描 `cache.replaced` 与 `cache.updated`，确保同从者多卡等级独立隔离。
 
-### 3.2 图鉴数据聚合与国/日服差分 (`master.rs`, `master_cn_v11.json`)
-采用**两波并发 + 指数退避重试**拉取 Atlas Academy CN/JP 导出文件并原子提交缓存 `master_cn_v11.json`：
+### 3.2 图鉴数据聚合与国/日服差分 (`master.rs`, `master_cn_v16.json`)
+采用**两波并发 + 指数退避重试**拉取 Atlas Academy CN/JP 导出文件并原子提交缓存 `master_cn_v16.json`：
 - **Wave 1（CN 核心）**：`CN/nice_servant.json`、`CN/nice_equip.json`、`CN/nice_item.json`、`CN/nice_command_code.json`、`CN/nice_enums.json`。
 - **Wave 2（时间差与日服差分，失败自动降级不影响 CN 主流程）**：
-  - `CN/nice_war.json`：提取全部国服强化本 `condQuestId` 的精确 `openedAt` 时间戳及关卡奖励灵衣开放时间；
-  - `CN/nice_shop.json`：提取灵衣商店开放权 `openedAt` 时间戳；
-  - `JP/nice_servant.json`、`JP/nice_equip.json`：识别日服未实装从者/礼装（`serverStatus = "jp_only"`）与国服已有从者的日服新增技能/宝具/灵衣强化（`availability = "jp_only"`）；
-- **国服预载时间差治理**：
-  - 若强化本 `condQuestId` 的 `openedAt > now_ts`，标记为 `cn_upcoming` 且不提前计入国服当前生效技能/宝具；
-  - 若从者灵衣尚未到开放时间或属于客户端预载但无国服 `hasCostume` 特性（如 `4000100` 奥尔加玛丽终章预载灵衣），在国服当前 `traits` 与 `stageTraits` 中严格剥离 `hasCostume`，仅保留在日服影子字段 `jpTraits` 中。
+  - `CN/nice_war.json`、`CN/nice_shop.json`：提取强化本与灵衣开放时间戳；
+  - `JP/nice_servant.json`、`JP/nice_equip.json`：识别日服未实装从者/礼装与日服强化差分；
+- **底层 `traitAdd`（`mstSvtIndividuality`）完整合并**：
+  - 过滤 `eventId > 0` 的活动临时标签，将 `limitCount = -1` 常驻特性同步合并至基础与全部灵基/灵衣变体（修复暗之高扬斯卡娅、光之高扬斯卡娅、玉藻前、梅柳齐娜、巴格斯特、Kingprotea 等 23 骑兽科从者及德拉科/兽埃列什基伽勒/术呆/玛修等特性），并将 `limitCount >= 0` 按灵基/灵衣精确映射。
+- **单技能多段充能精准累加 & 灵基切换技能识别**：
+  - `extract_skill_self_np` 按目标分组（`self_max + party_max`）累加自充与群充/单充，避免互斥分支重复累加；
+  - 区分 `strengthStatus == 0 && condQuestId == 0` 的灵基切换技能（奥尔加玛丽、托勒密、梅柳齐娜、玛修）与真正的强化本技能，防止误标「已强化 / 强化前 / 强化后」。
+- **国服预载时间差治理**：未到开放时间的强化本标记为 `cn_upcoming`，未开放预载灵衣在国服当前特性中严格剥离 `hasCostume`。
 
-### 3.3 本地离线图片缓存协议 (`img_cache.rs`)
+### 3.3 本地离线图片缓存协议与自定义迁移 (`img_cache.rs`)
 - 前端通过 `resolveFgoImageUrl()` 将 Atlas 图片地址改写为 `http://fgoimg.localhost/<type>/<path>`。
-- Rust 先查本地 `%APPDATA%/.../img_cache/` 磁盘缓存，未命中优先拉取 **JP 无和谐源** 并自动回退 **CN 源**，落盘后返回。
+- 默认存放于 `%APPDATA%/com.fgo.bond.tool/img_cache/`，可在资源中心手动指定自定义存放目录（持久化于 `AppSettings.imageCacheDir`）；切换路径时自动执行安全迁移（同盘符原子重命名，跨盘符逐文件复制+大小校验+进度推送后再清理旧目录，且拒绝父子目录重叠与下载中并发迁移）。
+
+### 3.4 脱敏原始抓包持久化与第三方导出 (`parser.rs` & `db.rs`)
+- 每次全量抓包/目录监控/手动导入均调用 `sanitize_raw_ac_packet` 剔除 `sign`、`authKey`、`secretKey`、`sessionId`、`skey`、`ticket`、`accessToken` 等敏感凭据后持久化至 SQLite `latest_raw_packet`；
+- 挂机实时增量同步期间，每次局后增量包同步调用 `merge_raw_ac_incremental` 按 FGO 各表主键实时合并回 `cache.replaced`，用户在抓包弹窗可随时导出最新标准 `ac.php` JSON 文件或一键复制到剪贴板供 Chaldea 等第三方规划器使用。
 
 ---
 
@@ -201,4 +207,9 @@ cd .. && npm test && npm run build
 npm run tauri build -- --no-bundle
 ```
 
-产物位于 `src-tauri/target/release/fgo-bond-tool.exe`。
+产物位于 `src-tauri/target/release/fgo-bond-tool.exe`；本地发布交付与 GitHub Release 附件本体统一命名为 `FGO御主工具箱.exe`（不附加版本号后缀），同步存放至 `E:\FGO御主工具箱\FGO御主工具箱.exe`。
+
+### 发布流程备忘
+1. 完成前后端单测与 `npm run tauri build` 编译，将产物复制为 `E:\FGO御主工具箱\FGO御主工具箱.exe`；
+2. 提交代码并打版本标签（如 `git tag -a v0.8.2 -m "v0.8.2"`），执行 `git push origin main && git push origin v0.8.2`；
+3. 本机未安装 `gh` CLI 时，可直接通过内置浏览器打开 `https://github.com/kmc130908/fgo-master-toolkit/releases/new?tag=v0.8.2` 填写更新日志、上传 `FGO御主工具箱.exe` 并发布正式 Release。

@@ -4,6 +4,24 @@ import { Check, Feather, Minimize2, Power } from "lucide-react";
 
 export type CloseBehavior = "exit" | "tray" | "lightweight";
 
+const CLOSE_BEHAVIOR_CACHE_KEY = "fgo-close-behavior";
+
+export function readCachedCloseBehavior(): CloseBehavior | null {
+  try {
+    const raw = localStorage.getItem(CLOSE_BEHAVIOR_CACHE_KEY);
+    if (raw === "exit" || raw === "tray" || raw === "lightweight") {
+      return raw;
+    }
+  } catch {}
+  return null;
+}
+
+export function writeCachedCloseBehavior(val: CloseBehavior): void {
+  try {
+    localStorage.setItem(CLOSE_BEHAVIOR_CACHE_KEY, val);
+  } catch {}
+}
+
 interface CloseBehaviorOption {
   value: CloseBehavior;
   shortLabel: string;
@@ -37,7 +55,9 @@ export const LightweightButton: React.FC<LightweightButtonProps> = ({
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [behavior, setBehavior] = useState<CloseBehavior>("exit");
+  const [behavior, setBehavior] = useState<CloseBehavior | null>(() =>
+    readCachedCloseBehavior()
+  );
   const [savingBehavior, setSavingBehavior] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -50,6 +70,7 @@ export const LightweightButton: React.FC<LightweightButtonProps> = ({
         current === "lightweight"
       ) {
         setBehavior(current);
+        writeCachedCloseBehavior(current);
       }
     } catch (e) {
       console.error("get_close_behavior failed:", e);
@@ -109,6 +130,7 @@ export const LightweightButton: React.FC<LightweightButtonProps> = ({
         behavior: next,
       });
       setBehavior(saved);
+      writeCachedCloseBehavior(saved);
       setMenuOpen(false);
     } catch (e) {
       console.error("set_close_behavior failed:", e);

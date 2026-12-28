@@ -215,6 +215,8 @@ pub struct ServantSkillDetail {
     pub cond_quest_id: u32,
     #[serde(default)]
     pub open_at: Option<i64>,
+    #[serde(default)]
+    pub form_label: String, // e.g. "1~2再临" / "3再临" / "帕拉丁" / "奥尔特瑙斯" / "常规" (empty for normal rank-up)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +482,8 @@ pub struct MasterQuest {
     pub classes: Vec<String>,
     #[serde(default = "default_true")]
     pub is_repeatable: bool,
+    #[serde(default)]
+    pub is_ended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +568,8 @@ pub struct CustomTeamSlot {
     pub is_support: bool,
     pub personal_bonus: f64,
     pub aura_bonus: f64,
+    #[serde(default)]
+    pub cost_override: Option<u32>, // e.g. Mash Paladin form (16 Cost vs default 0 Cost)
 }
 
 fn default_bond_ce_mode() -> String {
@@ -618,6 +624,8 @@ pub struct AppSettings {
     pub last_quest_id: Option<u32>,
     #[serde(default)]
     pub last_quest_category: String,
+    #[serde(default)]
+    pub image_cache_dir: String,
 }
 
 impl Default for AppSettings {
@@ -634,6 +642,7 @@ impl Default for AppSettings {
             last_quest_label: String::new(),
             last_quest_id: None,
             last_quest_category: String::new(),
+            image_cache_dir: String::new(),
         }
     }
 }
@@ -650,6 +659,7 @@ pub struct AppSettingsPatch {
     /// Outer Option = field provided; inner Option = Some(id) or None to clear
     pub last_quest_id: Option<Option<u32>>,
     pub last_quest_category: Option<String>,
+    pub image_cache_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -713,4 +723,17 @@ pub struct AccountSnapshotSummary {
     pub source_type: String,
     pub source_label: String,
     pub imported_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawPacketMeta {
+    pub updated_at: String,
+    pub source_type: String,
+    pub source_label: String,
+    pub master_name: String,
+    pub master_lv: u32,
+    pub servant_count: u32,
+    pub incremental_updates: u32,
+    pub size_bytes: usize,
 }

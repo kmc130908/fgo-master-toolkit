@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   X,
   Save,
@@ -15,6 +15,8 @@ import {
   CalendarHeart,
   Search,
   BookOpen,
+  ChevronDown,
+  UserMinus,
 } from "lucide-react";
 import {
   CeHolding,
@@ -86,6 +88,8 @@ interface TeamDrawerProps {
   onDeleteCustomTeam: (id: string) => Promise<void>;
   onCopyInGameDeckToDraft: (deck: InGameDeck) => void;
   onOpenServantDetail?: (svtId: number) => void;
+  mashPaladinMode?: boolean;
+  onToggleMashPaladin?: () => void;
   embedded?: boolean;
 }
 
@@ -125,6 +129,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   onDeleteCustomTeam,
   onCopyInGameDeckToDraft,
   onOpenServantDetail,
+  mashPaladinMode = false,
+  onToggleMashPaladin,
   embedded = false,
 }) => {
   const { activeDrag, hoverTarget, beginPointerDrag, registerHandlers } =
@@ -132,6 +138,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
 
   const [presetTab, setPresetTab] = useState<"custom" | "ingame">("custom");
   const [showPresets, setShowPresets] = useState(false);
+  const [clearMenuOpen, setClearMenuOpen] = useState(false);
+  const clearMenuRef = useRef<HTMLDivElement | null>(null);
   const [teamName, setTeamName] = useState("");
   const [saving, setSaving] = useState(false);
   const [questPickerOpen, setQuestPickerOpen] = useState(false);
@@ -155,7 +163,15 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    const close = () => setSlotMenu(null);
+    const close = (e: MouseEvent) => {
+      setSlotMenu(null);
+      if (
+        clearMenuRef.current &&
+        !clearMenuRef.current.contains(e.target as Node)
+      ) {
+        setClearMenuOpen(false);
+      }
+    };
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
   }, []);
@@ -222,7 +238,14 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         onChangeSlots(next);
       },
       onDropServantToTeam: (svtId, targetPos) => {
-        const next = applyServantDropToSlots(slots, svtId, targetPos);
+        const defaultCostOv =
+          svtId === 800100 && mashPaladinMode ? 16 : undefined;
+        const next = applyServantDropToSlots(
+          slots,
+          svtId,
+          targetPos,
+          defaultCostOv
+        );
         onChangeSlots(next);
       },
       onSwapTeamSlots: (fromPos, toPos) => {
@@ -242,8 +265,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         const src = slots[fromPos];
         const dst = slots[toPos];
         if (!src || !dst) return;
-        // Strict safety guard: Support CE cannot move to or from own servants
-        if (src.isSupport || dst.isSupport) return;
+        // Support CE cannot move to or from own servants; allow Grand Support CE1 <-> CE2 swap within same slot
+        if (src.isSupport !== dst.isSupport) return;
+        if (src.isSupport && fromPos !== toPos) return;
         const srcCe = fromWhich === "ce1" ? src.ceId : src.secondCeId;
         const srcMlb = fromWhich === "ce1" ? src.ceMlb : src.secondCeMlb;
         const dstCe = toWhich === "ce1" ? dst.ceId : dst.secondCeId;
@@ -360,6 +384,34 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     onChangeSlots(next);
   };
 
+  const clearServantsOnly = () => {
+    onChangeSlots(
+      slots.map((s) => ({
+        ...s,
+        svtId: null,
+        costOverride: undefined,
+        grandBondCeMode: "none",
+        personalBonus: 0,
+        auraBonus: 0,
+      }))
+    );
+    setClearMenuOpen(false);
+  };
+
+  const clearCesOnly = () => {
+    onChangeSlots(
+      slots.map((s) => ({
+        ...s,
+        ceId: null,
+        ceMlb: undefined,
+        secondCeId: null,
+        secondCeMlb: undefined,
+        grandBondCeMode: "none",
+      }))
+    );
+    setClearMenuOpen(false);
+  };
+
   const clearTeam = () => {
     onChangeSlots(
       Array.from({ length: 6 }, (_, i) => ({
@@ -374,6 +426,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         auraBonus: 0,
       }))
     );
+    setClearMenuOpen(false);
   };
 
   const handleSave = async () => {
@@ -407,7 +460,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
       hoverTarget.which === which;
     const isForbidden = isDropTarget && hoverTarget.forbidden;
     const isAccepting = isDropTarget && !hoverTarget.forbidden;
-    const canDragCeOut = !isSupport && Boolean(ce);
+    const canDragCeOut =
+      (!isSupport || Boolean(slots[pos]?.isGrand)) && Boolean(ce);
 
     const isGrandFreeCe = which === "ce2" && !isSupport;
     const ceEval = evalResult.slots[pos]?.ceEvaluations?.[which] ?? null;
@@ -459,7 +513,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     const tooltipText = ce
       ? `${ce.name} (${isGrandFreeCe ? "0C · 冠位第2礼装免Cost" : `C${ce.cost}`})\n${ce.detail}\n${
           isSupport
-            ? "（助战礼装：可点击更换或从礼装页拖入，不可与自有从者礼装互换）"
+            ? slots[pos]?.isGrand
+              ? "（助战冠位礼装：可点击更换或在本槽内互换位置，不可与自有从者礼装互换）"
+              : "（助战礼装：可点击更换或从礼装页拖入，不可与自有从者礼装互换）"
             : "（点击更换｜按住可拖到其他自有从者互换礼装｜点右侧 × 单独卸下）"
         }`
       : `${placeholder}（点击选择或从礼装页直接拖入）`;
@@ -473,6 +529,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           kind: "team-ce",
           fromPos: pos,
           fromWhich: which,
+          fromSupport: isSupport,
           ceId: ce.id,
           name: ce.name,
           face: resolveFgoImageUrl(ce.face),
@@ -495,7 +552,25 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
       borderStyle: isDropTarget ? "dashed" : "solid",
     };
 
+    const compactBonusLabel = (raw?: string): string => {
+      if (!raw) return "";
+      return raw
+        .replace(/^特性/, "✧")
+        .replace(/^助战/, "")
+        .replace(/（[^）]*）/g, "")
+        .trim();
+    };
+    const compactInactiveLabel = (raw?: string): string => {
+      if (!raw) return "";
+      if (raw.includes("重复")) return "重复";
+      if (raw.includes("助战")) return "助无效";
+      if (raw.includes("活动")) return "活动限";
+      return raw.slice(0, 4);
+    };
+
     if (compact) {
+      const shortVal = compactBonusLabel(ceEval?.effectiveBonusText);
+      const shortInactive = compactInactiveLabel(ceEval?.inactiveReason);
       return (
         <div
           role="button"
@@ -513,14 +588,14 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           }}
           onPointerDown={handleCePointerDown}
           title={tooltipText}
-          className={`relative min-w-0 w-full rounded-lg p-1 flex flex-col justify-center gap-0.5 text-left transition-colors duration-150 border ${
+          className={`relative min-w-0 w-full overflow-hidden rounded-lg px-1 py-1 flex flex-col justify-center gap-0.5 text-left transition-colors duration-150 border ${
             canDragCeOut ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
           }`}
           style={cellSurfaceStyle}
         >
           {ce ? (
             <>
-              <div className="flex items-center gap-1 min-w-0 pr-3.5">
+              <div className="flex items-center gap-1 min-w-0 pr-4">
                 <div className="relative w-6 h-6 shrink-0">
                   <img
                     src={resolveFgoImageUrl(ce.face)}
@@ -529,59 +604,43 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     className="w-6 h-6 rounded border object-cover"
                     style={{ borderColor: "var(--rarity-5)" }}
                   />
-                  {isGrandFreeCe && (
-                    <span className="absolute -bottom-0.5 -right-0.5 px-0.5 rounded bg-emerald-950/95 border border-emerald-400/70 text-[0.5625rem] font-bold leading-none text-emerald-200">
-                      0C
-                    </span>
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div
-                    className="text-[0.6875rem] font-medium truncate leading-tight"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    {ce.name}
-                  </div>
-                  <div
-                    className="text-[0.625rem] truncate leading-tight"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    {ceEval?.effectiveBonusText ? (
-                      <span
-                        className="font-semibold"
-                        style={{ color: "var(--status-bond)" }}
-                      >
-                        {ceEval.effectiveBonusText}
-                      </span>
-                    ) : ceEval?.inactiveReason ? (
-                      <span
-                        className="font-medium"
-                        style={{ color: "var(--status-danger)" }}
-                      >
-                        {ceEval.inactiveReason}
-                      </span>
-                    ) : isGrandFreeCe ? (
-                      <span style={{ color: "var(--status-safe)" }}>0C免</span>
-                    ) : isSupport ? (
-                      <span>助战</span>
-                    ) : (
-                      <span>C{ce.cost}</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              {hasMlbDiff && !isDuplicateIgnored && (
-                <div className="flex items-center justify-between gap-1 text-[0.625rem] leading-none pt-0.5">
                   <span
-                    className="truncate"
-                    style={{
-                      color: isGrandFreeCe
-                        ? "var(--status-safe)"
-                        : "var(--text-muted)",
-                    }}
+                    className={`absolute -bottom-0.5 -left-0.5 px-0.5 rounded text-[8px] font-bold leading-none border ${
+                      isGrandFreeCe
+                        ? "bg-emerald-950/95 border-emerald-400/70 text-emerald-200"
+                        : isSupport
+                        ? "bg-sky-950/95 border-sky-400/70 text-sky-200"
+                        : "bg-slate-900/90 border-slate-400/50 text-slate-100"
+                    }`}
                   >
-                    {isGrandFreeCe ? "0C" : isSupport ? "助战" : `C${ce.cost}`}
+                    {isGrandFreeCe ? "0C" : isSupport ? "助" : `C${ce.cost}`}
                   </span>
+                </div>
+                <span
+                  className="text-[10px] font-medium truncate leading-tight hidden @[195px]:inline min-w-0 flex-1"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {ce.name}
+                </span>
+              </div>
+              <div
+                className="flex items-center justify-between gap-0.5 text-[10px] leading-tight font-semibold tabular-nums min-w-0"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span className="truncate min-w-0">
+                  {shortVal ? (
+                    <span style={{ color: "var(--status-bond)" }}>{shortVal}</span>
+                  ) : shortInactive ? (
+                    <span style={{ color: "var(--status-danger)" }}>
+                      {shortInactive}
+                    </span>
+                  ) : isGrandFreeCe ? (
+                    <span style={{ color: "var(--status-safe)" }}>0C免</span>
+                  ) : (
+                    <span>C{ce.cost}</span>
+                  )}
+                </span>
+                {hasMlbDiff && !isDuplicateIgnored && (
                   <button
                     type="button"
                     onPointerDown={(e) => e.stopPropagation()}
@@ -592,19 +651,19 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       else updateSlot(pos, { secondCeMlb: nextMlb });
                     }}
                     title={mlbBtnTitle}
-                    className="shrink-0 whitespace-nowrap px-1 py-0.2 rounded border text-[0.625rem] font-semibold cursor-pointer"
+                    className="shrink-0 whitespace-nowrap px-1 py-0.2 rounded border text-[9px] font-semibold cursor-pointer leading-tight"
                     style={mlbBtnStyle}
                   >
                     {!effectiveMlb
-                      ? "未满"
+                      ? "未"
                       : isSimulatedMlb
-                      ? "模拟"
+                      ? "拟"
                       : isAssumedMlb
-                      ? "默满"
-                      : "满破"}
+                      ? "默"
+                      : "满"}
                   </button>
-                </div>
-              )}
+                )}
+              </div>
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
@@ -616,15 +675,15 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     updateSlot(pos, { secondCeId: null, secondCeMlb: undefined });
                 }}
                 title="单独卸下此礼装"
-                className="absolute top-0.5 right-0.5 p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer transition-colors"
+                className="absolute top-0.5 right-[3px] w-4 h-4 inline-flex items-center justify-center rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer transition-colors"
                 style={{ color: "var(--text-muted)" }}
               >
-                <X className="w-2.5 h-2.5" />
+                <X className="w-3 h-3" />
               </button>
             </>
           ) : (
             <div
-              className="flex items-center justify-center gap-1 text-[10px] py-1 min-w-0"
+              className="flex items-center justify-center gap-0.5 text-[10px] py-1 min-w-0"
               style={{
                 color: isForbidden
                   ? "var(--status-danger)"
@@ -636,11 +695,11 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
               <ImagePlus className="w-3 h-3 shrink-0" />
               <span className="truncate">
                 {isForbidden
-                  ? "不可互换"
+                  ? "禁换"
                   : isAccepting
-                  ? "松手装备"
+                  ? "装备"
                   : which === "ce2"
-                  ? "礼装2(0C)"
+                  ? "0C礼"
                   : "礼装1"}
               </span>
             </div>
@@ -666,52 +725,61 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         }}
         onPointerDown={handleCePointerDown}
         title={tooltipText}
-        className={`w-full rounded-lg px-1.5 py-1 flex items-center gap-1.5 text-left transition-colors duration-150 border ${
+        className={`w-full rounded-lg pl-1.5 pr-[3px] py-1 flex items-center gap-1.5 text-left transition-colors duration-150 border ${
           canDragCeOut ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
         }`}
         style={cellSurfaceStyle}
       >
         {ce ? (
           <>
-            <img
-              src={resolveFgoImageUrl(ce.face)}
-              alt={ce.name}
-              draggable={false}
-              className="w-6 h-6 rounded border object-cover shrink-0"
-              style={{ borderColor: "var(--rarity-5)" }}
-            />
+            <div className="relative w-6 h-6 shrink-0">
+              <img
+                src={resolveFgoImageUrl(ce.face)}
+                alt={ce.name}
+                draggable={false}
+                className="w-6 h-6 rounded border object-cover"
+                style={{ borderColor: "var(--rarity-5)" }}
+              />
+              <span
+                className={`absolute -bottom-0.5 -left-0.5 px-0.5 rounded text-[8px] font-bold leading-none border ${
+                  isGrandFreeCe
+                    ? "bg-emerald-950/95 border-emerald-400/70 text-emerald-200"
+                    : isSupport
+                    ? "bg-sky-950/95 border-sky-400/70 text-sky-200"
+                    : "bg-slate-900/90 border-slate-400/50 text-slate-100"
+                }`}
+              >
+                {isGrandFreeCe ? "0C" : isSupport ? "助" : `C${ce.cost}`}
+              </span>
+            </div>
             <div className="min-w-0 flex-1">
               <div
-                className="text-[0.6875rem] font-medium truncate leading-tight"
+                className="text-[11px] font-medium truncate leading-tight"
                 style={{ color: "var(--text-primary)" }}
               >
                 {ce.name}
               </div>
               <div
-                className="text-[0.6875rem] leading-tight flex items-center gap-1 min-w-0"
+                className="text-[10px] leading-tight flex items-center gap-1 min-w-0 mt-0.5"
                 style={{ color: "var(--text-secondary)" }}
               >
-                <span className="truncate min-w-0">
-                  {isGrandFreeCe ? (
-                    <span style={{ color: "var(--status-safe)" }}>0C免</span>
-                  ) : (
-                    <>C{ce.cost}</>
-                  )}
+                <span className="truncate min-w-0 font-semibold tabular-nums">
                   {ceEval?.effectiveBonusText ? (
-                    <span
-                      className="ml-1 font-medium"
-                      style={{ color: "var(--status-bond)" }}
-                    >
-                      {ceEval.effectiveBonusText}
+                    <span style={{ color: "var(--status-bond)" }}>
+                      <span className="hidden @[175px]:inline">
+                        {ceEval.effectiveBonusText}
+                      </span>
+                      <span className="@[175px]:hidden">
+                        {compactBonusLabel(ceEval.effectiveBonusText)}
+                      </span>
                     </span>
                   ) : ceEval?.inactiveReason ? (
-                    <span
-                      className="ml-1 font-medium"
-                      style={{ color: "var(--status-danger)" }}
-                    >
-                      [{ceEval.inactiveReason}]
+                    <span style={{ color: "var(--status-danger)" }}>
+                      [{compactInactiveLabel(ceEval.inactiveReason)}]
                     </span>
-                  ) : null}
+                  ) : (
+                    <span>{isGrandFreeCe ? "0C免" : `C${ce.cost}`}</span>
+                  )}
                 </span>
                 {hasMlbDiff && !isDuplicateIgnored && (
                   <button
@@ -724,16 +792,27 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       else updateSlot(pos, { secondCeMlb: nextMlb });
                     }}
                     title={mlbBtnTitle}
-                    className="shrink-0 whitespace-nowrap px-1 rounded border text-[0.625rem] font-semibold cursor-pointer"
+                    className="shrink-0 whitespace-nowrap px-1 rounded border text-[9px] font-semibold cursor-pointer leading-tight"
                     style={mlbBtnStyle}
                   >
-                    {!effectiveMlb
-                      ? "未满破"
-                      : isSimulatedMlb
-                      ? "模拟满破"
-                      : isAssumedMlb
-                      ? "默认满破"
-                      : "满破"}
+                    <span className="hidden @[175px]:inline">
+                      {!effectiveMlb
+                        ? "未满破"
+                        : isSimulatedMlb
+                        ? "模拟"
+                        : isAssumedMlb
+                        ? "默认满"
+                        : "满破"}
+                    </span>
+                    <span className="@[175px]:hidden">
+                      {!effectiveMlb
+                        ? "未"
+                        : isSimulatedMlb
+                        ? "拟"
+                        : isAssumedMlb
+                        ? "默"
+                        : "满"}
+                    </span>
                   </button>
                 )}
               </div>
@@ -747,7 +826,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 else updateSlot(pos, { secondCeId: null, secondCeMlb: undefined });
               }}
               title="单独卸下此礼装"
-              className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
+              className="w-4 h-4 inline-flex items-center justify-center rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
               style={{ color: "var(--text-muted)" }}
             >
               <X className="w-3 h-3" />
@@ -794,29 +873,21 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         {/* Summary & Controls Bar */}
         <div className="px-4 py-2 border-b chaldea-divider flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <div
-              className="flex items-center gap-1.5 font-semibold text-xs"
-              style={{ color: "var(--accent-gold)" }}
-            >
-              <Users className="w-4 h-4" />
-              冻结配队栏
-            </div>
-
             {/* Quest Picker + Base Bond */}
             <div className="flex items-center gap-1 text-xs">
               <button
                 onClick={() => setQuestPickerOpen(true)}
                 title={selectedQuestLabel || "从国服关卡表选择基础羁绊"}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-medium transition-colors duration-150"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-medium transition-colors duration-150 cursor-pointer"
                 style={{
                   background: "var(--accent-gold-bg)",
                   borderColor: "var(--accent-gold-border)",
                   color: "var(--accent-gold)",
                 }}
               >
-                <MapPin className="w-3 h-3" />
+                <MapPin className="w-3 h-3 shrink-0" />
                 {selectedQuestLabel ? (
-                  <span className="max-w-[115px] truncate">
+                  <span className="max-w-[230px] truncate">
                     {selectedQuestLabel}
                   </span>
                 ) : (
@@ -1047,14 +1118,76 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             >
               方案 ({customTeams.length}/{inGameDecks.length})
             </button>
-            <button
-              onClick={clearTeam}
-              title="清空当前编队"
-              className="p-1 rounded-lg hover:bg-[var(--bg-subtle)]"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
+            <div ref={clearMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setClearMenuOpen((prev) => !prev);
+                }}
+                title="清空从者 / 清空礼装 / 清空全部"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs border transition-colors duration-150 cursor-pointer hover:bg-[var(--bg-subtle)]"
+                style={
+                  clearMenuOpen
+                    ? {
+                        background: "var(--status-danger-bg)",
+                        borderColor: "var(--status-danger)",
+                        color: "var(--status-danger)",
+                      }
+                    : {
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }
+                }
+              >
+                <RotateCcw className="w-3 h-3" />
+                清空
+                <ChevronDown className="w-3 h-3 opacity-75" />
+              </button>
+              {clearMenuOpen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-0 top-full mt-1 z-40 w-36 rounded-xl border shadow-xl p-1 flex flex-col gap-0.5 text-xs"
+                  style={{
+                    background: "var(--bg-panel-solid)",
+                    borderColor: "var(--border-strong)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={clearServantsOnly}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                    style={{ color: "var(--text-primary)" }}
+                    title="仅卸下全部从者，保留礼装、冠位与助战位设置"
+                  >
+                    <UserMinus className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                    清空从者
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearCesOnly}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                    style={{ color: "var(--text-primary)" }}
+                    title="仅卸下全部礼装（含冠位副礼装），保留从者与冠位设置"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                    清空礼装
+                  </button>
+                  <div className="my-0.5 border-t chaldea-divider" />
+                  <button
+                    type="button"
+                    onClick={clearTeam}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 hover:bg-[var(--status-danger-bg)] cursor-pointer transition-colors font-medium"
+                    style={{ color: "var(--status-danger)" }}
+                    title="清空整支队伍（从者、礼装、冠位与加成全部重置）"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    清空全部
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               onClick={onClose}
               className="p-1 rounded-lg hover:bg-[var(--bg-subtle)]"
@@ -1066,7 +1199,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         </div>
 
         {/* 6 Team Slots with Custom Pointer Drag-to-Swap */}
-        <div className="p-2.5 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+        <div className="p-2 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-1.5">
           {slots.map((slot, idx) => {
             const normSvtId = normalizeServantId(slot.svtId);
             const svt = normSvtId ? servantMap.get(normSvtId) : undefined;
@@ -1165,7 +1298,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   borderStyle: isSlotDropHover ? "dashed" : "solid",
                   opacity: isBeingDragged ? 0.55 : 1,
                 }}
-                className="rounded-xl border p-2 flex flex-col gap-1.5 text-xs select-none transition-[border-color,background-color,opacity] duration-150"
+                className="@container rounded-xl border p-1.5 flex flex-col gap-1.5 text-xs select-none transition-[border-color,background-color,opacity] duration-150"
               >
                 {/* Layer C — Compact Single-Line Draggable Slot Header */}
                 <div
@@ -1173,7 +1306,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   className="flex items-center justify-between gap-1 flex-nowrap min-w-0 cursor-grab active:cursor-grabbing"
                 >
                   <span
-                    className="text-[0.75rem] font-bold flex items-center gap-0.5 whitespace-nowrap shrink-0 tabular-nums"
+                    className="text-[11px] font-bold flex items-center gap-0.5 whitespace-nowrap shrink-0 tabular-nums"
                     style={{
                       color: isFront
                         ? "var(--text-primary)"
@@ -1188,7 +1321,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     <GripHorizontal className="w-3 h-3 opacity-55 shrink-0" />
                     {idx + 1}
                   </span>
-                  <div className="flex items-center gap-1 shrink-0 flex-nowrap">
+                  <div className="flex items-center gap-1 pr-1 shrink-0 flex-nowrap">
                     <button
                       type="button"
                       onPointerDown={(e) => e.stopPropagation()}
@@ -1202,8 +1335,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         })
                       }
                       title="切换冠位模式（2张自选礼装并排 + 专属10绊礼装）"
-                      className={`inline-flex items-center gap-0.5 rounded border text-[0.625rem] leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                        slot.isGrand ? "px-1.5 py-0.5 font-semibold" : "p-0.5"
+                      className={`inline-flex items-center gap-0.5 rounded border text-[10px] leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        slot.isGrand
+                          ? "p-0.5 @[172px]:px-1.5 font-semibold"
+                          : "p-0.5"
                       }`}
                       style={
                         slot.isGrand
@@ -1220,7 +1355,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       }
                     >
                       <Crown className="w-3 h-3 shrink-0" />
-                      {slot.isGrand && <span>冠位</span>}
+                      {slot.isGrand && (
+                        <span className="hidden @[172px]:inline">冠位</span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -1228,7 +1365,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       onClick={() =>
                         updateSlot(idx, { isSupport: !slot.isSupport })
                       }
-                      className="px-1 py-0.5 rounded text-[0.625rem] leading-none border whitespace-nowrap shrink-0 cursor-pointer"
+                      title={
+                        slot.isSupport
+                          ? "当前为助战位（点击取消助战）"
+                          : "点击设为助战位"
+                      }
+                      className="px-1 py-0.5 rounded text-[10px] leading-none border whitespace-nowrap shrink-0 cursor-pointer"
                       style={
                         slot.isSupport
                           ? {
@@ -1244,7 +1386,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             }
                       }
                     >
-                      {slot.isSupport ? "助战" : "设助"}
+                      <span className="hidden @[172px]:inline">
+                        {slot.isSupport ? "助战" : "设助"}
+                      </span>
+                      <span className="@[172px]:hidden">助</span>
                     </button>
                     {(slot.svtId || slot.ceId || slot.secondCeId) && (
                       <button
@@ -1253,6 +1398,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         onClick={() =>
                           updateSlot(idx, {
                             svtId: null,
+                            costOverride: undefined,
                             ceId: null,
                             secondCeId: null,
                             grandBondCeMode: "none",
@@ -1261,7 +1407,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           })
                         }
                         title="清空整槽（从者与礼装）"
-                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] transition-colors cursor-pointer shrink-0"
+                        className="w-4 h-4 inline-flex items-center justify-center rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] transition-colors cursor-pointer shrink-0"
                         style={{ color: "var(--text-muted)" }}
                       >
                         <X className="w-3 h-3" />
@@ -1313,83 +1459,116 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   }}
                   className={`rounded-lg border transition-[border-color,background-color,opacity] duration-150 ${
                     svt
-                      ? "p-0.5 cursor-grab active:cursor-grabbing"
+                      ? "pl-0.5 pr-[3px] py-0.5 cursor-grab active:cursor-grabbing"
                       : "cursor-grab active:cursor-grabbing"
                   }`}
                 >
                   {svt ? (
-                    <div className="flex items-center gap-1.5">
-                      <img
-                        src={resolveFgoImageUrl(svt.master.face)}
-                        alt={svt.master.name}
-                        draggable={false}
-                        className="w-8 h-8 rounded border object-cover shrink-0"
-                        style={{
-                          borderColor: slot.isSupport
-                            ? "var(--accent-cyan-border)"
-                            : "var(--rarity-5)",
-                        }}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1">
-                          <div
-                            className="font-medium truncate text-[0.75rem]"
-                            style={{ color: "var(--text-primary)" }}
-                          >
-                            {svt.master.name}
-                          </div>
-                          {slot.isSupport ? (
-                            <span
-                              className="shrink-0 px-1 py-0 rounded text-[0.625rem] font-bold leading-tight whitespace-nowrap"
-                              style={{
-                                background: "var(--accent-cyan-bg)",
-                                color: "var(--accent-cyan)",
-                              }}
-                            >
-                              助战
-                            </span>
-                          ) : (
-                            svt.bestOwned && (
-                              <span
-                                className="shrink-0 px-1 py-0 rounded text-[0.625rem] font-bold leading-tight whitespace-nowrap"
-                                style={{
-                                  background:
-                                    svt.bestOwned.npLv >= 5
-                                      ? "var(--accent-gold-bg)"
-                                      : "var(--accent-cyan-bg)",
-                                  color:
-                                    svt.bestOwned.npLv >= 5
-                                      ? "var(--accent-gold)"
-                                      : "var(--accent-cyan)",
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="relative w-8 h-8 shrink-0">
+                        <img
+                          src={resolveFgoImageUrl(svt.master.face)}
+                          alt={svt.master.name}
+                          draggable={false}
+                          className="w-8 h-8 rounded border object-cover"
+                          style={{
+                            borderColor: slot.isSupport
+                              ? "var(--accent-cyan-border)"
+                              : "var(--rarity-5)",
+                          }}
+                        />
+                        {(() => {
+                          const effCost =
+                            !slot.isSupport &&
+                            typeof slot.costOverride === "number" &&
+                            slot.costOverride >= 0
+                              ? slot.costOverride
+                              : svt.master.cost;
+                          const isMashOwn =
+                            !slot.isSupport && svt.master.id === 800100;
+                          if (isMashOwn) {
+                            const isPaladin = effCost >= 16;
+                            return (
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextCost = isPaladin ? undefined : 16;
+                                  updateSlot(idx, { costOverride: nextCost });
+                                  if (onToggleMashPaladin && isPaladin === mashPaladinMode) {
+                                    onToggleMashPaladin();
+                                  }
                                 }}
+                                className={`absolute -bottom-0.5 -left-0.5 px-0.5 rounded border text-[8px] font-bold leading-none cursor-pointer transition-colors ${
+                                  isPaladin
+                                    ? "bg-amber-400/95 border-amber-200 text-slate-950"
+                                    : "bg-slate-900/90 border-slate-400/50 text-slate-100 hover:border-amber-300"
+                                }`}
+                                title={`玛修当前：${isPaladin ? "帕拉丁 (16 Cost)" : "常规/奥尔特瑙斯 (0 Cost)"}｜点击切换 0C ↔ 16C`}
                               >
-                                宝{svt.bestOwned.npLv}
-                              </span>
-                            )
-                          )}
+                                C{effCost}
+                              </button>
+                            );
+                          }
+                          return (
+                            <span
+                              className={`absolute -bottom-0.5 -left-0.5 px-0.5 rounded border text-[8px] font-bold leading-none ${
+                                slot.isSupport
+                                  ? "bg-sky-950/95 border-sky-400/70 text-sky-200"
+                                  : "bg-slate-900/90 border-slate-400/50 text-slate-100"
+                              }`}
+                              title={
+                                slot.isSupport
+                                  ? "助战不计自费 (0 Cost)"
+                                  : `编队 Cost: ${effCost}`
+                              }
+                            >
+                              {slot.isSupport ? "0C" : `C${effCost}`}
+                            </span>
+                          );
+                        })()}
+                        {slot.isSupport ? (
+                          <span className="absolute -bottom-0.5 -right-0.5 px-0.5 rounded bg-sky-900/95 border border-sky-400/75 text-[8px] font-bold leading-none text-sky-100">
+                            助
+                          </span>
+                        ) : (
+                          svt.bestOwned && (
+                            <span
+                              className={`absolute -bottom-0.5 -right-0.5 px-0.5 rounded border text-[8px] font-bold leading-none ${
+                                svt.bestOwned.npLv >= 5
+                                  ? "bg-amber-400/95 border-amber-200 text-slate-950"
+                                  : "bg-slate-900/90 border-sky-400/70 text-sky-200"
+                              }`}
+                            >
+                              {svt.bestOwned.npLv}宝
+                            </span>
+                          )
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="font-medium truncate text-[11px] leading-tight"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {svt.master.name}
                         </div>
                         <div
-                          className="text-[0.6875rem] truncate flex items-center gap-1"
+                          className="text-[10px] leading-tight flex items-center gap-1 min-w-0 mt-0.5"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          {slot.isSupport ? (
-                            <span>
-                              {getClassDisplayLabel(svt.master.className)} · 0C
-                              不计自费
-                            </span>
-                          ) : (
-                            <span>
-                              {getClassDisplayLabel(svt.master.className)} · C
-                              {svt.master.cost} · 绊{svt.bondRank}/{svt.bondCap}
-                            </span>
-                          )}
+                          <span className="truncate min-w-0">
+                            {slot.isSupport
+                              ? `${getClassDisplayLabel(svt.master.className)}`
+                              : `${getClassDisplayLabel(svt.master.className)} 绊${svt.bondRank}/${svt.bondCap}`}
+                          </span>
                           {svt.master.npForms?.[0] && (
                             <span
                               style={{
                                 color: npCardStyle(svt.master.npForms[0].card)
                                   .text,
                               }}
-                              className="font-semibold shrink-0"
+                              className="font-semibold shrink-0 whitespace-nowrap"
                             >
                               {npCardStyle(svt.master.npForms[0].card).short}
                               {npTargetShort(svt.master.npForms[0].targetType)}
@@ -1405,9 +1584,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           updateSlot(
                             idx,
                             slot.isSupport
-                              ? { svtId: null }
+                              ? { svtId: null, costOverride: undefined }
                               : {
                                   svtId: null,
+                                  costOverride: undefined,
                                   personalBonus: 0,
                                   auraBonus: 0,
                                   grandBondCeMode: "none",
@@ -1419,7 +1599,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             ? "清空助战从者（保留助战礼装）"
                             : "单独卸下此从者（保留礼装）"
                         }
-                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
+                        className="w-4 h-4 inline-flex items-center justify-center rounded hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer transition-colors"
                         style={{ color: "var(--text-muted)" }}
                       >
                         <X className="w-3 h-3" />
@@ -1427,7 +1607,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                   ) : ev.unknownServant ? (
                     <div
-                      className="h-8 rounded-lg border flex items-center justify-between gap-1 text-[10px] px-1.5"
+                      className="h-8 rounded-lg border flex items-center justify-between gap-1 text-[10px] pl-1.5 pr-[3px]"
                       style={{
                         background: "var(--status-danger-bg)",
                         borderColor: "var(--status-danger)",
@@ -1452,7 +1632,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           });
                         }}
                         title="单独卸下此从者（保留礼装）"
-                        className="p-0.5 rounded hover:bg-[var(--status-danger-bg)] shrink-0 cursor-pointer transition-colors"
+                        className="w-4 h-4 inline-flex items-center justify-center rounded hover:bg-[var(--status-danger-bg)] shrink-0 cursor-pointer transition-colors"
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -1508,42 +1688,47 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       )}
                     </div>
                     <div
-                      className="rounded-lg p-1 space-y-1 border"
+                      className="rounded-lg px-1.5 py-0.5 flex items-center gap-1 border"
                       style={{
                         background: "var(--bg-control)",
                         borderColor: "var(--accent-gold-border)",
                       }}
+                      title={[
+                        svt?.master.bondEquipName
+                          ? `专属10绊礼装 (0C)：${svt.master.bondEquipName}`
+                          : "专属10绊礼装 (0C)",
+                        svt?.master.bondEquipDetail || "",
+                        !slot.isSupport && !canUseBondCe
+                          ? "⚠ 当前从者未满10绊，暂不可带专属绊礼装"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join("\n")}
                     >
-                      <div className="flex items-center justify-between text-[0.6875rem] gap-1">
-                        <span
-                          className="truncate font-medium min-w-0"
-                          style={{ color: "var(--accent-gold)" }}
-                          title={
-                            svt?.master.bondEquipDetail ||
-                            "满10绊专属羁绊礼装 (0 Cost)"
-                          }
-                        >
-                          {svt?.master.bondEquipName
-                            ? `绊礼装: ${svt.master.bondEquipName}`
-                            : "专属10绊礼装(0C)"}
+                      <span
+                        className="text-[10px] font-semibold whitespace-nowrap shrink-0"
+                        style={{
+                          color:
+                            !slot.isSupport && !canUseBondCe
+                              ? "var(--status-danger)"
+                              : "var(--accent-gold)",
+                        }}
+                      >
+                        <span className="hidden @[172px]:inline">
+                          {!slot.isSupport && !canUseBondCe ? "未10绊" : "绊装"}
                         </span>
-                        {!slot.isSupport && !canUseBondCe && (
-                          <span
-                            className="shrink-0 whitespace-nowrap"
-                            style={{ color: "var(--status-danger)" }}
-                          >
-                            未满10绊
-                          </span>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-3 gap-0.5 text-[0.625rem]">
+                        <span className="@[172px]:hidden">
+                          {!slot.isSupport && !canUseBondCe ? "未10" : "绊"}
+                        </span>
+                      </span>
+                      <div className="flex-1 min-w-0 grid grid-cols-3 gap-0.5 text-[10px]">
                         {(
                           [
-                            ["none", "不带"],
-                            ["original", "原效果"],
-                            ["np50", "50%NP"],
-                          ] as [GrandBondCeMode, string][]
-                        ).map(([mode, lbl]) => (
+                            ["none", "不带", "无"],
+                            ["original", "原效", "原"],
+                            ["np50", "50NP", "50"],
+                          ] as [GrandBondCeMode, string, string][]
+                        ).map(([mode, fullLbl, shortLbl]) => (
                           <button
                             key={mode}
                             type="button"
@@ -1551,7 +1736,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                             onClick={() =>
                               updateSlot(idx, { grandBondCeMode: mode })
                             }
-                            className="py-0.5 rounded border transition-colors duration-150 whitespace-nowrap cursor-pointer"
+                            className="py-0.5 rounded border transition-colors duration-150 whitespace-nowrap cursor-pointer leading-none"
                             style={
                               slot.grandBondCeMode === mode
                                 ? mode === "np50"
@@ -1574,7 +1759,10 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                                   }
                             }
                           >
-                            {lbl}
+                            <span className="hidden @[172px]:inline">
+                              {fullLbl}
+                            </span>
+                            <span className="@[172px]:hidden">{shortLbl}</span>
                           </button>
                         ))}
                       </div>
@@ -1594,12 +1782,14 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
 
                 {!slot.isSupport && svt && (
                   <div className="pt-1 border-t chaldea-divider space-y-0.5">
-                    <div className="flex items-center justify-between text-[0.6875rem]">
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
                       <span
-                        className="inline-flex items-center"
+                        className="inline-flex items-center shrink-0"
                         style={{ color: "var(--text-secondary)" }}
+                        title="手动个人羁绊加成%（自动叠加当期活动加成）"
                       >
-                        个人
+                        <span className="hidden @[172px]:inline">个人</span>
+                        <span className="@[172px]:hidden">个</span>
                         <input
                           type="number"
                           min={0}
@@ -1614,12 +1804,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                               ),
                             })
                           }
-                          className="w-8 mx-0.5 rounded chaldea-input px-0.5 text-[0.6875rem] text-right"
+                          className="w-7 mx-0.5 rounded chaldea-input px-0.5 text-[10px] text-right"
                         />
                         %
                       </span>
                       <span
-                        className="font-bold tabular-nums"
+                        className="font-bold tabular-nums whitespace-nowrap shrink-0 text-[11px]"
                         style={{ color: "var(--accent-gold)" }}
                       >
                         +{ev.bondPoints.toLocaleString()}
@@ -1627,21 +1817,21 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                     {ev.eventAutoPersonalBonus > 0 && (
                       <div
-                        className="text-[0.6875rem] font-medium truncate"
+                        className="text-[10px] font-medium truncate"
                         style={{ color: "var(--status-bond)" }}
                       >
                         活动自动 +{formatPercent(ev.eventAutoPersonalBonus)}
                       </div>
                     )}
-                    <div className="flex items-center justify-between gap-1 text-[0.6875rem]">
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
                       {ev.matchedTraitCeNames.length > 0 ? (
                         <div
-                          className="truncate min-w-0"
+                          className="truncate min-w-0 font-medium tabular-nums"
                           style={{ color: "var(--status-safe)" }}
-                          title={ev.matchedTraitCeNames.join(" / ")}
+                          title={`特性羁绊 +${formatPercent(ev.traitCeBonus)}：${ev.matchedTraitCeNames.join(" / ")}`}
                         >
                           <Sparkles className="w-2.5 h-2.5 inline mr-0.5" />
-                          特性 +{formatPercent(ev.traitCeBonus)}
+                          +{formatPercent(ev.traitCeBonus)}
                         </div>
                       ) : (
                         <span />
@@ -1683,7 +1873,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                                   : ""
                               }`}
                             >
-                              距满 {svt.needCurrentCap.toLocaleString()}
+                              差 {svt.needCurrentCap.toLocaleString()}
                             </span>
                           );
                         })()

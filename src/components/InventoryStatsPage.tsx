@@ -18,7 +18,11 @@ import {
   MasterItem,
   ParsedAccount,
 } from "../types";
-import { CLASS_CN_MAP, getClassFilterKey } from "../utils/bondCalc";
+import {
+  CLASS_CN_MAP,
+  OFFICIAL_CLASS_ORDER,
+  getClassFilterKey,
+} from "../utils/bondCalc";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
 import { LoadMoreBar } from "./LoadMoreBar";
@@ -34,23 +38,7 @@ interface InventoryStatsPageProps {
 
 type StatsSubTab = "warehouse" | "materials" | "coins_cc";
 
-const CLASS_ORDER = [
-  "saber",
-  "archer",
-  "lancer",
-  "rider",
-  "caster",
-  "assassin",
-  "berserker",
-  "ruler",
-  "avenger",
-  "alterEgo",
-  "moonCancer",
-  "foreigner",
-  "pretender",
-  "shielder",
-  "beast",
-];
+const CLASS_ORDER: readonly string[] = OFFICIAL_CLASS_ORDER;
 
 const EXP_CLASS_MAP: Record<number, string> = {
   1: "剑",

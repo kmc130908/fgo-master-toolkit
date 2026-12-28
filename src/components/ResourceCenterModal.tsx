@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
   Database,
@@ -13,12 +14,14 @@ import {
   Minimize2,
   Power,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  ImageCacheMigrateProgress,
   ImageCacheStats,
   MasterData,
   OfflineDownloadProgress,
@@ -26,7 +29,11 @@ import {
   UpdateDownloadProgress,
 } from "../types";
 import { formatBytes } from "../utils/imageUrl";
-import { CloseBehavior } from "./LightweightButton";
+import {
+  CloseBehavior,
+  readCachedCloseBehavior,
+  writeCachedCloseBehavior,
+} from "./LightweightButton";
 
 const GITHUB_RELEASES_URL =
   "https://github.com/kmc130908/fgo-master-toolkit/releases";
@@ -53,15 +60,22 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
   const [stats, setStats] = useState<ImageCacheStats>({
     cachedFiles: 0,
     totalBytes: 0,
+    cacheDir: "",
+    isDefaultDir: true,
   });
   const [progress, setProgress] = useState<OfflineDownloadProgress | null>(null);
+  const [migrateProg, setMigrateProg] =
+    useState<ImageCacheMigrateProgress | null>(null);
+  const [migrateNotice, setMigrateNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateDl, setUpdateDl] = useState<UpdateDownloadProgress | null>(null);
 
-  const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("exit");
+  const [closeBehavior, setCloseBehavior] = useState<CloseBehavior | null>(() =>
+    readCachedCloseBehavior()
+  );
   const [savingCloseBehavior, setSavingCloseBehavior] = useState(false);
   const [closeBehaviorError, setCloseBehaviorError] = useState<string | null>(
     null
@@ -75,7 +89,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
         invoke<UpdateDownloadProgress>("get_app_update_download_progress"),
         invoke<UpdateCheckResult | null>("get_cached_app_update"),
         invoke<CloseBehavior>("get_close_behavior").catch(
-          () => "exit" as CloseBehavior
+          () => null as CloseBehavior | null
         ),
       ]);
       setStats(st);
@@ -84,6 +98,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
       if (cachedUpd && !updateInfo) onUpdateInfoChange(cachedUpd);
       if (cb === "exit" || cb === "tray" || cb === "lightweight") {
         setCloseBehavior(cb);
+        writeCachedCloseBehavior(cb);
       }
     } catch (e) {
       console.error(e);
@@ -94,6 +109,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
     if (!isOpen) return;
     setUpdateError(null);
     setCloseBehaviorError(null);
+    setMigrateNotice(null);
     loadStats();
     const unlistenImg = listen<OfflineDownloadProgress>(
       "offline-download-progress",
@@ -112,9 +128,16 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
         setUpdateDl(ev.payload);
       }
     );
+    const unlistenMig = listen<ImageCacheMigrateProgress>(
+      "img-cache-migrate-progress",
+      (ev) => {
+        setMigrateProg(ev.payload);
+      }
+    );
     return () => {
       unlistenImg.then((fn) => fn());
       unlistenUpd.then((fn) => fn());
+      unlistenMig.then((fn) => fn());
     };
   }, [isOpen]);
 
@@ -206,9 +229,78 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
 
   const handleClearCache = async () => {
     try {
+      setErrorMsg(null);
+      setMigrateNotice(null);
       const st = await invoke<ImageCacheStats>("clear_image_cache");
       setStats(st);
       setProgress(null);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleChangeCacheDir = async () => {
+    if (progress?.running || migrateProg?.running) return;
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "选择图片离线缓存存放文件夹（旧缓存将自动安全迁移）",
+        defaultPath: stats.cacheDir || undefined,
+      });
+      if (!selected || Array.isArray(selected)) return;
+      setErrorMsg(null);
+      setMigrateNotice(null);
+      setMigrateProg({
+        running: true,
+        done: 0,
+        total: stats.cachedFiles,
+        finished: false,
+        error: null,
+        newDir: selected,
+      });
+      const st = await invoke<ImageCacheStats>("change_image_cache_dir", {
+        newDir: selected,
+      });
+      setStats(st);
+      setMigrateProg(null);
+      setMigrateNotice(
+        `缓存目录已切换并迁移完成：${st.cacheDir || selected}（共 ${st.cachedFiles.toLocaleString()} 张，无需重启）`
+      );
+    } catch (e) {
+      setMigrateProg(null);
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleResetCacheDir = async () => {
+    if (progress?.running || migrateProg?.running) return;
+    try {
+      setErrorMsg(null);
+      setMigrateNotice(null);
+      setMigrateProg({
+        running: true,
+        done: 0,
+        total: stats.cachedFiles,
+        finished: false,
+        error: null,
+        newDir: "默认目录",
+      });
+      const st = await invoke<ImageCacheStats>("reset_image_cache_dir");
+      setStats(st);
+      setMigrateProg(null);
+      setMigrateNotice(
+        `已恢复默认缓存目录并迁移完成：${st.cacheDir || ""}（共 ${st.cachedFiles.toLocaleString()} 张）`
+      );
+    } catch (e) {
+      setMigrateProg(null);
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleOpenCacheDir = async () => {
+    try {
+      await invoke("open_image_cache_dir");
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -223,6 +315,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
         behavior: next,
       });
       setCloseBehavior(saved);
+      writeCachedCloseBehavior(saved);
     } catch (e) {
       setCloseBehaviorError(String(e));
     } finally {
@@ -590,7 +683,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                   </div>
                 </div>
               </div>
-              {stats.cachedFiles > 0 && !progress?.running && (
+              {stats.cachedFiles > 0 && !progress?.running && !migrateProg?.running && (
                 <button
                   type="button"
                   onClick={handleClearCache}
@@ -606,6 +699,131 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Cache Directory Location & Migration Bar */}
+            <div
+              className="rounded-lg border px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+              style={{
+                background: "var(--bg-card)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className="shrink-0 font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    存放位置：
+                  </span>
+                  <span
+                    className="truncate font-mono text-[10px]"
+                    style={{ color: "var(--text-primary)" }}
+                    title={stats.cacheDir || "默认 AppData 目录"}
+                  >
+                    {stats.cacheDir || "默认 AppData 目录"}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={progress?.running || migrateProg?.running}
+                  onClick={handleChangeCacheDir}
+                  title="选择新的图片缓存文件夹，切换后将自动安全迁移现有缓存（支持跨盘符）"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium cursor-pointer disabled:opacity-45 hover:border-[var(--accent-gold-border)]"
+                  style={{
+                    background: "var(--accent-gold-bg)",
+                    borderColor: "var(--accent-gold-border)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  {migrateProg?.running ? "迁移中..." : "更改位置"}
+                </button>
+                <button
+                  type="button"
+                  disabled={migrateProg?.running}
+                  onClick={handleOpenCacheDir}
+                  title="在资源管理器中打开当前图片缓存目录"
+                  className="px-2 py-1 rounded-md border cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  打开
+                </button>
+                {stats.isDefaultDir === false && (
+                  <button
+                    type="button"
+                    disabled={progress?.running || migrateProg?.running}
+                    onClick={handleResetCacheDir}
+                    title="迁回默认 AppData 目录"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      background: "var(--bg-control)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    恢复默认
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {migrateProg?.running && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] tabular-nums">
+                  <span style={{ color: "var(--accent-cyan)" }}>
+                    正在安全迁移图片缓存至新目录...{" "}
+                    {migrateProg.total > 0
+                      ? `${migrateProg.done.toLocaleString()} / ${migrateProg.total.toLocaleString()} (${Math.min(
+                          100,
+                          Math.round((migrateProg.done / migrateProg.total) * 100)
+                        )}%)`
+                      : "准备中"}
+                  </span>
+                </div>
+                <div
+                  className="w-full h-1.5 rounded-full overflow-hidden"
+                  style={{ background: "var(--bg-card)" }}
+                >
+                  <div
+                    className="h-full transition-all duration-150"
+                    style={{
+                      width: `${
+                        migrateProg.total > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (migrateProg.done / migrateProg.total) * 100
+                              )
+                            )
+                          : 100
+                      }%`,
+                      background: "var(--accent-cyan)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {migrateNotice && (
+              <div
+                className="text-[11px] rounded-lg px-2.5 py-1.5 border break-all"
+                style={{
+                  background: "var(--status-safe-bg)",
+                  borderColor: "var(--status-safe)",
+                  color: "var(--status-safe)",
+                }}
+              >
+                {migrateNotice}
+              </div>
+            )}
 
             {/* Download Scope Buttons */}
             <div className="grid grid-cols-2 gap-2">
@@ -634,7 +852,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 <button
                   key={item.scope}
                   type="button"
-                  disabled={progress?.running || !master}
+                  disabled={progress?.running || migrateProg?.running || !master}
                   onClick={() => startDownload(item.scope)}
                   className="text-left rounded-xl p-2.5 border transition-colors hover:border-[var(--accent-gold-border)] disabled:opacity-50 cursor-pointer"
                   style={{

@@ -38,6 +38,7 @@ export type DragPayload =
       kind: "team-ce";
       fromPos: number;
       fromWhich: "ce1" | "ce2";
+      fromSupport: boolean;
       ceId: number;
       name: string;
       face: string;
@@ -177,8 +178,11 @@ function detectDropTarget(
       const which = htmlEl.dataset.dropWhich as "ce1" | "ce2";
       const isSupport = htmlEl.dataset.dropSupport === "true";
       if (Number.isNaN(pos) || (which !== "ce1" && which !== "ce2")) continue;
-      // Support CE cannot be swapped with or overwritten by own servant CE drag
-      const forbidden = isSupport && payload.kind === "team-ce";
+      // Support CE cannot be swapped with own servant CE, but Grand Support CE1 <-> CE2 swap is allowed
+      const forbidden =
+        payload.kind === "team-ce" &&
+        (isSupport !== payload.fromSupport ||
+          (isSupport && pos !== payload.fromPos));
       return {
         kind: "team-ce",
         pos,

@@ -93,6 +93,7 @@ interface QuestGroup {
   spotName: string;
   category: string;
   isRepeatable: boolean;
+  isEnded: boolean;
   tiers: { quest: MasterQuest; tierLabel: string }[];
 }
 
@@ -169,7 +170,7 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
   const [cat, setCat] = useState<
     "all" | "bleached" | "grand" | "daily" | "free" | "event"
   >("all");
-  const [showOneTime, setShowOneTime] = useState(false);
+  const [showSpecialQuests, setShowSpecialQuests] = useState(false);
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<"bond" | "eff">("bond");
   const [selectedTierIdx, setSelectedTierIdx] = useState<Record<string, number>>(
@@ -179,14 +180,22 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
 
   useEffect(() => {
     setDisplayLimit(120);
-  }, [cat, showOneTime, search, sortBy]);
+  }, [cat, showSpecialQuests, search, sortBy]);
 
   const combined = useMemo(() => [...quests, ...EVENT_PRESETS], [quests]);
 
-  const oneTimeCount = useMemo(
-    () => combined.filter((q) => q.isRepeatable === false).length,
-    [combined]
-  );
+  const { oneTimeCount, endedGroupCount } = useMemo(() => {
+    let oneTime = 0;
+    const endedGroups = new Set<string>();
+    for (const q of combined) {
+      if (q.isEnded) {
+        endedGroups.add(extractQuestBaseAndTier(q).groupKey);
+      } else if (q.isRepeatable === false) {
+        oneTime++;
+      }
+    }
+    return { oneTimeCount: oneTime, endedGroupCount: endedGroups.size };
+  }, [combined]);
 
   const grouped = useMemo(() => {
     const qLower = search.trim().toLowerCase();
@@ -194,7 +203,8 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
 
     for (const item of combined) {
       const isRep = item.isRepeatable !== false;
-      if (!showOneTime && !isRep) continue;
+      const isEnded = Boolean(item.isEnded);
+      if (!showSpecialQuests && (!isRep || isEnded)) continue;
       if (cat !== "all" && item.category !== cat) continue;
 
       if (qLower) {
@@ -212,6 +222,7 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
           spotName: item.spotName,
           category: item.category,
           isRepeatable: isRep,
+          isEnded,
           tiers: [],
         };
         map.set(groupKey, g);
@@ -237,7 +248,7 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
     });
 
     return groups;
-  }, [combined, cat, showOneTime, search, sortBy]);
+  }, [combined, cat, showSpecialQuests, search, sortBy]);
 
   if (!isOpen) return null;
 
@@ -306,11 +317,11 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
             ))}
 
             <button
-              onClick={() => setShowOneTime(!showOneTime)}
-              title="默认仅显示可反复周回的关卡；开启后包含奥尔加玛丽、冠位认定战等一次性高难关卡"
-              className="ml-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-colors duration-150 font-medium"
+              onClick={() => setShowSpecialQuests(!showSpecialQuests)}
+              title="默认仅显示当前常驻可重复周回的关卡；开启后包含已结束的终章追忆战及奥尔加玛丽/冠位认定战等一次性高难关卡"
+              className="ml-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-colors duration-150 font-medium cursor-pointer"
               style={
-                showOneTime
+                showSpecialQuests
                   ? {
                       background: "var(--status-warn-bg)",
                       borderColor: "var(--status-warn)",
@@ -324,8 +335,10 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
               }
             >
               <Eye className="w-3.5 h-3.5" />
-              {showOneTime
-                ? `含一次性关卡 (${oneTimeCount})`
+              {showSpecialQuests
+                ? `含一次性/已结束 (${oneTimeCount + endedGroupCount})`
+                : endedGroupCount > 0
+                ? `仅当前可刷 (隐藏 ${oneTimeCount} 一次性 · ${endedGroupCount} 已结束)`
                 : `仅可重复本 (隐藏 ${oneTimeCount} 个一次性)`}
             </button>
           </div>
@@ -418,7 +431,19 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
                       >
                         {hasMultiTiers ? group.baseName : q.name}
                       </span>
-                      {!group.isRepeatable && (
+                      {group.isEnded && (
+                        <span
+                          className="px-1.5 py-0.2 rounded text-[9px] font-medium shrink-0 border"
+                          style={{
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          已结束
+                        </span>
+                      )}
+                      {!group.isRepeatable && !group.isEnded && (
                         <span
                           className="px-1.5 py-0.2 rounded text-[9px] font-medium shrink-0"
                           style={{

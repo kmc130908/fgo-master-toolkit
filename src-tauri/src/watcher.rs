@@ -118,6 +118,7 @@ fn process_watched_file<F>(
                     }
                 }
                 if db.save_account(&parsed).is_ok() {
+                    let _ = db.save_sanitized_raw_packet_for_account(&content, &parsed);
                     guard.last_success_hashes.insert(path.clone(), hash);
                     if let Some(mt) = mtime {
                         guard.latest_imported_mtime = Some(mt);

@@ -1,7 +1,8 @@
 use crate::models::{
     AccountSnapshotSummary, AppSettings, CustomTeam, ImportHistoryItem, ParsedAccount,
-    ServantDetail,
+    RawPacketMeta, ServantDetail,
 };
+use crate::parser;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -312,6 +313,89 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    /// Persist sanitized raw `ac.php` JSON along with lightweight summary metadata in one transaction.
+    pub fn save_raw_packet(&self, raw_json: &str, meta: &RawPacketMeta) -> Result<()> {
+        let meta_json = serde_json::to_string(meta)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('latest_raw_packet', ?1)",
+            params![raw_json],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('latest_raw_packet_meta', ?1)",
+            params![meta_json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_raw_packet(&self) -> Result<Option<String>> {
+        self.load_kv("latest_raw_packet")
+    }
+
+    pub fn load_raw_packet_meta(&self) -> Result<Option<RawPacketMeta>> {
+        if let Some(s) = self.load_kv("latest_raw_packet_meta")? {
+            if let Ok(meta) = serde_json::from_str::<RawPacketMeta>(&s) {
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sanitize and persist a full `ac.php` response alongside a freshly imported account.
+    pub fn save_sanitized_raw_packet_for_account(
+        &self,
+        raw_text: &str,
+        parsed: &ParsedAccount,
+    ) -> Result<()> {
+        let sanitized = parser::sanitize_raw_ac_packet(raw_text)?;
+        let json = serde_json::to_string(&sanitized)?;
+        let meta = RawPacketMeta {
+            updated_at: parsed.imported_at.clone(),
+            source_type: parsed.source_type.clone(),
+            source_label: parsed.source_label.clone(),
+            master_name: parsed.user_info.name.clone(),
+            master_lv: parsed.user_info.lv,
+            servant_count: parsed.owned_servants.len() as u32,
+            incremental_updates: 0,
+            size_bytes: json.len(),
+        };
+        self.save_raw_packet(&json, &meta)
+    }
+
+    /// Merge an incremental `ac.php` delta into the cached raw packet so exported JSON stays up-to-date.
+    pub fn merge_and_save_incremental_raw_packet(
+        &self,
+        inc_text: &str,
+        merged_account: &ParsedAccount,
+    ) -> Result<bool> {
+        let Some(prev_raw_str) = self.load_raw_packet()? else {
+            return Ok(false);
+        };
+        let prev_val: serde_json::Value = serde_json::from_str(&prev_raw_str)?;
+        let Some(next_val) = parser::merge_raw_ac_incremental(&prev_val, inc_text)? else {
+            return Ok(false);
+        };
+        let next_json = serde_json::to_string(&next_val)?;
+        let prev_inc = self
+            .load_raw_packet_meta()?
+            .map(|m| m.incremental_updates)
+            .unwrap_or(0);
+        let meta = RawPacketMeta {
+            updated_at: merged_account.imported_at.clone(),
+            source_type: merged_account.source_type.clone(),
+            source_label: merged_account.source_label.clone(),
+            master_name: merged_account.user_info.name.clone(),
+            master_lv: merged_account.user_info.lv,
+            servant_count: merged_account.owned_servants.len() as u32,
+            incremental_updates: prev_inc.saturating_add(1),
+            size_bytes: next_json.len(),
+        };
+        self.save_raw_packet(&next_json, &meta)?;
+        Ok(true)
     }
 
     /// Stage servant details under a specific revision WITHOUT changing active revision or deleting old details (R06).

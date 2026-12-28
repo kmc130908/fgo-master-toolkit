@@ -29,6 +29,7 @@ import {
   ImportHistoryItem,
   ParsedAccount,
   ProxyStatus,
+  RawPacketMeta,
   WatcherStatus,
 } from "../types";
 
@@ -89,6 +90,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [selectedSerial, setSelectedSerial] = useState<string>("");
   const [history, setHistory] = useState<ImportHistoryItem[]>([]);
   const [snapshots, setSnapshots] = useState<AccountSnapshotSummary[]>([]);
+  const [rawPacketMeta, setRawPacketMeta] = useState<RawPacketMeta | null>(null);
   const [watcherStatus, setWatcherStatus] = useState<WatcherStatus>({
     running: false,
     activeDir: null,
@@ -97,13 +99,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   const loadState = async () => {
     try {
-      const [s, p, h, snaps, ws, adb] = await Promise.all([
+      const [s, p, h, snaps, ws, adb, rawMeta] = await Promise.all([
         invoke<AppSettings>("get_settings"),
         invoke<ProxyStatus>("get_proxy_status"),
         invoke<ImportHistoryItem[]>("get_import_history"),
         invoke<AccountSnapshotSummary[]>("list_account_snapshots"),
         invoke<WatcherStatus>("get_watcher_status"),
         invoke<AdbDiscovery>("adb_discover", { customAdb: null }),
+        invoke<RawPacketMeta | null>("get_raw_packet_meta"),
       ]);
       setSettings(s);
       setProxyStatus(p);
@@ -111,6 +114,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setSnapshots(snaps);
       setWatcherStatus(ws);
       setAdbInfo(adb);
+      setRawPacketMeta(rawMeta);
       if (
         adb.devices.length > 0 &&
         (!selectedSerial || !adb.devices.some((d) => d.serial === selectedSerial))
@@ -556,6 +560,61 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         customAdb: null,
       });
       setMessage({ type: "ok", text: res });
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const formatPacketSize = (bytes: number): string => {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+  };
+
+  const handleExportRawPacket = async () => {
+    try {
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(
+        now.getDate()
+      )}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const target = await save({
+        title: "导出最新 FGO 抓包数据（已自动脱敏，兼容 Chaldea 等工具）",
+        defaultPath: `fgo_ac_${stamp}.json`,
+        filters: [{ name: "FGO 抓包 JSON", extensions: ["json"] }],
+      });
+      if (!target) return;
+      setBusy(true);
+      setMessage(null);
+      const savedPath = await invoke<string>("export_latest_raw_packet", {
+        targetPath: target,
+        pretty: false,
+      });
+      setMessage({
+        type: "ok",
+        text: `已导出最新抓包数据至：${savedPath}（已移除登录凭证，可直接导入 Chaldea 等第三方工具）`,
+      });
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyRawPacket = async () => {
+    try {
+      setBusy(true);
+      setMessage(null);
+      const text = await invoke<string>("get_latest_raw_packet_text");
+      await navigator.clipboard.writeText(text);
+      setMessage({
+        type: "ok",
+        text: `已复制最新抓包 JSON 到剪贴板（${formatPacketSize(
+          text.length
+        )}，已移除登录凭证）`,
+      });
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
     } finally {
@@ -1224,6 +1283,85 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* Export Latest Sanitized Raw Packet */}
+          <div className="rounded-xl chaldea-card p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div
+                  className="text-xs font-semibold flex items-center gap-1.5"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  <Download
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: "var(--accent-gold)" }}
+                  />
+                  导出最新抓包数据（兼容 Chaldea 等第三方软件）
+                </div>
+                <div
+                  className="text-[11px] mt-0.5 leading-relaxed"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {rawPacketMeta ? (
+                    <>
+                      已缓存：御主{" "}
+                      <span
+                        className="font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {rawPacketMeta.masterName}
+                      </span>{" "}
+                      Lv.{rawPacketMeta.masterLv} · {rawPacketMeta.updatedAt}
+                      {rawPacketMeta.incrementalUpdates > 0 && (
+                        <span
+                          className="ml-1 font-medium"
+                          style={{ color: "var(--status-safe)" }}
+                        >
+                          （含 {rawPacketMeta.incrementalUpdates} 次局后增量合并）
+                        </span>
+                      )}
+                      {" · "}
+                      {formatPacketSize(rawPacketMeta.sizeBytes)}
+                    </>
+                  ) : (
+                    "暂无原始抓包缓存：请先执行一次抓包同步或导入抓包文件，此后局后增量也会自动合并进最新导出数据。"
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={busy || !rawPacketMeta}
+                  onClick={handleExportRawPacket}
+                  title="导出为标准 ac.php JSON 文件（已剔除登录凭证，包含最新局后增量变化）"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  style={{
+                    background: "var(--accent-gold-bg)",
+                    borderColor: "var(--accent-gold-border)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出 JSON
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !rawPacketMeta}
+                  onClick={handleCopyRawPacket}
+                  title="复制脱敏后的最新抓包 JSON 到剪贴板（适合直接粘贴到网页版工具）"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  复制
+                </button>
+              </div>
+            </div>
+          </div>
 
           {snapshots.length > 0 && (
             <div className="pt-2 border-t chaldea-divider">

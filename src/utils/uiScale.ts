@@ -10,9 +10,9 @@ export const UI_SCALE_OPTIONS: ReadonlyArray<{
   label: string;
   shortLabel: string;
 }> = [
-  { value: 100, label: "100% 标准", shortLabel: "100%" },
-  { value: 110, label: "110% 舒适", shortLabel: "110%" },
-  { value: 120, label: "120% 大字", shortLabel: "120%" },
+  { value: 100, label: "小 (100%)", shortLabel: "小" },
+  { value: 110, label: "中 (110%)", shortLabel: "中" },
+  { value: 120, label: "大 (120%)", shortLabel: "大" },
 ];
 
 function isValidUiScale(v: unknown): v is UiScaleLevel {

@@ -160,6 +160,7 @@ export interface ServantSkillDetail {
   availability?: ContentAvailability;
   condQuestId?: number;
   openAt?: number | null;
+  formLabel?: string;
 }
 
 export interface ServantNpDetail {
@@ -212,6 +213,17 @@ export interface ServantFormProfile {
 export interface ImageCacheStats {
   cachedFiles: number;
   totalBytes: number;
+  cacheDir?: string;
+  isDefaultDir?: boolean;
+}
+
+export interface ImageCacheMigrateProgress {
+  running: boolean;
+  done: number;
+  total: number;
+  finished: boolean;
+  error: string | null;
+  newDir: string;
 }
 
 export interface OfflineDownloadProgress {
@@ -366,6 +378,7 @@ export interface MasterQuest {
   recommendLv: string;
   classes: string[];
   isRepeatable?: boolean;
+  isEnded?: boolean;
 }
 
 export interface MasterItem {
@@ -439,6 +452,7 @@ export interface CustomTeamSlot {
   isSupport: boolean;
   personalBonus: number;
   auraBonus: number;
+  costOverride?: number | null;
 }
 
 export interface CustomTeam {
@@ -470,6 +484,7 @@ export interface AppSettings {
   lastQuestLabel?: string;
   lastQuestId?: number | null;
   lastQuestCategory?: string;
+  imageCacheDir?: string;
 }
 
 export interface WatcherStatus {
@@ -545,6 +560,17 @@ export interface AccountSnapshotSummary {
   sourceType: string;
   sourceLabel: string;
   importedAt: string;
+}
+
+export interface RawPacketMeta {
+  updatedAt: string;
+  sourceType: string;
+  sourceLabel: string;
+  masterName: string;
+  masterLv: number;
+  servantCount: number;
+  incrementalUpdates: number;
+  sizeBytes: number;
 }
 
 export type BondCategory = "active" | "capped" | "max15";

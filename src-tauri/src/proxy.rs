@@ -855,6 +855,7 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
             Ok(parsed) => {
                 let _guard = ctx.import_lock.lock().unwrap();
                 if ctx.db.save_account(&parsed).is_ok() {
+                    let _ = ctx.db.save_sanitized_raw_packet_for_account(&text, &parsed);
                     ctx.captured_count.fetch_add(1, Ordering::SeqCst);
                     *ctx.last_capture_at.lock().unwrap() =
                         Some(Local::now().format("%H:%M:%S").to_string());
@@ -874,6 +875,9 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
                     match merge_ac_incremental(&existing, &text, &label) {
                         Ok(Some(merged)) => {
                             if ctx.db.save_account(&merged).is_ok() {
+                                let _ = ctx
+                                    .db
+                                    .merge_and_save_incremental_raw_packet(&text, &merged);
                                 ctx.captured_count.fetch_add(1, Ordering::SeqCst);
                                 *ctx.last_capture_at.lock().unwrap() =
                                     Some(Local::now().format("%H:%M:%S").to_string());

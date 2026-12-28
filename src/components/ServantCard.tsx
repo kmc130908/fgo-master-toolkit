@@ -60,6 +60,8 @@ interface ServantCardProps {
   viewMode: "minimal" | "card" | "table";
   isHidden?: boolean;
   onToggleHide?: (svtId: number) => void;
+  mashPaladinMode?: boolean;
+  onToggleMashPaladin?: () => void;
   onAddToTeam: (svtId: number) => void;
   onOpenDetail: (svtId: number) => void;
 }
@@ -215,6 +217,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   viewMode,
   isHidden = false,
   onToggleHide,
+  mashPaladinMode = false,
+  onToggleMashPaladin,
   onAddToTeam,
   onOpenDetail,
 }) => {
@@ -256,6 +260,22 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   const nearHarvest = isNearHarvest(servant, perRunBond, plannedRuns);
 
   const classLabel = getClassDisplayLabel(master.className);
+  const isMashPaladinDual = master.id === 800100;
+  const effectiveRarity = isMashPaladinDual
+    ? mashPaladinMode
+      ? 5
+      : 4
+    : master.rarity;
+  const effectiveCost = isMashPaladinDual
+    ? mashPaladinMode
+      ? 16
+      : 0
+    : master.cost;
+  const rarityDisplay = `★${effectiveRarity}`;
+  const costDisplay = `C${effectiveCost}`;
+  const mashDualHint = isMashPaladinDual
+    ? `当前：${mashPaladinMode ? "帕拉丁形态 (★5 · 16 Cost)" : "常规/奥尔特瑙斯 (★4 · 0 Cost)"}｜点击形态标签可切换并同步配队 Cost`
+    : undefined;
   const hasCensoredDiff = master.cnName && master.cnName !== master.name;
   const isJpOnly = master.serverStatus === "jp_only";
   const hasJpUpgradeIndicator =
@@ -523,7 +543,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         : "可吃 20% 礼装: 无";
 
     const tooltipLines = [
-      `${master.name}${hasCensoredDiff ? ` (国服: ${master.cnName})` : ""} · ${classLabel} ★${master.rarity} C${master.cost}`,
+      `${master.name}${hasCensoredDiff ? ` (国服: ${master.cnName})` : ""} · ${classLabel} ${rarityDisplay} ${costDisplay}`,
       npSummaryText,
       `羁绊: 绊${servant.bondRank}/${servant.bondCap} (累计 ${servant.bondPoints.toLocaleString()})`,
       ceLines,
@@ -569,7 +589,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         style={{
           borderColor: inTeam
             ? "var(--accent-gold-border)"
-            : rarityBorderVar(master.rarity),
+            : rarityBorderVar(effectiveRarity),
           boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
         }}
         className="perf-card group relative rounded-lg chaldea-card p-1.5 flex flex-col gap-1 text-left cursor-pointer select-none transition-[transform,background-color] duration-150 hover:-translate-y-0.5"
@@ -657,7 +677,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               style={npLvBadgeStyle(npLv)}
               className="absolute bottom-5 left-0.5 px-1 py-0.2 rounded border text-[0.625rem] font-bold leading-tight tabular-nums"
             >
-              宝{npLv}
+              {npLv}宝
             </span>
           )}
 
@@ -690,7 +710,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               ) : willOverflow ? (
                 <AlertTriangle className="w-3 h-3 text-orange-400" />
               ) : (
-                <span>C{master.cost}</span>
+                <span title={mashDualHint}>{costDisplay}</span>
               )}
             </span>
           </div>
@@ -813,7 +833,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               alt={master.name}
               loading="lazy"
               draggable={false}
-              style={{ borderColor: rarityBorderVar(master.rarity) }}
+              style={{ borderColor: rarityBorderVar(effectiveRarity) }}
               className="w-9 h-9 rounded-md border object-cover shrink-0"
             />
             <div className="min-w-0">
@@ -874,14 +894,40 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 className="text-[11px] flex items-center gap-1.5 mt-0.5"
                 style={{ color: "var(--text-secondary)" }}
               >
-                <span>★{master.rarity}</span>
-                <span>C{master.cost}</span>
+                <span title={mashDualHint}>{rarityDisplay}</span>
+                <span title={mashDualHint}>{costDisplay}</span>
+                {isMashPaladinDual && onToggleMashPaladin && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleMashPaladin();
+                    }}
+                    title="点击切换玛修形态（常规 ★4·0C ↔ 帕拉丁 ★5·16C），实时同步配队 Cost"
+                    className="px-1 py-0.2 rounded border text-[10px] font-semibold leading-none cursor-pointer transition-colors"
+                    style={
+                      mashPaladinMode
+                        ? {
+                            background: "var(--accent-gold-bg)",
+                            borderColor: "var(--accent-gold-border)",
+                            color: "var(--accent-gold)",
+                          }
+                        : {
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }
+                    }
+                  >
+                    {mashPaladinMode ? "帕拉丁" : "常规"}
+                  </button>
+                )}
                 {npLv > 0 && (
                   <span
                     style={npLvInlineStyle(npLv)}
                     className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
                   >
-                    宝{npLv}
+                    {npLv}宝
                   </span>
                 )}
                 {servant.bestOwned && (
@@ -1058,7 +1104,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
       style={{
         borderColor: inTeam
           ? "var(--accent-gold-border)"
-          : rarityBorderVar(master.rarity),
+          : rarityBorderVar(effectiveRarity),
         boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
       }}
       className="perf-card group relative rounded-xl chaldea-card p-2 flex flex-col gap-1.5 cursor-pointer select-none transition-[border-color,background-color] duration-150"
@@ -1071,7 +1117,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             alt={master.name}
             loading="lazy"
             draggable={false}
-            style={{ borderColor: rarityBorderVar(master.rarity) }}
+            style={{ borderColor: rarityBorderVar(effectiveRarity) }}
             className="w-[68px] h-[68px] rounded-lg border-2 object-cover bg-black/30"
           />
           <div className="absolute top-0.5 left-0.5 p-0.5 rounded bg-black/75">
@@ -1081,11 +1127,17 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               alt={classLabel}
             />
           </div>
-          <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-[0.625rem] font-medium text-[#f5d07a]">
-            C{master.cost}
+          <span
+            title={mashDualHint}
+            className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-[0.625rem] font-medium text-[#f5d07a]"
+          >
+            {costDisplay}
           </span>
-          <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/75 text-[0.625rem] text-[#f5d07a] leading-tight">
-            ★{master.rarity}
+          <span
+            title={mashDualHint}
+            className="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/75 text-[0.625rem] text-[#f5d07a] leading-tight"
+          >
+            {rarityDisplay}
           </span>
           {servant.inStorageOnly && (
             <span
@@ -1112,6 +1164,33 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               >
                 {master.name}
               </h3>
+              {isMashPaladinDual && onToggleMashPaladin && (
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleMashPaladin();
+                  }}
+                  title="点击切换玛修形态（常规 ★4·0C ↔ 帕拉丁 ★5·16C），实时同步入队与配队 Cost"
+                  className="px-1.5 py-0 rounded border text-[10px] font-semibold leading-tight shrink-0 cursor-pointer transition-colors hover:opacity-90"
+                  style={
+                    mashPaladinMode
+                      ? {
+                          background: "var(--accent-gold-bg)",
+                          borderColor: "var(--accent-gold-border)",
+                          color: "var(--accent-gold)",
+                        }
+                      : {
+                          background: "var(--bg-control)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }
+                  }
+                >
+                  {mashPaladinMode ? "帕拉丁 16C" : "常规 0C"}
+                </button>
+              )}
               {servant.isInGameGrand && (
                 <Crown
                   className="w-3.5 h-3.5 shrink-0"
@@ -1232,7 +1311,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   style={npLvInlineStyle(npLv)}
                   className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
                 >
-                  宝{npLv}
+                  {npLv}宝
                 </span>
               )}
               {servant.bestOwned && (

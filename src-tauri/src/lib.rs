@@ -161,6 +161,9 @@ fn import_packet_file(
         .to_string();
     let parsed = parser::parse_ac_response(&raw, "manual", &label).map_err(|e| e.to_string())?;
     state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+    let _ = state
+        .db
+        .save_sanitized_raw_packet_for_account(&raw, &parsed);
     let _ = app.emit("account-updated", &parsed);
     Ok(parsed)
 }
@@ -175,8 +178,57 @@ fn import_packet_text(
     let lbl = label.unwrap_or_else(|| "pasted_packet".to_string());
     let parsed = parser::parse_ac_response(&raw, "manual", &lbl).map_err(|e| e.to_string())?;
     state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+    let _ = state
+        .db
+        .save_sanitized_raw_packet_for_account(&raw, &parsed);
     let _ = app.emit("account-updated", &parsed);
     Ok(parsed)
+}
+
+#[tauri::command]
+fn get_raw_packet_meta(state: State<AppState>) -> Result<Option<models::RawPacketMeta>, String> {
+    state.db.load_raw_packet_meta().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_latest_raw_packet(
+    target_path: String,
+    pretty: Option<bool>,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let raw_json = state
+        .db
+        .load_raw_packet()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            "暂无可导出的原始抓包数据：请先执行一次抓包同步或导入抓包文件。".to_string()
+        })?;
+    let output = if pretty.unwrap_or(false) {
+        let val: serde_json::Value =
+            serde_json::from_str(&raw_json).map_err(|e| format!("解析缓存抓包失败: {}", e))?;
+        serde_json::to_string_pretty(&val).map_err(|e| format!("格式化 JSON 失败: {}", e))?
+    } else {
+        raw_json
+    };
+    if let Some(parent) = PathBuf::from(&target_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(&target_path, output.as_bytes())
+        .map_err(|e| format!("写入抓包文件失败: {}", e))?;
+    Ok(target_path)
+}
+
+#[tauri::command]
+fn get_latest_raw_packet_text(state: State<AppState>) -> Result<String, String> {
+    state
+        .db
+        .load_raw_packet()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            "暂无可复制的原始抓包数据：请先执行一次抓包同步或导入抓包文件。".to_string()
+        })
 }
 
 #[tauri::command]
@@ -278,6 +330,78 @@ fn cancel_offline_download(state: State<AppState>) -> OfflineDownloadProgress {
 fn clear_image_cache(state: State<AppState>) -> Result<ImageCacheStats, String> {
     state.img_cache.clear_cache().map_err(|e| e.to_string())?;
     Ok(state.img_cache.stats())
+}
+
+#[tauri::command]
+async fn change_image_cache_dir(
+    new_dir: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<ImageCacheStats, String> {
+    let trimmed = new_dir.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请选择有效的文件夹路径".to_string());
+    }
+    let img_cache = Arc::clone(&state.img_cache);
+    let db = Arc::clone(&state.db);
+    let target = PathBuf::from(&trimmed);
+    let app_clone = app.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        let st = img_cache.migrate_cache_dir(target, Some(&app_clone))?;
+        let persist_val = if st.is_default_dir {
+            String::new()
+        } else {
+            st.cache_dir.clone()
+        };
+        db.update_settings_atomic(|s| {
+            s.image_cache_dir = persist_val;
+        })?;
+        Ok::<ImageCacheStats, anyhow::Error>(st)
+    })
+    .await
+    .map_err(|e| format!("迁移任务异常: {}", e))?
+    .map_err(|e| e.to_string())?;
+    Ok(stats)
+}
+
+#[tauri::command]
+async fn reset_image_cache_dir(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<ImageCacheStats, String> {
+    let img_cache = Arc::clone(&state.img_cache);
+    let db = Arc::clone(&state.db);
+    let default_target = img_cache.default_dir();
+    let app_clone = app.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        let st = img_cache.migrate_cache_dir(default_target, Some(&app_clone))?;
+        db.update_settings_atomic(|s| {
+            s.image_cache_dir = String::new();
+        })?;
+        Ok::<ImageCacheStats, anyhow::Error>(st)
+    })
+    .await
+    .map_err(|e| format!("恢复默认目录异常: {}", e))?
+    .map_err(|e| e.to_string())?;
+    Ok(stats)
+}
+
+#[tauri::command]
+fn open_image_cache_dir(state: State<AppState>) -> Result<(), String> {
+    let dir = state.img_cache.current_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {}", e))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -574,6 +698,9 @@ fn scan_watch_dir_now(
                 .to_string();
             if let Ok(parsed) = parser::parse_ac_response(&raw, "watch", &label) {
                 state.db.save_account(&parsed).map_err(|e| e.to_string())?;
+                let _ = state
+                    .db
+                    .save_sanitized_raw_packet_for_account(&raw, &parsed);
                 let _ = app.emit("account-updated", &parsed);
                 return Ok(parsed);
             }
@@ -970,12 +1097,20 @@ pub fn run() {
             let db = Arc::new(Database::open(&db_path)?);
             let watcher = FolderWatcher::new();
             let proxy = ProxyManager::new(app_data_dir.clone());
-            let img_cache = Arc::new(ImageCacheManager::new(&app_data_dir));
+            let initial_settings = db.load_settings().ok();
+            let custom_img_dir = initial_settings
+                .as_ref()
+                .map(|s| s.image_cache_dir.trim())
+                .filter(|s| !s.is_empty());
+            let img_cache = Arc::new(ImageCacheManager::with_custom_dir(
+                &app_data_dir,
+                custom_img_dir,
+            ));
             let updater = Arc::new(UpdateDownloader::new(&app_data_dir));
 
             // Auto-start folder watcher & pre-apply remembered window size while still hidden (prevents startup size flash!)
             let mut should_max = false;
-            if let Ok(settings) = db.load_settings() {
+            if let Some(settings) = initial_settings {
                 if settings.watch_enabled && !settings.watch_dir.trim().is_empty() {
                     let _ = watcher.start(
                         PathBuf::from(&settings.watch_dir),
@@ -1117,6 +1252,9 @@ pub fn run() {
             get_account,
             import_packet_file,
             import_packet_text,
+            get_raw_packet_meta,
+            export_latest_raw_packet,
+            get_latest_raw_packet_text,
             get_import_history,
             list_account_snapshots,
             restore_account_snapshot,
@@ -1127,6 +1265,9 @@ pub fn run() {
             start_offline_download,
             cancel_offline_download,
             clear_image_cache,
+            change_image_cache_dir,
+            reset_image_cache_dir,
+            open_image_cache_dir,
             get_settings,
             patch_settings,
             update_settings,

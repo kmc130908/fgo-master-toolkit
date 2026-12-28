@@ -711,7 +711,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     borderColor: "rgba(255,255,255,0.35)",
                   }}
                 >
-                  宝{playerNpLv}
+                  {playerNpLv}宝
                 </div>
               )}
             </div>
@@ -947,7 +947,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                             color: "var(--accent-gold)",
                           }}
                         >
-                          宝{servant.bestOwned.npLv}
+                          {servant.bestOwned.npLv}宝
                         </span>
                         <span style={{ color: "var(--text-secondary)" }}>
                           技能 {servant.bestOwned.skillLv1}/
@@ -1561,7 +1561,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                                     : undefined
                                 }
                               >
-                                宝{lv}
+                                {lv}宝
                                 {playerNpLv === lv ? " ★" : ""}
                               </th>
                             ))}
@@ -1728,6 +1728,19 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                             >
                               {sk.name}
                             </span>
+                            {(sk.availability ?? "cn") === "cn" &&
+                              sk.formLabel &&
+                              !sk.isStrengthened && (
+                                <span
+                                  className="px-1.5 py-0.2 rounded text-[0.6875rem] font-semibold"
+                                  style={{
+                                    background: "var(--accent-cyan-bg)",
+                                    color: "var(--accent-cyan)",
+                                  }}
+                                >
+                                  {sk.formLabel}
+                                </span>
+                              )}
                             {(sk.availability ?? "cn") === "cn" && sk.isStrengthened && (
                               <span
                                 className="px-1.5 py-0.2 rounded text-[0.6875rem] font-semibold"
@@ -1736,7 +1749,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                                   color: "var(--accent-gold)",
                                 }}
                               >
-                                已强化
+                                {sk.formLabel || "已强化"}
                               </span>
                             )}
                             {sk.availability === "jp_only" && (
@@ -1817,7 +1830,10 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                                 const openStr = formatOpenDate(ver.openAt);
                                 let tabLabel = "";
                                 let tabTitle: string | undefined;
-                                if (
+                                if (ver.formLabel) {
+                                  tabLabel = ver.formLabel;
+                                  tabTitle = `灵基/形态技能：${ver.formLabel}`;
+                                } else if (
                                   ver.availability === "jp_only" &&
                                   !isJpOnlyServant
                                 ) {

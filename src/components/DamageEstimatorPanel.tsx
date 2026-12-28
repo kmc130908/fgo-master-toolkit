@@ -855,7 +855,7 @@ export const DamageEstimatorPanel: React.FC<DamageEstimatorPanelProps> = ({
                     className="text-[10px]"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    总ATK {dmgResult.totalAtk.toLocaleString()} · 宝{effectiveNpLv}{" "}
+                    总ATK {dmgResult.totalAtk.toLocaleString()} · {effectiveNpLv}宝{" "}
                     ({npMultPct.toFixed(0)}%)
                   </div>
                   <div className="flex items-baseline gap-2 mt-0.5">

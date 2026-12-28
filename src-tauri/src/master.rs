@@ -94,14 +94,14 @@ struct CostumeOpenInfo {
 }
 
 fn cache_path(app_data_dir: &PathBuf) -> PathBuf {
-    app_data_dir.join("master_cn_v12.json")
+    app_data_dir.join("master_cn_v16.json")
 }
 
 pub fn save_master_json(app_data_dir: &PathBuf, data: &MasterData) -> Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
     let path = cache_path(app_data_dir);
     let tmp_path = app_data_dir.join(format!(
-        "master_cn_v12.{}.tmp",
+        "master_cn_v16.{}.tmp",
         std::process::id()
     ));
     let serialized = serde_json::to_string(data)?;
@@ -153,8 +153,8 @@ fn load_trait_names() -> HashMap<String, String> {
         .or_insert_with(|| "持有灵衣".to_string());
     map.entry("livingHuman".to_string())
         .or_insert_with(|| "活在当下的人类".to_string());
-    map.entry("beastLike".to_string())
-        .or_insert_with(|| "兽科".to_string());
+    map.entry("havingAnimalsCharacteristics".to_string())
+        .or_insert_with(|| "兽科从者".to_string());
     map.entry("mechanical".to_string())
         .or_insert_with(|| "机械".to_string());
     map
@@ -640,11 +640,28 @@ fn extract_skill_scalings(
     functions: &[Value],
     trait_names: &HashMap<String, String>,
 ) -> Vec<SkillEffectScaling> {
+    let gain_np_count = functions
+        .iter()
+        .filter(|f| val_str(f.get("funcType")) == "gainNp")
+        .count();
     let mut out = Vec::new();
     for func in functions {
-        let Some((label, unit)) = describe_func_scaling_label(func, trait_names) else {
+        let Some((mut label, unit)) = describe_func_scaling_label(func, trait_names) else {
             continue;
         };
+        if gain_np_count >= 2 && val_str(func.get("funcType")) == "gainNp" {
+            let tgt = val_str(func.get("funcTargetType"));
+            let prefix = match tgt.as_str() {
+                "self" => Some("自身"),
+                "ptAll" | "ptFull" | "ptAllIndiv" => Some("全队"),
+                "ptOne" => Some("单体"),
+                "ptOther" | "ptOtherFull" => Some("除己外"),
+                _ => None,
+            };
+            if let Some(p) = prefix {
+                label = format!("{}·{}", p, label);
+            }
+        }
         let Some(svals) = func.get("svals").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -1935,27 +1952,39 @@ fn classify_item_category(id: u32, item_type: &str, background: &str) -> Option<
 }
 
 fn extract_skill_self_np(sk: &Value) -> u32 {
-    let mut max_np: u32 = 0;
+    // Sum independent target buckets (`self` + `party/ptOne`) so skills that grant BOTH
+    // self-charge and party/single-target charge (e.g. U-Olga Marie 20%+30%=50%, Taigong Wang 30%+20%=50%,
+    // Caster Gil 30%+20%=50%, Summer Charlotte 30%+30%=60%) are accurately totaled, while
+    // mutually exclusive self-only branches (e.g. Tamamo Rabbit 50%/50% choice, Matsunaga dice)
+    // still take max without double-counting.
+    let mut self_max: u32 = 0;
+    let mut party_max: u32 = 0;
     if let Some(fns) = sk.get("functions").and_then(|v| v.as_array()) {
         for f in fns {
             if val_str(f.get("funcType")) == "gainNp" {
                 let tgt = val_str(f.get("funcTargetType"));
-                if matches!(
-                    tgt.as_str(),
-                    "self" | "ptAll" | "ptFull" | "ptAllIndiv" | "ptOne"
-                ) {
-                    let sv = extract_sval_value(f);
-                    if sv > 0 {
-                        let np = ((sv as f64) / 100.0).round() as u32;
-                        if np > max_np {
-                            max_np = np;
+                let sv = extract_sval_value(f);
+                if sv <= 0 {
+                    continue;
+                }
+                let np = ((sv as f64) / 100.0).round() as u32;
+                match tgt.as_str() {
+                    "self" => {
+                        if np > self_max {
+                            self_max = np;
                         }
                     }
+                    "ptAll" | "ptFull" | "ptAllIndiv" | "ptOne" => {
+                        if np > party_max {
+                            party_max = np;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    max_np
+    self_max.saturating_add(party_max)
 }
 
 fn compute_traits_and_stages(
@@ -1966,6 +1995,45 @@ fn compute_traits_and_stages(
     include_has_costume: bool,
     costume_labels: &HashMap<String, String>,
 ) -> (Vec<String>, Vec<StageTraitVariant>) {
+    // Parse permanent traitAdd entries (mstSvtIndividuality, eventId == 0)
+    // - limitCount < 0 (usually -1): applies globally to base AND every ascension / costume stage
+    // - limitCount >= 0: applies to specific ascension (0..=3) or costume ID (e.g. 11..=19 for Mash)
+    let mut global_trait_adds: Vec<String> = Vec::new();
+    let mut lc_trait_adds: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut collect_trait_add = |src: &Value| {
+        if let Some(arr) = src.get("traitAdd").and_then(|v| v.as_array()) {
+            for ta in arr {
+                let event_id = val_u32(ta.get("eventId"));
+                if event_id != 0 {
+                    continue;
+                }
+                let lc = ta.get("limitCount").and_then(|v| v.as_i64()).unwrap_or(-1);
+                if let Some(tlist) = ta.get("trait").and_then(|v| v.as_array()) {
+                    for t in tlist {
+                        let tn = val_str(t.get("name"));
+                        if tn.is_empty() || tn == "unknown" {
+                            continue;
+                        }
+                        if lc < 0 {
+                            if !global_trait_adds.contains(&tn) {
+                                global_trait_adds.push(tn);
+                            }
+                        } else {
+                            let entry = lc_trait_adds.entry(lc as u32).or_default();
+                            if !entry.contains(&tn) {
+                                entry.push(tn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    collect_trait_add(raw);
+    if let Some(extra) = extra_raw_for_costumes {
+        collect_trait_add(extra);
+    }
+
     let mut base_trait_set: HashSet<String> = HashSet::new();
     base_trait_set.insert(format!("svt:{}", id));
     if let Some(tarr) = raw.get("traits").and_then(|v| v.as_array()) {
@@ -1974,6 +2042,11 @@ fn compute_traits_and_stages(
             if !tn.is_empty() && tn != "unknown" {
                 base_trait_set.insert(tn);
             }
+        }
+    }
+    for tn in &global_trait_adds {
+        if tn != "hasCostume" || include_has_costume {
+            base_trait_set.insert(tn.clone());
         }
     }
     if include_has_costume {
@@ -1990,10 +2063,21 @@ fn compute_traits_and_stages(
     let mut has_diff = false;
     let mut asc_sets: Vec<(&str, Vec<String>)> = Vec::new();
 
-    if let Some(asc_add) = raw.get("ascensionAdd").and_then(|v| v.get("individuality")) {
-        let asc_obj = asc_add.get("ascension").and_then(|v| v.as_object());
-        for (k, lbl) in [("0", "初始"), ("1", "一破"), ("2", "二破"), ("3", "三破")] {
-            let ov: Vec<String> = asc_obj
+    let asc_obj = raw
+        .get("ascensionAdd")
+        .and_then(|v| v.get("individuality"))
+        .and_then(|v| v.get("ascension"))
+        .and_then(|v| v.as_object());
+    let has_asc_lc_adds = (0u32..=3).any(|lc| lc_trait_adds.contains_key(&lc));
+
+    if asc_obj.is_some() || has_asc_lc_adds {
+        for (k, lc_num, lbl) in [
+            ("0", 0u32, "初始"),
+            ("1", 1u32, "一破"),
+            ("2", 2u32, "二破"),
+            ("3", 3u32, "三破"),
+        ] {
+            let raw_ov: Option<HashSet<String>> = asc_obj
                 .and_then(|o| o.get(k))
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -2005,33 +2089,50 @@ fn compute_traits_and_stages(
                             s.insert(tn);
                         }
                     }
-                    if include_has_costume {
-                        s.insert("hasCostume".to_string());
-                    } else {
-                        s.remove("hasCostume");
-                    }
-                    let mut v: Vec<String> = s.into_iter().collect();
-                    v.sort();
-                    v
+                    s
                 })
-                .unwrap_or_default();
+                .filter(|s| s.len() > 2);
 
-            if ov.len() > 2 {
-                for tn in &ov {
-                    trait_set.insert(tn.clone());
+            let mut stage_set = raw_ov.unwrap_or_else(|| base_trait_set.clone());
+            for tn in &global_trait_adds {
+                if tn != "hasCostume" || include_has_costume {
+                    stage_set.insert(tn.clone());
                 }
-                if ov != base_vec {
-                    has_diff = true;
+            }
+            if let Some(lc_adds) = lc_trait_adds.get(&lc_num) {
+                for tn in lc_adds {
+                    if tn != "hasCostume" || include_has_costume {
+                        stage_set.insert(tn.clone());
+                    }
                 }
-                asc_sets.push((lbl, ov));
+            }
+            if include_has_costume {
+                stage_set.insert("hasCostume".to_string());
             } else {
-                asc_sets.push((lbl, base_vec.clone()));
+                stage_set.remove("hasCostume");
+            }
+            for tn in &stage_set {
+                trait_set.insert(tn.clone());
+            }
+            let mut v: Vec<String> = stage_set.into_iter().collect();
+            v.sort();
+            asc_sets.push((lbl, v));
+        }
+
+        if let Some((_, first_v)) = asc_sets.first() {
+            if asc_sets.iter().any(|(_, v)| v != first_v) {
+                has_diff = true;
             }
         }
     }
 
     let mut costume_variants: Vec<(String, Vec<String>)> = Vec::new();
     let mut seen_costume_cids: HashSet<String> = HashSet::new();
+    let ref_stage_vec = asc_sets
+        .first()
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| base_vec.clone());
+
     let collect_costume_variants = |src: &Value,
                                     seen_cids: &mut HashSet<String>,
                                     trait_set: &mut HashSet<String>,
@@ -2073,6 +2174,22 @@ fn compute_traits_and_stages(
                             }
                         }
                     }
+                    for tn in &global_trait_adds {
+                        if tn != "hasCostume" || include_has_costume {
+                            s.insert(tn.clone());
+                            trait_set.insert(tn.clone());
+                        }
+                    }
+                    if let Some(cid_num) = resolve_costume_id(id, cid, costume_meta) {
+                        if let Some(lc_adds) = lc_trait_adds.get(&cid_num) {
+                            for tn in lc_adds {
+                                if tn != "hasCostume" || include_has_costume {
+                                    s.insert(tn.clone());
+                                    trait_set.insert(tn.clone());
+                                }
+                            }
+                        }
+                    }
                     if include_has_costume {
                         s.insert("hasCostume".to_string());
                     } else {
@@ -2080,7 +2197,7 @@ fn compute_traits_and_stages(
                     }
                     let mut v: Vec<String> = s.into_iter().collect();
                     v.sort();
-                    if v != base_vec {
+                    if v != ref_stage_vec {
                         *has_diff = true;
                     }
                     let cname = costume_labels
@@ -2812,8 +2929,42 @@ fn build_single_servant(
         let strength_status = val_u32(sk.get("strengthStatus"));
         let detail_str = val_str(sk.get("detail"));
         let min_p = skill_num_min_prio.get(&num).copied().unwrap_or(prio);
-        let is_strengthened =
-            prio > min_p || strength_status >= 2 || detail_str.contains('▲');
+
+        // Distinguish true rank-up strengthenings from ascension/costume form-switching skills
+        // (e.g. U-Olga Marie 4000100, Ptolemy 205000, Melusine 304800, Mash 800100).
+        let (is_strengthened, form_label) = if id == 800100 {
+            // Mash Kyrielight: Standard / Ortinax / Paladin multi-form skills
+            if prio == 7 || prio == 10 {
+                (false, "帕拉丁".to_string())
+            } else if cond_quest_id == 3000124 {
+                (false, "奥尔特瑙斯".to_string())
+            } else if cond_quest_id == 3000607 || cond_quest_id == 3001301 {
+                (true, "奥尔特瑙斯(强化)".to_string())
+            } else if cond_quest_id == 1000624 {
+                (true, "常规(强化)".to_string())
+            } else {
+                (false, "常规".to_string())
+            }
+        } else if strength_status == 0 && cond_quest_id == 0 && !detail_str.contains('▲') {
+            // Ascension-switched variant (not a rank-up quest)
+            let fl = if matches!(id, 4000100 | 205000 | 304800) {
+                if prio <= 1 {
+                    "1~2再临".to_string()
+                } else {
+                    "3再临".to_string()
+                }
+            } else if prio > min_p {
+                format!("形态{}", prio)
+            } else {
+                String::new()
+            };
+            (false, fl)
+        } else {
+            let strengthened =
+                prio > min_p || strength_status >= 2 || detail_str.contains('▲');
+            (strengthened, String::new())
+        };
+
         let cool_down: Vec<u32> = sk
             .get("coolDown")
             .and_then(|v| v.as_array())
@@ -2837,6 +2988,7 @@ fn build_single_servant(
             availability,
             cond_quest_id,
             open_at,
+            form_label,
         });
     };
 
@@ -3097,6 +3249,7 @@ fn build_single_servant(
                         availability: default_avail.to_string(),
                         cond_quest_id: val_u32(sk.get("condQuestId")),
                         open_at: None,
+                        form_label: "变身形态".to_string(),
                     });
                 }
                 alt_sk_ids.push(sid);
@@ -4319,7 +4472,7 @@ mod tests {
         );
 
         // 2. Inject JSON write failure by creating a directory at tmp JSON path
-        let blocking_tmp = tmp_dir.join(format!("master_cn_v12.{}.tmp", std::process::id()));
+        let blocking_tmp = tmp_dir.join(format!("master_cn_v16.{}.tmp", std::process::id()));
         std::fs::create_dir_all(&blocking_tmp).unwrap();
         let err = commit_master_update(&db, &tmp_dir, &mk_master("rev-2"), &[mk_detail(123456)]);
         assert!(err.is_err());
@@ -4895,6 +5048,169 @@ mod tests {
         assert_eq!(self_out.len(), 2);
         assert_eq!(self_out[0].condition_text, "水边(技能自带)");
         assert_eq!(self_out[1].condition_text, "千年城(宝具自带)");
+    }
+
+    #[test]
+    fn test_compute_traits_merges_permanent_trait_add_and_filters_event_trait_add() {
+        let costume_labels = HashMap::new();
+        // 1. Koyanskaya of Dark style: permanent global traitAdd (eventId=0, limitCount=-1) + event-only traitAdd
+        let koyan_raw = serde_json::json!({
+            "traits": [
+                {"id": 2, "name": "genderFemale"},
+                {"id": 117, "name": "classForeigner"},
+                {"id": 304, "name": "alignmentEvil"}
+            ],
+            "traitAdd": [
+                {
+                    "idx": 1,
+                    "trait": [{"id": 2821, "name": "havingAnimalsCharacteristics"}],
+                    "limitCount": -1,
+                    "condType": "none",
+                    "eventId": 0
+                },
+                {
+                    "idx": 8043201,
+                    "trait": [{"id": 9999, "name": "eventOnlyTag"}],
+                    "limitCount": -1,
+                    "condType": "none",
+                    "eventId": 80432
+                }
+            ]
+        });
+        let (traits, stages) = compute_traits_and_stages(
+            2500900,
+            &koyan_raw,
+            None,
+            None,
+            false,
+            &costume_labels,
+        );
+        assert!(traits.iter().any(|t| t == "havingAnimalsCharacteristics"));
+        assert!(!traits.iter().any(|t| t == "eventOnlyTag"));
+        assert!(stages.is_empty());
+
+        // 2. Kingprotea style: base stages rely on global traitAdd while costume overrides individuality
+        let protea_raw = serde_json::json!({
+            "traits": [
+                {"id": 2, "name": "genderFemale"},
+                {"id": 1000, "name": "servant"},
+                {"id": 2036, "name": "superGiant"}
+            ],
+            "traitAdd": [
+                {
+                    "idx": 1,
+                    "trait": [{"id": 2821, "name": "havingAnimalsCharacteristics"}],
+                    "limitCount": -1,
+                    "eventId": 0
+                }
+            ],
+            "ascensionAdd": {
+                "individuality": {
+                    "ascension": {"0": [], "1": [], "2": [], "3": []},
+                    "costume": {
+                        "1000930": [
+                            {"id": 2, "name": "genderFemale"},
+                            {"id": 1000, "name": "servant"},
+                            {"id": 2036, "name": "superGiant"},
+                            {"id": 2821, "name": "havingAnimalsCharacteristics"}
+                        ]
+                    }
+                }
+            }
+        });
+        let (p_traits, p_stages) = compute_traits_and_stages(
+            1000900,
+            &protea_raw,
+            None,
+            None,
+            true,
+            &costume_labels,
+        );
+        assert!(p_traits.iter().any(|t| t == "havingAnimalsCharacteristics"));
+        // Base and costume now have identical traits, so Kingprotea is no longer falsely marked costume-only!
+        assert!(p_stages.is_empty());
+
+        // 3. Stage-specific limitCount traitAdd (Mash Paladin costume lc=17 vs standard stages lc=0..3)
+        let mash_raw = serde_json::json!({
+            "traits": [
+                {"id": 2, "name": "genderFemale"},
+                {"id": 1000, "name": "servant"},
+                {"id": 2654, "name": "livingHuman"}
+            ],
+            "traitAdd": [
+                {"limitCount": 0, "eventId": 0, "trait": [{"id": 2795, "name": "knightsOfTheRound"}, {"id": 403, "name": "threeStarServant"}]},
+                {"limitCount": 1, "eventId": 0, "trait": [{"id": 2795, "name": "knightsOfTheRound"}, {"id": 403, "name": "threeStarServant"}]},
+                {"limitCount": 2, "eventId": 0, "trait": [{"id": 2795, "name": "knightsOfTheRound"}, {"id": 403, "name": "threeStarServant"}]},
+                {"limitCount": 3, "eventId": 0, "trait": [{"id": 2795, "name": "knightsOfTheRound"}, {"id": 403, "name": "threeStarServant"}]},
+                {"limitCount": 17, "eventId": 0, "trait": [{"id": 405, "name": "fiveStarServant"}]}
+            ],
+            "ascensionAdd": {
+                "individuality": {
+                    "ascension": {"0": [], "1": [], "2": [], "3": []},
+                    "costume": {
+                        "800190": [
+                            {"id": 2, "name": "genderFemale"},
+                            {"id": 1000, "name": "servant"},
+                            {"id": 2654, "name": "livingHuman"}
+                        ]
+                    }
+                }
+            }
+        });
+        let (m_traits, m_stages) = compute_traits_and_stages(
+            800100,
+            &mash_raw,
+            None,
+            None,
+            true,
+            &costume_labels,
+        );
+        assert!(m_traits.iter().any(|t| t == "knightsOfTheRound"));
+        assert!(m_traits.iter().any(|t| t == "fiveStarServant"));
+        assert_eq!(m_stages.len(), 2);
+        assert!(m_stages[0].traits.iter().any(|t| t == "knightsOfTheRound"));
+        assert!(m_stages[1].traits.iter().any(|t| t == "fiveStarServant"));
+        assert!(!m_stages[1].traits.iter().any(|t| t == "knightsOfTheRound"));
+    }
+
+    #[test]
+    fn test_extract_skill_self_np_sums_self_and_party_without_double_counting_branches() {
+        // U-Olga Marie S2 (self 20% + ptAll 30% = 50%)
+        let olga_s2 = serde_json::json!({
+            "functions": [
+                {"funcType": "gainNp", "funcTargetType": "self", "svals": [{"Value": 2000}]},
+                {"funcType": "gainNp", "funcTargetType": "ptAll", "svals": [{"Value": 3000}]}
+            ]
+        });
+        assert_eq!(extract_skill_self_np(&olga_s2), 50);
+
+        // Summer Charlotte S3 (self 30% + ptOne 30% = 60%)
+        let charlotte_s3 = serde_json::json!({
+            "functions": [
+                {"funcType": "gainNp", "funcTargetType": "self", "svals": [{"Value": 3000}]},
+                {"funcType": "gainNp", "funcTargetType": "ptOne", "svals": [{"Value": 3000}]}
+            ]
+        });
+        assert_eq!(extract_skill_self_np(&charlotte_s3), 60);
+
+        // Tamamo Rabbit S2 (mutually exclusive self 50% / self 50% choice = 50%)
+        let rabbit_s2 = serde_json::json!({
+            "functions": [
+                {"funcType": "gainNp", "funcTargetType": "self", "svals": [{"Value": 5000}]},
+                {"funcType": "gainNp", "funcTargetType": "self", "svals": [{"Value": 5000}]}
+            ]
+        });
+        assert_eq!(extract_skill_self_np(&rabbit_s2), 50);
+
+        // Scaling labels disambiguate multiple gainNp rows
+        let trait_names = HashMap::new();
+        let scalings = extract_skill_scalings(
+            olga_s2["functions"].as_array().unwrap(),
+            &trait_names,
+        );
+        assert_eq!(scalings.len(), 2);
+        assert_eq!(scalings[0].label, "自身·NP增加");
+        assert_eq!(scalings[1].label, "全队·NP增加");
     }
 
     #[tokio::test]

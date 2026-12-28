@@ -55,7 +55,7 @@ import {
   filterEquipsForProgressMode,
   filterServantsForProgressMode,
   getClassFilterKey,
-  isNearHarvest,
+  getGrandQuestClasses,
   matchesNpFilters,
   normalizeServantId,
 } from "./utils/bondCalc";
@@ -293,7 +293,7 @@ export default function App() {
   useSmoothScroll();
   const {
     scale: uiScale,
-    setScale: setUiScale,
+    cycleScale: cycleUiScale,
     options: uiScaleOptions,
   } = useUiScale();
 
@@ -445,10 +445,8 @@ export default function App() {
     questId: null,
     questCategory: "",
   });
-  const [plannedRuns, setPlannedRuns] = useState(1);
-  const [quickMode, setQuickMode] = useState<
-    "all" | "safe" | "overflow" | "harvest"
-  >("all");
+  const [plannedRuns] = useState(1);
+  const autoGrandClassesRef = useRef<string[] | null>(null);
   const [bondSort, setBondSort] = useState<{ key: BondSortKey; dir: SortDir }>(
     () => loadInitialBondSort()
   );
@@ -463,6 +461,45 @@ export default function App() {
 
   // Buff Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K) (Default Closed!)
   const [showBuffFilter, setShowBuffFilter] = useState(false);
+  const [showBuffTagsPref, setShowBuffTagsPref] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("fgo-show-buff-tags") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleShowBuffTagsPref = () => {
+    setShowBuffTagsPref((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("fgo-show-buff-tags", next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  };
+  const [mashPaladinMode, setMashPaladinMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("fgo-mash-paladin-mode") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const handleToggleMashPaladin = () => {
+    setMashPaladinMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("fgo-mash-paladin-mode", next ? "1" : "0");
+      } catch {}
+      setTeamSlots((slots) =>
+        slots.map((s) =>
+          !s.isSupport && s.svtId === 800100
+            ? { ...s, costOverride: next ? 16 : undefined }
+            : s
+        )
+      );
+      return next;
+    });
+  };
   const [lockedBuffCats, setLockedBuffCats] = useState<string[]>([]);
   const [optionalBuffCats, setOptionalBuffCats] = useState<string[]>([]);
   const [optionalBuffMin, setOptionalBuffMin] = useState(1);
@@ -1145,7 +1182,10 @@ export default function App() {
       }
       if (
         selectedRarities.length > 0 &&
-        !selectedRarities.includes(s.master.rarity)
+        !(
+          selectedRarities.includes(s.master.rarity) ||
+          (s.master.id === 800100 && selectedRarities.includes(5))
+        )
       ) {
         continue;
       }
@@ -1205,22 +1245,6 @@ export default function App() {
       } else if (teamBondEval.avgOwnBondPoints > 0) {
         effectivePerRunBond = perRunBond;
         bondSource = "team_avg";
-      }
-      const totalPlannedBond =
-        Math.max(0, effectivePerRunBond) * Math.max(1, plannedRuns);
-
-      if (quickMode === "safe") {
-        if (s.bondCategory !== "active") continue;
-        if (totalPlannedBond > 0 && s.needCurrentCap < totalPlannedBond) {
-          continue;
-        }
-      } else if (quickMode === "overflow") {
-        if (s.bondCategory !== "active") continue;
-        if (totalPlannedBond <= 0 || s.needCurrentCap >= totalPlannedBond) {
-          continue;
-        }
-      } else if (quickMode === "harvest") {
-        if (!isNearHarvest(s, effectivePerRunBond, plannedRuns)) continue;
       }
 
       // Buff Filter
@@ -1412,8 +1436,6 @@ export default function App() {
     perRunBondManual,
     inTeamBondBySvtId,
     teamBondEval.avgOwnBondPoints,
-    plannedRuns,
-    quickMode,
     allowedSources,
     allowedTargets,
     includeConditionalBuffs,
@@ -1452,6 +1474,7 @@ export default function App() {
             ? {
                 ...s,
                 svtId: null,
+                costOverride: undefined,
                 personalBonus: 0,
                 auraBonus: 0,
                 grandBondCeMode: "none",
@@ -1468,6 +1491,8 @@ export default function App() {
             ? {
                 ...s,
                 svtId,
+                costOverride:
+                  svtId === 800100 && mashPaladinMode ? 16 : undefined,
                 personalBonus: 0,
                 auraBonus: 0,
                 grandBondCeMode: "none",
@@ -1611,7 +1636,7 @@ export default function App() {
     setOptionalBuffMin(1);
     setIncludeTraits([]);
     setExcludeTraits([]);
-    setQuickMode("all");
+    autoGrandClassesRef.current = null;
   };
 
   const totalActiveFilters =
@@ -1629,8 +1654,7 @@ export default function App() {
     lockedBuffCats.length +
     optionalBuffCats.length +
     includeTraits.length +
-    excludeTraits.length +
-    (quickMode !== "all" ? 1 : 0);
+    excludeTraits.length;
 
   const handleFilterByTraitFromDetail = (traitKey: string) => {
     setDetailOverlaySvtId(null);
@@ -1677,7 +1701,9 @@ export default function App() {
     : null;
 
   const showBuffTagsOnCards =
-    showBuffFilter || lockedBuffCats.length > 0 || optionalBuffCats.length > 0;
+    showBuffTagsPref ||
+    lockedBuffCats.length > 0 ||
+    optionalBuffCats.length > 0;
 
   // Compact active filter summary chips for the right main toolbar
   const activeChips: { id: string; label: string; onRemove: () => void }[] = [];
@@ -1778,6 +1804,28 @@ export default function App() {
         setTeamQuestCategory(questCategory);
         setPerRunBondManual(false);
         persistQuestSelection(bond, label, questId, questCategory, true);
+
+        // Auto-apply class filter for Grand Battle quests (and restore when leaving Grand Battle)
+        const matchedQuest =
+          questId != null
+            ? master?.quests.find((q) => q.id === questId)
+            : null;
+        const grandClasses = getGrandQuestClasses(
+          matchedQuest ?? { category: questCategory, name: label }
+        );
+        if (grandClasses && grandClasses.length > 0) {
+          setSelectedClasses(grandClasses);
+          autoGrandClassesRef.current = grandClasses;
+        } else if (autoGrandClassesRef.current) {
+          const prevAuto = autoGrandClassesRef.current;
+          const matchesPrevAuto =
+            selectedClasses.length === prevAuto.length &&
+            prevAuto.every((c) => selectedClasses.includes(c));
+          if (matchesPrevAuto) {
+            setSelectedClasses([]);
+          }
+          autoGrandClassesRef.current = null;
+        }
       }}
       onChangeEventQuestScope={(scope) => {
         setTeamEventQuestScope(scope);
@@ -1826,6 +1874,8 @@ export default function App() {
       onDeleteCustomTeam={handleDeleteCustomTeam}
       onCopyInGameDeckToDraft={handleCopyInGameDeck}
       onOpenServantDetail={(svtId) => setDetailOverlaySvtId(svtId)}
+      mashPaladinMode={mashPaladinMode}
+      onToggleMashPaladin={handleToggleMashPaladin}
       embedded={embedded}
     />
   );
@@ -1861,7 +1911,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.1</span>
+                  <span>v0.8.2</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -2010,36 +2060,31 @@ export default function App() {
               </button>
             </div>
 
-            <div
-              role="group"
-              aria-label="界面缩放"
-              title="界面字体缩放（100% 标准 / 110% 舒适 / 120% 大字）"
-              className="inline-flex items-center rounded-lg border p-0.5 text-[0.6875rem] shrink-0"
-              style={{
-                background: "var(--bg-control)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              {uiScaleOptions.map((opt) => (
+            {(() => {
+              const curIdx = Math.max(
+                0,
+                uiScaleOptions.findIndex((o) => o.value === uiScale)
+              );
+              const curOpt = uiScaleOptions[curIdx] ?? uiScaleOptions[0];
+              const nextOpt =
+                uiScaleOptions[(curIdx + 1) % uiScaleOptions.length];
+              return (
                 <button
-                  key={opt.value}
                   type="button"
-                  onClick={() => setUiScale(opt.value)}
-                  title={opt.label}
-                  className="px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer"
-                  style={
-                    uiScale === opt.value
-                      ? {
-                          background: "var(--accent-gold-bg)",
-                          color: "var(--accent-gold)",
-                        }
-                      : { color: "var(--text-secondary)" }
-                  }
+                  onClick={cycleUiScale}
+                  aria-label={`界面字号：${curOpt.label}，点击切换为${nextOpt.label}`}
+                  title={`当前界面字号：${curOpt.label}（点击切换为 ${nextOpt.label}）`}
+                  className="w-8 h-[30px] inline-flex items-center justify-center rounded-lg border text-xs font-semibold transition-colors duration-150 cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--accent-gold)",
+                  }}
                 >
-                  {opt.shortLabel}
+                  {curOpt.shortLabel}
                 </button>
-              ))}
-            </div>
+              );
+            })()}
 
             <button
               onClick={handleToggleTheme}
@@ -2203,18 +2248,6 @@ export default function App() {
                 setOnlyOwned={setOnlyOwned}
                 includeStorage={includeStorage}
                 setIncludeStorage={setIncludeStorage}
-                perRunBond={perRunBond}
-                setPerRunBond={(v) => {
-                  setPerRunBondManual(true);
-                  setPerRunBond(v);
-                }}
-                plannedRuns={plannedRuns}
-                setPlannedRuns={setPlannedRuns}
-                quickMode={quickMode}
-                onChangeQuickMode={(m) => {
-                  setQuickMode(m);
-                  if (m === "harvest") setBondSort({ key: "next", dir: "asc" });
-                }}
                 traitBondCes={traitBondCes}
                 lockedCeIds={lockedCeIds}
                 optionalCeIds={optionalCeIds}
@@ -2229,7 +2262,10 @@ export default function App() {
                 }}
                 formatTraitLabel={formatTraitLabel}
                 selectedClasses={selectedClasses}
-                setSelectedClasses={setSelectedClasses}
+                setSelectedClasses={(v) => {
+                  autoGrandClassesRef.current = null;
+                  setSelectedClasses(v);
+                }}
                 selectedRarities={selectedRarities}
                 setSelectedRarities={setSelectedRarities}
                 selectedNpCards={selectedNpCards}
@@ -2564,6 +2600,29 @@ export default function App() {
                     </button>
                   )}
 
+                  <button
+                    type="button"
+                    onClick={toggleShowBuffTagsPref}
+                    title="控制从者卡片与表格是否默认展示增伤/充能技能标签（与左侧筛选折叠区独立，自动记忆）"
+                    className="px-2 py-1 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+                    style={
+                      showBuffTagsPref
+                        ? {
+                            background: "var(--accent-cyan-bg)",
+                            borderColor: "var(--accent-cyan-border)",
+                            color: "var(--accent-cyan)",
+                            fontWeight: 600,
+                          }
+                        : {
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }
+                    }
+                  >
+                    增伤标签: {showBuffTagsPref ? "开" : "关"}
+                  </button>
+
                   <div
                     className="inline-flex rounded-lg border chaldea-divider overflow-hidden"
                     style={{ background: "var(--bg-control)" }}
@@ -2671,6 +2730,8 @@ export default function App() {
                           serverMode={effectiveServerMode}
                           isHidden={hiddenSvtIdSet.has(servant.master.id)}
                           onToggleHide={handleToggleHideServant}
+                          mashPaladinMode={mashPaladinMode}
+                          onToggleMashPaladin={handleToggleMashPaladin}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2713,6 +2774,8 @@ export default function App() {
                           serverMode={effectiveServerMode}
                           isHidden={hiddenSvtIdSet.has(servant.master.id)}
                           onToggleHide={handleToggleHideServant}
+                          mashPaladinMode={mashPaladinMode}
+                          onToggleMashPaladin={handleToggleMashPaladin}
                           onAddToTeam={handleAddToTeam}
                           onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                         />
@@ -2771,6 +2834,8 @@ export default function App() {
                               serverMode={effectiveServerMode}
                               isHidden={hiddenSvtIdSet.has(servant.master.id)}
                               onToggleHide={handleToggleHideServant}
+                              mashPaladinMode={mashPaladinMode}
+                              onToggleMashPaladin={handleToggleMashPaladin}
                               onAddToTeam={handleAddToTeam}
                               onOpenDetail={(id) => setDetailOverlaySvtId(id)}
                             />

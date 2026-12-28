@@ -1263,6 +1263,273 @@ pub fn merge_ac_incremental(
     Ok(Some(merged))
 }
 
+const SENSITIVE_PACKET_KEYS: &[&str] = &[
+    "sign",
+    "authKey",
+    "secretKey",
+    "sessionId",
+    "skey",
+    "ticket",
+    "accessToken",
+    "loginId",
+    "userKey",
+    "rk",
+    "rksdkid",
+];
+
+fn strip_sensitive_fields(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for k in SENSITIVE_PACKET_KEYS {
+                map.remove(*k);
+            }
+            for v in map.values_mut() {
+                strip_sensitive_fields(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                strip_sensitive_fields(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decode and sanitize a full `ac.php` response into a standard credential-free JSON object
+/// compatible with Chaldea and other FGO planning tools (preserving `cache.replaced` tables).
+pub fn sanitize_raw_ac_packet(raw_text: &str) -> Result<Value> {
+    let mut root = decode_ac_payload(raw_text)?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("抓包数据顶层不是 JSON 对象"))?;
+
+    // Strip all credential / signing fields anywhere in the payload
+    let mut sanitized = serde_json::Map::new();
+    if let Some(mut cache) = obj.remove("cache") {
+        strip_sensitive_fields(&mut cache);
+        sanitized.insert("cache".to_string(), cache);
+    } else {
+        return Err(anyhow!("抓包数据缺少 cache 字段"));
+    }
+    if let Some(mut response) = obj.remove("response") {
+        strip_sensitive_fields(&mut response);
+        sanitized.insert("response".to_string(), response);
+    }
+
+    Ok(Value::Object(sanitized))
+}
+
+/// Compute a stable primary key for a row inside an FGO `cache.replaced` / `cache.updated` / `cache.deleted` table.
+fn raw_table_row_key(table: &str, row: &Value) -> Option<String> {
+    let obj = row.as_object()?;
+    let pick = |k: &str| -> Option<String> {
+        let v = obj.get(k)?;
+        match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+
+    match table {
+        "userGame" => Some(pick("userId").unwrap_or_else(|| "0".to_string())),
+        "userSvt" | "userSvtStorage" | "userDeck" | "userCommandCode" | "userPresentBox"
+        | "userPresentBoxHistory" => pick("id"),
+        "userSvtCollection" | "userSvtCoin" => pick("svtId"),
+        "userItem" => pick("itemId"),
+        "userQuest" | "userQuestRoute" => pick("questId"),
+        "userSvtGrand" => pick("grandGraphId").or_else(|| pick("svtId")),
+        "userSvtAppendPassiveSkillLv" => {
+            let owner = pick("userSvtId").or_else(|| pick("svtId"))?;
+            let num = pick("num")?;
+            Some(format!("{}:{}", owner, num))
+        }
+        "userSvtAppendPassiveSkill" | "userSvtAppendPassive" | "userSvtAppend"
+        | "userSvtPassiveSkill" => {
+            if let Some(uid) = pick("userSvtId") {
+                if let Some(num) = pick("num") {
+                    return Some(format!("u:{}:{}", uid, num));
+                }
+                return Some(format!("u:{}", uid));
+            }
+            if let Some(svt) = pick("svtId") {
+                if let Some(num) = pick("num") {
+                    return Some(format!("s:{}:{}", svt, num));
+                }
+                return Some(format!("s:{}", svt));
+            }
+            pick("id")
+        }
+        _ => {
+            if let Some(id) = pick("id") {
+                return Some(id);
+            }
+            if let Some(svt) = pick("svtId") {
+                if let Some(num) = pick("num") {
+                    return Some(format!("{}:{}", svt, num));
+                }
+                return Some(svt);
+            }
+            pick("itemId")
+                .or_else(|| pick("questId"))
+                .or_else(|| pick("commandCodeId"))
+                .or_else(|| pick("equipId"))
+                .or_else(|| pick("missionId"))
+                .or_else(|| pick("shopId"))
+                .or_else(|| pick("warId"))
+                .or_else(|| pick("userId"))
+        }
+    }
+}
+
+/// Merge an incremental `ac.php` response (`cache.replaced`, `cache.updated`, `cache.deleted`)
+/// into the latest sanitized full `ac.php` JSON so exported raw packets always reflect the
+/// latest post-battle / upgrade / gacha state without needing a full re-login.
+pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Option<Value>> {
+    let mut inc = decode_ac_payload(inc_text)?;
+    strip_sensitive_fields(&mut inc);
+
+    let inc_cache = match inc.get("cache").and_then(|v| v.as_object()) {
+        Some(c) => c,
+        None => return Ok(None),
+    };
+
+    let inc_replaced = inc_cache.get("replaced").and_then(|v| v.as_object());
+    let inc_updated = inc_cache.get("updated").and_then(|v| v.as_object());
+    let inc_deleted = inc_cache.get("deleted").and_then(|v| v.as_object());
+
+    let has_relevant = [inc_replaced, inc_updated, inc_deleted]
+        .iter()
+        .flatten()
+        .any(|sec| {
+            TRACKED_INCREMENTAL_TABLES.iter().any(|t| {
+                sec.get(*t)
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            })
+        });
+    if !has_relevant {
+        return Ok(None);
+    }
+
+    let mut next = base_raw.clone();
+    let base_cache = next
+        .as_object_mut()
+        .and_then(|o| o.get_mut("cache"))
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("基础抓包缺少 cache 对象"))?;
+
+    if let Some(st) = inc_cache.get("serverTime") {
+        base_cache.insert("serverTime".to_string(), st.clone());
+    }
+
+    let base_replaced = base_cache
+        .entry("replaced".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("基础抓包 cache.replaced 不是对象"))?;
+
+    // 1. Apply full-table replacements from `cache.replaced`
+    if let Some(rep_map) = inc_replaced {
+        for (table, val) in rep_map {
+            // Skip empty array replacements on tables that aren't meant to be wiped by empty deltas
+            // (matches merge_ac_incremental behavior where empty `userItem: []` in unrelated responses is ignored)
+            if let Some(arr) = val.as_array() {
+                if arr.is_empty() && !matches!(table.as_str(), "userPresentBox") {
+                    continue;
+                }
+            }
+            base_replaced.insert(table.clone(), val.clone());
+        }
+    }
+
+    // 2. Apply deletions from `cache.deleted`
+    if let Some(del_map) = inc_deleted {
+        for (table, val) in del_map {
+            let del_arr = match val.as_array() {
+                Some(a) if !a.is_empty() => a,
+                _ => continue,
+            };
+            let del_keys: HashSet<String> = del_arr
+                .iter()
+                .filter_map(|row| raw_table_row_key(table, row))
+                .collect();
+            if del_keys.is_empty() {
+                continue;
+            }
+            if let Some(existing_arr) = base_replaced.get_mut(table).and_then(|v| v.as_array_mut())
+            {
+                existing_arr.retain(|row| {
+                    raw_table_row_key(table, row)
+                        .map(|k| !del_keys.contains(&k))
+                        .unwrap_or(true)
+                });
+            }
+        }
+    }
+
+    // 3. Apply row-level upserts from `cache.updated`
+    if let Some(upd_map) = inc_updated {
+        for (table, val) in upd_map {
+            let upd_arr = match val.as_array() {
+                Some(a) if !a.is_empty() => a,
+                _ => continue,
+            };
+            let target_entry = base_replaced
+                .entry(table.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let existing_arr = match target_entry.as_array_mut() {
+                Some(a) => a,
+                None => continue,
+            };
+
+            let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+            for (idx, row) in existing_arr.iter().enumerate() {
+                if let Some(k) = raw_table_row_key(table, row) {
+                    key_to_idx.insert(k, idx);
+                }
+            }
+
+            for new_row in upd_arr {
+                if table == "userGame" && !existing_arr.is_empty() {
+                    if let (Some(dst), Some(src)) =
+                        (existing_arr[0].as_object_mut(), new_row.as_object())
+                    {
+                        for (fk, fv) in src {
+                            dst.insert(fk.clone(), fv.clone());
+                        }
+                    } else {
+                        existing_arr[0] = new_row.clone();
+                    }
+                    continue;
+                }
+                if let Some(k) = raw_table_row_key(table, new_row) {
+                    if let Some(&idx) = key_to_idx.get(&k) {
+                        if let (Some(dst), Some(src)) =
+                            (existing_arr[idx].as_object_mut(), new_row.as_object())
+                        {
+                            for (fk, fv) in src {
+                                dst.insert(fk.clone(), fv.clone());
+                            }
+                        } else {
+                            existing_arr[idx] = new_row.clone();
+                        }
+                    } else {
+                        key_to_idx.insert(k, existing_arr.len());
+                        existing_arr.push(new_row.clone());
+                    }
+                } else {
+                    existing_arr.push(new_row.clone());
+                }
+            }
+        }
+    }
+
+    Ok(Some(next))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,5 +2017,83 @@ mod tests {
         let res = merge_ac_incremental(&base, friend_list_pkt, "proxy:follower")
             .expect("valid json");
         assert!(res.is_none(), "Unrelated/empty tracked tables must return Ok(None)");
+    }
+
+    #[test]
+    fn test_sanitize_and_merge_raw_ac_packet_roundtrip() {
+        let login_pkt = r#"{
+            "sign": "SECRET_SIGN_TOKEN",
+            "response": [
+                { "resCode": "00", "success": { "authKey": "SECRET_AUTH", "skey": "SECRET_SKEY", "rksdkid": "123" } }
+            ],
+            "cache": {
+                "serverTime": 1700000000,
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主A", "lv": 150, "qp": 100000, "stone": 10, "freeStone": 10, "chargeStone": 0, "mana": 50, "rarePri": 2 }],
+                    "userSvt": [
+                        { "id": "1001", "svtId": 704000, "lv": 90, "limitCount": 4, "exceedCount": 0, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1 },
+                        { "id": "1002", "svtId": 201300, "lv": 60, "limitCount": 4, "exceedCount": 0, "skillLv1": 1, "skillLv2": 1, "skillLv3": 10, "treasureDeviceLv1": 5 }
+                    ],
+                    "userSvtCollection": [
+                        { "svtId": 704000, "friendship": 500000, "friendshipRank": 8, "friendshipExceedCount": 0, "maxLv": 90 }
+                    ],
+                    "userItem": [
+                        { "itemId": 6501, "num": 10 }
+                    ]
+                }
+            }
+        }"#;
+
+        let sanitized = sanitize_raw_ac_packet(login_pkt).expect("sanitize ok");
+        let s_str = serde_json::to_string(&sanitized).unwrap();
+        assert!(!s_str.contains("SECRET_SIGN_TOKEN"));
+        assert!(!s_str.contains("SECRET_AUTH"));
+        assert!(!s_str.contains("SECRET_SKEY"));
+        assert!(sanitized.get("sign").is_none());
+
+        let inc_pkt = r#"{
+            "sign": "ANOTHER_SECRET",
+            "cache": {
+                "serverTime": 1700003600,
+                "updated": {
+                    "userGame": [{ "userId": 1001, "qp": 250000 }],
+                    "userSvtCollection": [{ "svtId": 704000, "friendship": 509620, "friendshipRank": 8 }],
+                    "userItem": [{ "itemId": 6501, "num": 13 }, { "itemId": 6502, "num": 2 }]
+                },
+                "deleted": {
+                    "userSvt": [{ "id": "1002" }]
+                }
+            }
+        }"#;
+
+        let merged_raw = merge_raw_ac_incremental(&sanitized, inc_pkt)
+            .expect("raw merge ok")
+            .expect("should produce updated raw packet");
+        let merged_json = serde_json::to_string(&merged_raw).unwrap();
+        assert!(!merged_json.contains("ANOTHER_SECRET"));
+        assert_eq!(
+            merged_raw["cache"]["serverTime"].as_u64(),
+            Some(1700003600)
+        );
+
+        // Re-parsing the exported raw JSON must reflect all post-battle incremental changes!
+        let reparsed = parse_ac_response(&merged_json, "manual", "exported.json")
+            .expect("exported raw packet must be valid full ac.php JSON");
+        assert_eq!(reparsed.user_info.name, "御主A");
+        assert_eq!(reparsed.user_info.qp, 250000);
+        assert_eq!(reparsed.owned_servants.len(), 1);
+        assert_eq!(reparsed.owned_servants[0].svt_id, 704000);
+        assert_eq!(
+            reparsed.bond_records.get(&704000).unwrap().friendship,
+            509620
+        );
+        assert_eq!(
+            reparsed.items.iter().find(|i| i.id == 6501).unwrap().warehouse,
+            13
+        );
+        assert_eq!(
+            reparsed.items.iter().find(|i| i.id == 6502).unwrap().warehouse,
+            2
+        );
     }
 }

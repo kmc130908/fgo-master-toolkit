@@ -1,6 +1,6 @@
 [package]
 name = "fgo-bond-tool"
-version = "0.8.1"
+version = "0.8.2"
 description = "FGO 御主工具箱 — 羁绊筛选、冻结配队、礼装盘点与全量仓库统计"
 authors = ["user"]
 edition = "2021"

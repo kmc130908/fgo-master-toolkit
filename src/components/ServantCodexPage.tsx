@@ -32,6 +32,7 @@ import {
   CLASS_CN_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
+  OFFICIAL_CLASS_ORDER,
   getClassDisplayLabel,
   getClassFilterKey,
   matchesNpFilters,
@@ -70,23 +71,7 @@ interface SvtSortState {
 const VIEW_STORAGE_KEY = "fgo-codex-svt-view";
 const SORT_STORAGE_KEY = "fgo-codex-svt-sort";
 
-const CLASS_ORDER_LIST = [
-  "saber",
-  "archer",
-  "lancer",
-  "rider",
-  "caster",
-  "assassin",
-  "berserker",
-  "ruler",
-  "avenger",
-  "alterEgo",
-  "moonCancer",
-  "foreigner",
-  "pretender",
-  "shielder",
-  "beast",
-] as const;
+const CLASS_ORDER_LIST = OFFICIAL_CLASS_ORDER;
 
 const CLASS_ORDER_INDEX: Record<string, number> = Object.fromEntries(
   CLASS_ORDER_LIST.map((cls, idx) => [cls, idx])
@@ -1144,7 +1129,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
                                         }
                                   }
                                 >
-                                  宝{npLv}
+                                  {npLv}宝
                                 </span>
                               )}
                               {lv > 0 && (
@@ -1532,7 +1517,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
                             className="text-[0.6875rem] font-bold"
                             style={{ color: "var(--accent-gold)" }}
                           >
-                            宝{npLv}
+                            {npLv}宝
                           </span>
                         )}
                         {lv > 0 && (

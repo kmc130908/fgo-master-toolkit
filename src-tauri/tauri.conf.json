@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FGO御主工具箱",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "identifier": "com.fgo.bond.tool",
   "build": {
     "beforeDevCommand": "npm run dev",
