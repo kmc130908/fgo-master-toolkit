@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  Award,
   Check,
+  Gift,
   GripVertical,
   Heart,
   Layers,
@@ -25,16 +27,38 @@ import {
   ParsedAccount,
   ServerProgressMode,
 } from "../types";
-import { CE_EFFECT_LABELS, formatPercent } from "../utils/bondCalc";
+import {
+  CE_EFFECT_LABELS,
+  formatCeDetailText,
+  formatPercent,
+} from "../utils/bondCalc";
 import { matchesCeSearch } from "../utils/fgoAliases";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { BuffCategoryIcon } from "./FgoIcons";
+import { AppCheckbox } from "./AppCheckbox";
 import { FilterStepper } from "./FilterStepper";
 import { LoadMoreBar } from "./LoadMoreBar";
-import { CeInventoryPage } from "./CeInventoryPage";
+import {
+  Bond10Filter,
+  Bond10SortKey,
+  CampaignFilter,
+  CampaignKindFilter,
+  CampaignSortKey,
+  CeInventoryPage,
+  CeInventorySubTab,
+  EventDupFilter,
+  EventSortKey,
+  EventSourceFilter,
+  ExpFilter,
+  ExpSortKey,
+  InventorySortDir,
+  ValFilter,
+  ValSortKey,
+  resolveBond10Owner,
+} from "./CeInventoryPage";
 import { useAppDrag } from "../utils/dragContext";
 
-type CeCodexMode = "filter" | "event" | "exp" | "valentine";
+type CeCodexMode = "filter" | CeInventorySubTab;
 
 type CeSortKey =
   | "collectionNo"
@@ -55,6 +79,63 @@ interface CeSortState {
 }
 
 const CE_SORT_STORAGE_KEY = "fgo-codex-ce-sort";
+const CE_FILTER_PREFS_STORAGE_KEY = "fgo-codex-ce-filter-prefs-v1";
+
+interface CeFilterPrefs {
+  onlyOwned: boolean;
+  hideServantBondCe: boolean;
+  hideEventLimited: boolean;
+  hideExpCe: boolean;
+  hideValentineCe: boolean;
+  hideCampaignCe: boolean;
+}
+
+const DEFAULT_CE_FILTER_PREFS: CeFilterPrefs = {
+  onlyOwned: true,
+  hideServantBondCe: true,
+  hideEventLimited: false,
+  hideExpCe: true,
+  hideValentineCe: true,
+  hideCampaignCe: true,
+};
+
+function loadStoredCeFilterPrefs(): CeFilterPrefs {
+  try {
+    const raw = window.localStorage.getItem(CE_FILTER_PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<CeFilterPrefs>;
+      return {
+        onlyOwned:
+          typeof parsed.onlyOwned === "boolean"
+            ? parsed.onlyOwned
+            : DEFAULT_CE_FILTER_PREFS.onlyOwned,
+        hideServantBondCe:
+          typeof parsed.hideServantBondCe === "boolean"
+            ? parsed.hideServantBondCe
+            : DEFAULT_CE_FILTER_PREFS.hideServantBondCe,
+        hideEventLimited:
+          typeof parsed.hideEventLimited === "boolean"
+            ? parsed.hideEventLimited
+            : DEFAULT_CE_FILTER_PREFS.hideEventLimited,
+        hideExpCe:
+          typeof parsed.hideExpCe === "boolean"
+            ? parsed.hideExpCe
+            : DEFAULT_CE_FILTER_PREFS.hideExpCe,
+        hideValentineCe:
+          typeof parsed.hideValentineCe === "boolean"
+            ? parsed.hideValentineCe
+            : DEFAULT_CE_FILTER_PREFS.hideValentineCe,
+        hideCampaignCe:
+          typeof parsed.hideCampaignCe === "boolean"
+            ? parsed.hideCampaignCe
+            : DEFAULT_CE_FILTER_PREFS.hideCampaignCe,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { ...DEFAULT_CE_FILTER_PREFS };
+}
 
 const CE_SORT_OPTIONS: ReadonlyArray<{
   key: CeSortKey;
@@ -160,14 +241,65 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   const [optionalMin, setOptionalMin] = useState(1);
 
   const [selectedRarities, setSelectedRarities] = useState<number[]>([]);
-  const [onlyOwned, setOnlyOwned] = useState(true);
-  const [hideEventLimited, setHideEventLimited] = useState(true);
-  const [hideServantBondCe, setHideServantBondCe] = useState(true);
+  const [filterPrefs, setFilterPrefs] = useState<CeFilterPrefs>(() =>
+    loadStoredCeFilterPrefs()
+  );
+  const {
+    onlyOwned,
+    hideEventLimited,
+    hideServantBondCe,
+    hideExpCe,
+    hideValentineCe,
+    hideCampaignCe,
+  } = filterPrefs;
+
+  const setPref = <K extends keyof CeFilterPrefs>(
+    key: K,
+    val: CeFilterPrefs[K]
+  ) => {
+    setFilterPrefs((prev) => ({ ...prev, [key]: val }));
+  };
+
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [onlyJpUnimplemented, setOnlyJpUnimplemented] = useState(false);
   const [sortState, setSortState] = useState<CeSortState>(() =>
     loadStoredCeSort()
   );
+
+  // Inventory / collection sub-view filter & sort states (I02 / I17)
+  const [eventSourceFilter, setEventSourceFilter] =
+    useState<EventSourceFilter>("all");
+  const [eventDupFilter, setEventDupFilter] = useState<EventDupFilter>("owned");
+  const [eventSort, setEventSort] = useState<{
+    key: EventSortKey;
+    dir: InventorySortDir;
+  }>({ key: "total", dir: "desc" });
+
+  const [expFilter, setExpFilter] = useState<ExpFilter>("all");
+  const [expSort, setExpSort] = useState<{
+    key: ExpSortKey;
+    dir: InventorySortDir;
+  }>({ key: "total", dir: "asc" });
+
+  const [valFilter, setValFilter] = useState<ValFilter>("all");
+  const [valSort, setValSort] = useState<{
+    key: ValSortKey;
+    dir: InventorySortDir;
+  }>({ key: "owned", dir: "desc" });
+
+  const [bond10Filter, setBond10Filter] = useState<Bond10Filter>("all");
+  const [bond10Sort, setBond10Sort] = useState<{
+    key: Bond10SortKey;
+    dir: InventorySortDir;
+  }>({ key: "owned", dir: "desc" });
+
+  const [campaignFilter, setCampaignFilter] = useState<CampaignFilter>("all");
+  const [campaignKindFilter, setCampaignKindFilter] =
+    useState<CampaignKindFilter>("all");
+  const [campaignSort, setCampaignSort] = useState<{
+    key: CampaignSortKey;
+    dir: InventorySortDir;
+  }>({ key: "collectionNo", dir: "desc" });
   const [displayLimit, setDisplayLimit] = useState(160);
   const [detailCe, setDetailCe] = useState<MasterEquip | null>(null);
   const [detailImgLoaded, setDetailImgLoaded] = useState(false);
@@ -216,6 +348,17 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   }, [sortState]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        CE_FILTER_PREFS_STORAGE_KEY,
+        JSON.stringify(filterPrefs)
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [filterPrefs]);
+
+  useEffect(() => {
     if (serverMode !== "jp") {
       if (onlyJpUnimplemented) setOnlyJpUnimplemented(false);
       if (detailCe?.serverStatus === "jp_only") setDetailCe(null);
@@ -230,9 +373,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     optionalEffects,
     optionalMin,
     selectedRarities,
-    onlyOwned,
-    hideEventLimited,
-    hideServantBondCe,
+    filterPrefs,
     onlyFavorites,
     onlyJpUnimplemented,
     sortState,
@@ -293,7 +434,15 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     const jpFilterActive = serverMode === "jp" && onlyJpUnimplemented;
     const matched = equips.filter((ce) => {
       if (jpFilterActive && ce.serverStatus !== "jp_only") return false;
-      if (hideServantBondCe && ce.isServantBondCe) return false;
+      if (
+        hideServantBondCe &&
+        (ce.isServantBondCe || ce.flag === "svtEquipFriendShip")
+      ) {
+        return false;
+      }
+      if (hideExpCe && ce.flag === "svtEquipExp") return false;
+      if (hideValentineCe && ce.flag === "svtEquipChocolate") return false;
+      if (hideCampaignCe && ce.flag === "svtEquipCampaign") return false;
       if (hideEventLimited && ce.isEventLimited) return false;
       if (onlyFavorites && !favSet.has(ce.id)) return false;
       if (onlyOwned && !jpFilterActive && hasAccount && !ownedCeIds.has(ce.id)) {
@@ -384,6 +533,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     serverMode,
     onlyJpUnimplemented,
     hideServantBondCe,
+    hideExpCe,
+    hideValentineCe,
+    hideCampaignCe,
     hideEventLimited,
     onlyFavorites,
     favSet,
@@ -398,6 +550,105 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     sortState,
     holdingMap,
   ]);
+
+  // Compact summary metrics for the 5 inventory/collection views (displayed cleanly in the unified top bar)
+  const inventoryStats = useMemo(() => {
+    const bondCeOwnerMap = new Map<number, EnrichedServant>();
+    for (const s of servantMap.values()) {
+      const bid = s.master.bondEquipId;
+      if (bid && bid > 0) bondCeOwnerMap.set(bid, s);
+    }
+
+    let eventKinds = 0,
+      eventOwnedKinds = 0,
+      eventWarehouse = 0,
+      eventStorage = 0,
+      eventPresent = 0,
+      eventLoose = 0;
+    let expKinds = 0,
+      expCollected = 0,
+      expMissing = 0,
+      expOnlyOne = 0,
+      expTotalCopies = 0;
+    let valKinds = 0,
+      valOwned = 0,
+      valOwnedSvtMissing = 0;
+    let bond10Kinds = 0,
+      bond10Owned = 0,
+      bond10OwnedSvtMissing = 0;
+    let campKinds = 0,
+      campOwned = 0;
+
+    for (const ce of equips) {
+      const h = holdingMap.get(ce.id);
+      const total = getCeOwnedTotal(h);
+
+      if (ce.flag === "svtEquipEventReward" || ce.flag === "svtEquipEvent") {
+        eventKinds++;
+        if (total > 0) eventOwnedKinds++;
+        eventWarehouse += h?.warehouseTotal ?? 0;
+        eventStorage += h?.storageTotal ?? 0;
+        eventPresent += h?.presentBox ?? 0;
+        eventLoose += (h?.warehouseLoose ?? 0) + (h?.storageLoose ?? 0);
+      } else if (ce.flag === "svtEquipExp") {
+        expKinds++;
+        expTotalCopies += total;
+        if (total === 0) expMissing++;
+        else {
+          expCollected++;
+          if (total === 1) expOnlyOne++;
+        }
+      } else if (ce.flag === "svtEquipChocolate") {
+        valKinds++;
+        if (total > 0) valOwned++;
+        else if (ce.valentineSvtId && servantMap.get(ce.valentineSvtId)?.owned) {
+          valOwnedSvtMissing++;
+        }
+      } else if (ce.isServantBondCe || ce.flag === "svtEquipFriendShip") {
+        bond10Kinds++;
+        if (total > 0) bond10Owned++;
+        else {
+          const owner = resolveBond10Owner(ce, bondCeOwnerMap, servantMap);
+          if (owner?.owned) bond10OwnedSvtMissing++;
+        }
+      } else if (ce.flag === "svtEquipCampaign") {
+        campKinds++;
+        if (total > 0) campOwned++;
+      }
+    }
+
+    return {
+      event: {
+        kinds: eventKinds,
+        ownedKinds: eventOwnedKinds,
+        warehouse: eventWarehouse,
+        storage: eventStorage,
+        present: eventPresent,
+        loose: eventLoose,
+      },
+      exp: {
+        kinds: expKinds,
+        collected: expCollected,
+        missing: expMissing,
+        onlyOne: expOnlyOne,
+        totalCopies: expTotalCopies,
+      },
+      valentine: {
+        kinds: valKinds,
+        owned: valOwned,
+        ownedSvtMissing: valOwnedSvtMissing,
+      },
+      bond10: {
+        kinds: bond10Kinds,
+        owned: bond10Owned,
+        ownedSvtMissing: bond10OwnedSvtMissing,
+      },
+      campaign: {
+        kinds: campKinds,
+        owned: campOwned,
+      },
+    };
+  }, [equips, holdingMap, servantMap]);
 
   const totalEffectSelected = lockedEffects.length + optionalEffects.length;
   const totalFilterCount =
@@ -514,10 +765,54 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
               <div className="grid grid-cols-2 gap-1.5 text-xs">
                 {(
                   [
-                    ["filter", "效果筛选与配队", Sparkles, "var(--accent-gold)", "var(--accent-gold-bg)", "var(--accent-gold-border)"],
-                    ["event", "活动礼装整理", Package, "var(--accent-gold)", "var(--accent-gold-bg)", "var(--accent-gold-border)"],
-                    ["exp", "经验礼装收集", Sparkles, "var(--accent-cyan)", "var(--accent-cyan-bg)", "var(--accent-cyan-border)"],
-                    ["valentine", "情人节礼装", Heart, "var(--status-bond)", "var(--status-bond-bg)", "var(--status-bond)"],
+                    [
+                      "filter",
+                      "效果筛选与配队",
+                      Sparkles,
+                      "var(--accent-gold)",
+                      "var(--accent-gold-bg)",
+                      "var(--accent-gold-border)",
+                    ],
+                    [
+                      "event",
+                      "活动礼装整理",
+                      Package,
+                      "var(--accent-gold)",
+                      "var(--accent-gold-bg)",
+                      "var(--accent-gold-border)",
+                    ],
+                    [
+                      "bond10",
+                      "从者10绊礼装",
+                      Award,
+                      "var(--accent-gold)",
+                      "var(--accent-gold-bg)",
+                      "var(--accent-gold-border)",
+                    ],
+                    [
+                      "campaign",
+                      "纪念赠送礼装",
+                      Gift,
+                      "var(--accent-cyan)",
+                      "var(--accent-cyan-bg)",
+                      "var(--accent-cyan-border)",
+                    ],
+                    [
+                      "exp",
+                      "经验礼装收集",
+                      Sparkles,
+                      "var(--accent-cyan)",
+                      "var(--accent-cyan-bg)",
+                      "var(--accent-cyan-border)",
+                    ],
+                    [
+                      "valentine",
+                      "情人节礼装",
+                      Heart,
+                      "var(--status-bond)",
+                      "var(--status-bond-bg)",
+                      "var(--status-bond)",
+                    ],
                   ] as const
                 ).map(([k, lbl, Icon, clr, bg, bd]) => {
                   const active = mode === k;
@@ -529,7 +824,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors"
                       style={
                         active
-                          ? { background: bg, borderColor: bd, color: clr, fontWeight: 600 }
+                          ? {
+                              background: bg,
+                              borderColor: bd,
+                              boxShadow: `inset 0 0 0 0.75px ${bd}`,
+                              color: clr,
+                              fontWeight: 600,
+                            }
                           : {
                               background: "var(--bg-control)",
                               borderColor: "var(--border-subtle)",
@@ -545,81 +846,431 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
               </div>
             </div>
 
-            {mode === "filter" && (
+            {mode === "event" && (
               <>
-                {/* Quick Toggles */}
                 <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
                   <div
                     className="text-xs font-semibold"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    范围与常用池
+                    礼装来源
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 text-xs">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ["all", "全部来源"],
+                        ["reward", "活动赠送"],
+                        ["gacha", "卡池限定"],
+                      ] as const
+                    ).map(([k, lbl]) => {
+                      const active = eventSourceFilter === k;
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setEventSourceFilter(k)}
+                          className="py-1 px-1.5 rounded-md border text-xs cursor-pointer transition-colors"
+                          style={
+                            active
+                              ? {
+                                  background: "var(--accent-gold-bg)",
+                                  borderColor: "var(--accent-gold-border)",
+                                  boxShadow:
+                                    "inset 0 0 0 0.75px var(--accent-gold-border)",
+                                  color: "var(--accent-gold)",
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  background: "var(--bg-control)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                  <div
+                    className="text-xs font-semibold"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    持有与整理状态
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        ["owned", "仅看持有"],
+                        ["dup_extra", "多张可清理/满破"],
+                        ["can_mlb", "散张≥5可满破"],
+                        ["has_loose", "含未满破散张"],
+                        ["all", "全部活动礼装"],
+                      ] as const
+                    ).map(([k, lbl]) => {
+                      const active = eventDupFilter === k;
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setEventDupFilter(k)}
+                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          style={
+                            active
+                              ? {
+                                  background: "var(--accent-cyan-bg)",
+                                  borderColor: "var(--accent-cyan-border)",
+                                  boxShadow:
+                                    "inset 0 0 0 0.75px var(--accent-cyan-border)",
+                                  color: "var(--accent-cyan)",
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  background: "var(--bg-control)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {mode === "bond10" && (
+              <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                <div
+                  className="text-xs font-semibold"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  10绊礼装持有状态
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      ["all", "全部10绊礼装"],
+                      ["owned", "已持有"],
+                      ["owned_svt_missing_ce", "已有从者未满10绊"],
+                      ["missing", "全部未持有"],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const active = bond10Filter === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setBond10Filter(k)}
+                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        style={
+                          active
+                            ? {
+                                background: "var(--accent-gold-bg)",
+                                borderColor: "var(--accent-gold-border)",
+                                boxShadow:
+                                  "inset 0 0 0 0.75px var(--accent-gold-border)",
+                                color: "var(--accent-gold)",
+                                fontWeight: 600,
+                              }
+                            : {
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {mode === "campaign" && (
+              <>
+                <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                  <div
+                    className="text-xs font-semibold"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    持有状态
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["owned", "已持有"],
+                        ["missing", "未持有"],
+                      ] as const
+                    ).map(([k, lbl]) => {
+                      const active = campaignFilter === k;
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setCampaignFilter(k)}
+                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          style={
+                            active
+                              ? {
+                                  background: "var(--accent-cyan-bg)",
+                                  borderColor: "var(--accent-cyan-border)",
+                                  boxShadow:
+                                    "inset 0 0 0 0.75px var(--accent-cyan-border)",
+                                  color: "var(--accent-cyan)",
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  background: "var(--bg-control)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                  <div
+                    className="text-xs font-semibold"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    纪念分类
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        ["all", "全部纪念礼装"],
+                        ["fp_exp", "友情 / 经验 / QP"],
+                        ["bond", "羁绊纪念礼装"],
+                        ["other", "其他纪念礼装"],
+                      ] as const
+                    ).map(([k, lbl]) => {
+                      const active = campaignKindFilter === k;
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setCampaignKindFilter(k)}
+                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          style={
+                            active
+                              ? {
+                                  background: "var(--accent-gold-bg)",
+                                  borderColor: "var(--accent-gold-border)",
+                                  boxShadow:
+                                    "inset 0 0 0 0.75px var(--accent-gold-border)",
+                                  color: "var(--accent-gold)",
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  background: "var(--bg-control)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {mode === "exp" && (
+              <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                <div
+                  className="text-xs font-semibold"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  收集状态
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      ["all", "全部经验礼装"],
+                      ["missing", "未收集 (0张)"],
+                      ["only_one", "仅剩 1 张警戒"],
+                      ["multi", "持有 ≥ 2 张"],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const active = expFilter === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setExpFilter(k)}
+                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        style={
+                          active
+                            ? {
+                                background: "var(--accent-cyan-bg)",
+                                borderColor: "var(--accent-cyan-border)",
+                                boxShadow:
+                                  "inset 0 0 0 0.75px var(--accent-cyan-border)",
+                                color: "var(--accent-cyan)",
+                                fontWeight: 600,
+                              }
+                            : {
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {mode === "valentine" && (
+              <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                <div
+                  className="text-xs font-semibold"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  持有状态
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      ["all", "全部情人节礼装"],
+                      ["owned", "已持有"],
+                      ["owned_svt_missing_val", "已有从者缺礼装"],
+                      ["missing", "全部未持有"],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const active = valFilter === k;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setValFilter(k)}
+                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        style={
+                          active
+                            ? {
+                                background: "var(--status-bond-bg)",
+                                borderColor: "var(--status-bond)",
+                                boxShadow:
+                                  "inset 0 0 0 0.75px var(--status-bond)",
+                                color: "var(--status-bond)",
+                                fontWeight: 600,
+                              }
+                            : {
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {mode === "filter" && (
+              <>
+                {/* Quick Toggles (persisted automatically per user habit - I15) */}
+                <div className="space-y-1.5 pt-2.5 border-t chaldea-divider text-xs">
+                  <div className="flex items-center justify-between">
+                    <span
+                      className="text-xs font-semibold"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      范围与常用池
+                    </span>
+                    <span
+                      className="text-[10px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      自动记住偏好
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
                     {hasAccount && (
-                      <label
-                        className="inline-flex items-center gap-1.5 cursor-pointer"
-                        style={{ color: "var(--text-primary)" }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={onlyOwned}
-                          onChange={(e) => setOnlyOwned(e.target.checked)}
-                        />
-                        只看持有
-                      </label>
+                      <AppCheckbox
+                        checked={onlyOwned}
+                        onChange={(v) => setPref("onlyOwned", v)}
+                        tone="gold"
+                        className="w-full py-1"
+                        label="仅看已持有"
+                      />
                     )}
-                    <label
-                      className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-                      style={{ color: "var(--accent-gold)" }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={onlyFavorites}
-                        onChange={(e) => setOnlyFavorites(e.target.checked)}
-                      />
-                      仅常用池 ({favoriteCeIds.length})
-                    </label>
-                    <label
-                      className="inline-flex items-center gap-1.5 cursor-pointer"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={hideServantBondCe}
-                        onChange={(e) => setHideServantBondCe(e.target.checked)}
-                      />
-                      隐藏10绊礼装
-                    </label>
-                    <label
-                      className="inline-flex items-center gap-1.5 cursor-pointer"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={hideEventLimited}
-                        onChange={(e) => setHideEventLimited(e.target.checked)}
-                      />
-                      隐藏活动限定
-                    </label>
+                    <AppCheckbox
+                      checked={onlyFavorites}
+                      onChange={setOnlyFavorites}
+                      tone="gold"
+                      className={`w-full py-1 ${!hasAccount ? "col-span-2" : ""}`}
+                      label={`仅常用池 (${favoriteCeIds.length})`}
+                    />
+                    <AppCheckbox
+                      checked={hideServantBondCe}
+                      onChange={(v) => setPref("hideServantBondCe", v)}
+                      tone="cyan"
+                      className="w-full py-1"
+                      label="隐藏10绊礼装"
+                    />
+                    <AppCheckbox
+                      checked={hideCampaignCe}
+                      onChange={(v) => setPref("hideCampaignCe", v)}
+                      tone="cyan"
+                      className="w-full py-1"
+                      label="隐藏纪念礼装"
+                    />
+                    <AppCheckbox
+                      checked={hideExpCe}
+                      onChange={(v) => setPref("hideExpCe", v)}
+                      tone="cyan"
+                      className="w-full py-1"
+                      label="隐藏经验礼装"
+                    />
+                    <AppCheckbox
+                      checked={hideValentineCe}
+                      onChange={(v) => setPref("hideValentineCe", v)}
+                      tone="cyan"
+                      className="w-full py-1"
+                      label="隐藏情人节礼装"
+                    />
+                    <AppCheckbox
+                      checked={hideEventLimited}
+                      onChange={(v) => setPref("hideEventLimited", v)}
+                      tone="cyan"
+                      className="w-full py-1"
+                      label="隐藏活动限定"
+                    />
                     {serverMode === "jp" && (
-                      <label
-                        className="inline-flex items-center gap-1.5 cursor-pointer font-medium col-span-2"
-                        style={{ color: "var(--status-np)" }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={onlyJpUnimplemented}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            setOnlyJpUnimplemented(checked);
-                            if (checked && onlyOwned) {
-                              setOnlyOwned(false);
-                            }
-                          }}
-                        />
-                        仅看日服未实装
-                      </label>
+                      <AppCheckbox
+                        checked={onlyJpUnimplemented}
+                        onChange={(checked) => {
+                          setOnlyJpUnimplemented(checked);
+                          if (checked && onlyOwned) {
+                            setPref("onlyOwned", false);
+                          }
+                        }}
+                        tone="np"
+                        className="w-full py-1"
+                        label="仅看日服未实装"
+                      />
                     )}
                   </div>
                 </div>
@@ -683,37 +1334,43 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       </button>
                     )}
                   </div>
-                  <div
-                    className="text-[0.6875rem]"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    左键备选 · 右键/点锁设为必选
+                  {/* Fixed-height slot prevents vertical layout shift when toggling locked/optional effects */}
+                  <div className="h-7 flex items-center gap-1.5 flex-nowrap overflow-hidden">
+                    {lockedEffects.length === 0 &&
+                    optionalEffects.length === 0 ? (
+                      <span
+                        className="text-[0.6875rem] truncate"
+                        style={{ color: "var(--text-muted)" }}
+                        title="左键加入备选池 · 右键/点锁设为必选"
+                      >
+                        左键备选 · 右键/点锁设为必选
+                      </span>
+                    ) : (
+                      <>
+                        {lockedEffects.length > 0 && (
+                          <span
+                            className="inline-flex items-center gap-0.5 h-7 px-1.5 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0"
+                            style={{
+                              background: "var(--accent-gold-bg)",
+                              borderColor: "var(--accent-gold-border)",
+                              color: "var(--accent-gold)",
+                            }}
+                          >
+                            <Lock className="w-3 h-3" />
+                            必选 {lockedEffects.length}
+                          </span>
+                        )}
+                        {optionalEffects.length > 0 && (
+                          <FilterStepper
+                            value={optionalMin}
+                            total={optionalEffects.length}
+                            onChange={setOptionalMin}
+                            label="备选至少"
+                          />
+                        )}
+                      </>
+                    )}
                   </div>
-
-                  {(lockedEffects.length > 0 || optionalEffects.length > 0) && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {lockedEffects.length > 0 && (
-                        <span
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[0.6875rem] font-medium border"
-                          style={{
-                            background: "var(--accent-gold-bg)",
-                            borderColor: "var(--accent-gold-border)",
-                            color: "var(--accent-gold)",
-                          }}
-                        >
-                          <Lock className="w-3 h-3" />
-                          必选 {lockedEffects.length}
-                        </span>
-                      )}
-                      {optionalEffects.length > 0 && (
-                        <FilterStepper
-                          value={optionalMin}
-                          total={optionalEffects.length}
-                          onChange={setOptionalMin}
-                        />
-                      )}
-                    </div>
-                  )}
 
                   <div className="grid grid-cols-2 gap-1.5">
                     {Object.entries(CE_EFFECT_LABELS).map(([key, label]) => {
@@ -818,17 +1475,111 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 </strong>{" "}
                 张礼装 · 点击看高清详情，按住可拖入上方配队栏
               </span>
+            ) : mode === "event" ? (
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  普通仓库：
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {inventoryStats.event.warehouse}
+                  </strong>{" "}
+                  张
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  灵基保管室：
+                  <strong style={{ color: "var(--accent-cyan)" }}>
+                    {inventoryStats.event.storage}
+                  </strong>{" "}
+                  张
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  礼物箱：
+                  <strong style={{ color: "var(--accent-gold)" }}>
+                    {inventoryStats.event.present}
+                  </strong>{" "}
+                  张
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  未满破散张：
+                  <strong style={{ color: "var(--status-warn)" }}>
+                    {inventoryStats.event.loose}
+                  </strong>{" "}
+                  张
+                </span>
+              </div>
+            ) : mode === "bond10" ? (
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已持有：
+                  <strong style={{ color: "var(--accent-gold)" }}>
+                    {inventoryStats.bond10.owned} / {inventoryStats.bond10.kinds}
+                  </strong>
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已有从者未满10绊：
+                  <strong style={{ color: "var(--accent-cyan)" }}>
+                    {inventoryStats.bond10.ownedSvtMissing}
+                  </strong>{" "}
+                  张
+                </span>
+              </div>
+            ) : mode === "campaign" ? (
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已持有：
+                  <strong style={{ color: "var(--accent-cyan)" }}>
+                    {inventoryStats.campaign.owned} /{" "}
+                    {inventoryStats.campaign.kinds}
+                  </strong>{" "}
+                  种
+                </span>
+              </div>
+            ) : mode === "exp" ? (
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已收集：
+                  <strong style={{ color: "var(--status-safe)" }}>
+                    {inventoryStats.exp.collected} / {inventoryStats.exp.kinds}
+                  </strong>
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  缺失：
+                  <strong style={{ color: "var(--status-danger)" }}>
+                    {inventoryStats.exp.missing}
+                  </strong>{" "}
+                  种
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  仅剩1张：
+                  <strong style={{ color: "var(--status-warn)" }}>
+                    {inventoryStats.exp.onlyOne}
+                  </strong>{" "}
+                  种
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  总库存：
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {inventoryStats.exp.totalCopies}
+                  </strong>{" "}
+                  张
+                </span>
+              </div>
             ) : (
-              <span style={{ color: "var(--text-secondary)" }}>
-                当前盘点视图：
-                <strong style={{ color: "var(--accent-gold)" }}>
-                  {mode === "event"
-                    ? "活动礼装整理"
-                    : mode === "exp"
-                    ? "经验礼装收集"
-                    : "情人节礼装图鉴"}
-                </strong>
-              </span>
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已持有：
+                  <strong style={{ color: "var(--status-bond)" }}>
+                    {inventoryStats.valentine.owned} /{" "}
+                    {inventoryStats.valentine.kinds}
+                  </strong>
+                </span>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  已有从者缺礼装：
+                  <strong style={{ color: "var(--status-warn)" }}>
+                    {inventoryStats.valentine.ownedSvtMissing}
+                  </strong>{" "}
+                  张
+                </span>
+              </div>
             )}
           </div>
 
@@ -885,6 +1636,278 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
               </div>
             )}
 
+            {mode === "event" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={eventSort.key}
+                  onChange={(e) =>
+                    setEventSort({
+                      key: e.target.value as EventSortKey,
+                      dir: "desc",
+                    })
+                  }
+                  aria-label="活动礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  <option value="total">排序：总持有张数</option>
+                  <option value="loose">排序：未满破散张数</option>
+                  <option value="collectionNo">排序：实装编号</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEventSort((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "asc" ? "desc" : "asc",
+                    }))
+                  }
+                  title={
+                    eventSort.dir === "asc"
+                      ? "当前正序，点击切换倒序"
+                      : "当前倒序，点击切换正序"
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {eventSort.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {mode === "bond10" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={bond10Sort.key}
+                  onChange={(e) => {
+                    const key = e.target.value as Bond10SortKey;
+                    setBond10Sort({
+                      key,
+                      dir: key === "owned" ? "desc" : "asc",
+                    });
+                  }}
+                  aria-label="10绊礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  <option value="owned">排序：持有优先</option>
+                  <option value="svtNo">排序：关联从者编号</option>
+                  <option value="collectionNo">排序：礼装编号</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBond10Sort((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "asc" ? "desc" : "asc",
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {bond10Sort.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {mode === "campaign" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={campaignSort.key}
+                  onChange={(e) =>
+                    setCampaignSort({
+                      key: e.target.value as CampaignSortKey,
+                      dir: "desc",
+                    })
+                  }
+                  aria-label="纪念礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  <option value="collectionNo">排序：礼装编号</option>
+                  <option value="total">排序：持有张数</option>
+                  <option value="rarity">排序：稀有度</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCampaignSort((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "asc" ? "desc" : "asc",
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {campaignSort.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {mode === "exp" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={expSort.key}
+                  onChange={(e) => {
+                    const key = e.target.value as ExpSortKey;
+                    setExpSort({
+                      key,
+                      dir: key === "total" ? "asc" : "desc",
+                    });
+                  }}
+                  aria-label="经验礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  <option value="total">排序：持有张数</option>
+                  <option value="collectionNo">排序：礼装编号</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpSort((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "asc" ? "desc" : "asc",
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {expSort.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {mode === "valentine" && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={valSort.key}
+                  onChange={(e) => {
+                    const key = e.target.value as ValSortKey;
+                    setValSort({
+                      key,
+                      dir: key === "owned" ? "desc" : "asc",
+                    });
+                  }}
+                  aria-label="情人节礼装排序方式"
+                  className="rounded-lg chaldea-input px-2 py-1 text-xs cursor-pointer"
+                >
+                  <option value="owned">排序：持有优先</option>
+                  <option value="svtNo">排序：关联从者编号</option>
+                  <option value="collectionNo">排序：礼装编号</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setValSort((prev) => ({
+                      ...prev,
+                      dir: prev.dir === "asc" ? "desc" : "asc",
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {valSort.dir === "asc" ? (
+                    <>
+                      <ArrowUpNarrowWide
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-cyan)" }}
+                      />
+                      <span>正序</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownWideNarrow
+                        className="w-3.5 h-3.5"
+                        style={{ color: "var(--accent-gold)" }}
+                      />
+                      <span>倒序</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
             {mode === "filter" && !teamDrawerOpen && (
               <button
                 type="button"
@@ -906,7 +1929,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
         <div
           ref={scrollRef}
           onScroll={(e) => onSaveScrollTop?.(e.currentTarget.scrollTop)}
-          className="flex-1 overflow-y-auto p-3.5"
+          className="flex-1 overflow-y-auto stable-scroll p-3.5"
         >
           {mode !== "filter" ? (
             <CeInventoryPage
@@ -917,6 +1940,23 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
               controlledSubTab={mode}
               externalSearch={search}
               onInspectCe={(ce) => setDetailCe(ce)}
+              eventSourceFilter={eventSourceFilter}
+              eventDupFilter={eventDupFilter}
+              eventSortKey={eventSort.key}
+              eventSortDir={eventSort.dir}
+              expFilter={expFilter}
+              expSortKey={expSort.key}
+              expSortDir={expSort.dir}
+              valFilter={valFilter}
+              valSortKey={valSort.key}
+              valSortDir={valSort.dir}
+              bond10Filter={bond10Filter}
+              bond10SortKey={bond10Sort.key}
+              bond10SortDir={bond10Sort.dir}
+              campaignFilter={campaignFilter}
+              campaignKindFilter={campaignKindFilter}
+              campaignSortKey={campaignSort.key}
+              campaignSortDir={campaignSort.dir}
             />
           ) : (
             <div
@@ -1159,9 +2199,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       <p
                         className="text-xs line-clamp-2 leading-snug"
                         style={{ color: "var(--text-secondary)" }}
-                        title={ce.detail}
+                        title={formatCeDetailText(ce.detail, servantMap)}
                       >
-                        {ce.detail || "无详细描述"}
+                        {formatCeDetailText(ce.detail, servantMap) || "无详细描述"}
                       </p>
                     </div>
                   </div>
@@ -1446,7 +2486,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         color: "var(--text-secondary)",
                       }}
                     >
-                      {detailCe.baseDetail}
+                      {formatCeDetailText(detailCe.baseDetail, servantMap)}
                     </p>
                   </div>
                 )}
@@ -1465,7 +2505,8 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       color: "var(--text-primary)",
                     }}
                   >
-                    {detailCe.detail || "无常驻效果描述"}
+                    {formatCeDetailText(detailCe.detail, servantMap) ||
+                      "无常驻效果描述"}
                   </p>
                 </div>
 

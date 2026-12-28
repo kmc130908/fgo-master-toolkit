@@ -32,6 +32,7 @@ import {
   RawPacketMeta,
   WatcherStatus,
 } from "../types";
+import { AppCheckbox } from "./AppCheckbox";
 
 const POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
 type PostCaptureMode = "auto_stop" | "keep_live" | "prompt";
@@ -1226,14 +1227,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 </button>
               </div>
               <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-2 text-[13px] cursor-pointer" style={{ color: "var(--text-primary)" }}>
-                  <input
-                    type="checkbox"
-                    checked={settings.watchEnabled}
-                    onChange={(e) => handleToggleWatch(e.target.checked)}
-                  />
-                  后台自动监控
-                </label>
+                <AppCheckbox
+                  checked={settings.watchEnabled}
+                  onChange={handleToggleWatch}
+                  tone="gold"
+                  variant="switch"
+                  className="text-[13px]"
+                  label="后台自动监控"
+                />
                 <button
                   disabled={busy || !settings.watchDir}
                   onClick={handleScanNow}

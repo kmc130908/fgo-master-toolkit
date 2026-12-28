@@ -137,11 +137,13 @@ export function applyServantDropToSlots(
   if (target.isSupport) {
     next[targetIdx].svtId = normId;
     next[targetIdx].costOverride = undefined;
+    next[targetIdx].simulateDreamfire = undefined;
     return next;
   }
 
   // Own slot: prevent duplicate servant across own slots while leaving CEs & isGrand untouched
   let carriedOverride: number | null | undefined = defaultCostOverride;
+  let carriedDreamfire: boolean | undefined = undefined;
   for (let i = 0; i < next.length; i++) {
     if (
       i !== targetIdx &&
@@ -151,12 +153,17 @@ export function applyServantDropToSlots(
       if (carriedOverride === undefined && next[i].costOverride != null) {
         carriedOverride = next[i].costOverride;
       }
+      if (next[i].simulateDreamfire) {
+        carriedDreamfire = true;
+      }
       next[i].svtId = null;
       next[i].costOverride = undefined;
+      next[i].simulateDreamfire = undefined;
     }
   }
   next[targetIdx].svtId = normId;
   next[targetIdx].costOverride = carriedOverride ?? undefined;
+  next[targetIdx].simulateDreamfire = carriedDreamfire;
   return next;
 }
 
@@ -181,11 +188,19 @@ export function swapTeamServantsOnly(
   const toSvt = normalizeServantId(next[toIdx].svtId);
   const fromCostOv = next[fromIdx].costOverride;
   const toCostOv = next[toIdx].costOverride;
+  const fromDreamfire = next[fromIdx].simulateDreamfire;
+  const toDreamfire = next[toIdx].simulateDreamfire;
 
   next[fromIdx].svtId = toSvt;
   next[fromIdx].costOverride = next[fromIdx].isSupport ? undefined : toCostOv;
+  next[fromIdx].simulateDreamfire = next[fromIdx].isSupport
+    ? undefined
+    : toDreamfire;
   next[toIdx].svtId = fromSvt;
   next[toIdx].costOverride = next[toIdx].isSupport ? undefined : fromCostOv;
+  next[toIdx].simulateDreamfire = next[toIdx].isSupport
+    ? undefined
+    : fromDreamfire;
 
   // If swapping between support and an own slot, ensure the servant entering the own slot
   // does not duplicate another own slot.
@@ -694,6 +709,54 @@ export const CLASS_CN_MAP: Record<string, string> = {
   beast: "兽",
 };
 
+/** Official Simplified Chinese full class names (Bilibili FGO CN). */
+export const CLASS_CN_FULL_MAP: Record<string, string> = {
+  saber: "剑士",
+  archer: "弓兵",
+  lancer: "枪兵",
+  rider: "骑兵",
+  caster: "魔术师",
+  assassin: "暗匿者",
+  berserker: "狂战士",
+  shielder: "盾兵",
+  ruler: "裁定者",
+  avenger: "复仇者",
+  moonCancer: "月之癌",
+  alterEgo: "他人格",
+  foreigner: "降临者",
+  pretender: "伪装者",
+  beast: "兽",
+};
+
+const CLASS_CN_FULL_LOWER: Record<string, string> = Object.fromEntries(
+  Object.entries(CLASS_CN_FULL_MAP).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+/** Official full Chinese class name for spacious UI areas & quest enemy tooltips. */
+export function getClassFullLabel(className: string): string {
+  const raw = (className || "").trim();
+  if (!raw) return "未知职阶";
+  if (CLASS_CN_FULL_MAP[raw]) return CLASS_CN_FULL_MAP[raw];
+
+  const low = raw.toLowerCase();
+  if (low === "unknown" || low === "all") return "未知职阶";
+  if (
+    low.includes("unbeast") ||
+    low.includes("olga") ||
+    low.includes("aquafragment")
+  ) {
+    return "反兽";
+  }
+  if (low.includes("beast")) return "兽";
+  if (CLASS_CN_FULL_LOWER[low]) return CLASS_CN_FULL_LOWER[low];
+
+  const stripped = low.replace(/^grand/, "");
+  if (stripped && CLASS_CN_FULL_LOWER[stripped]) {
+    return `冠位${CLASS_CN_FULL_LOWER[stripped]}`;
+  }
+  return raw;
+}
+
 /**
  * Resolve eligible servant filter class keys for a Grand Battle (冠位戴冠战) quest.
  * Returns null for non-Grand quests or Salomon/unrestricted quests.
@@ -783,40 +846,96 @@ export function getClassFilterKey(className: string): string {
   return className;
 }
 
+/**
+ * Clean Atlas Academy CE detail placeholders like `[servantName 800100]` into real servant names.
+ */
+export function formatCeDetailText(
+  detail: string | undefined | null,
+  servantMap?: Map<number, EnrichedServant>
+): string {
+  if (!detail) return "";
+  if (!detail.includes("[servantName")) return detail;
+  return detail.replace(/\[servantName\s+(\d+)\]/g, (_, rawId: string) => {
+    const id = Number(rawId);
+    const svt = servantMap?.get(id);
+    return svt?.master.name ?? `从者#${rawId}`;
+  });
+}
+
 /** Format decimal ratio (e.g. 0.025 -> "2.5%", 0.2 -> "20%") without rounding away .5%. */
 export function formatPercent(ratio: number): string {
   const pct = Number((ratio * 100).toFixed(2));
   return `${pct}%`;
 }
 
+export type CommemorativeFamily = "polar" | "foma" | "portrait";
+
+export const COMMEMORATIVE_FAMILY_LABELS: Record<CommemorativeFamily, string> = {
+  polar: "英灵极点（通用+2% 占位）",
+  foma: "英灵逢魔（FSN+10% 占位）",
+  portrait: "英灵肖像（固定+50 占位）",
+};
+
+export function getCommemorativeFamily(
+  ce: Pick<MasterEquip, "name">
+): CommemorativeFamily | null {
+  if (ce.name.startsWith("英灵极点")) return "polar";
+  if (ce.name.startsWith("英灵逢魔")) return "foma";
+  if (ce.name.startsWith("英灵肖像")) return "portrait";
+  return null;
+}
+
 /**
  * Collapse commemorative duplicate bond CEs (英灵极点 / 英灵逢魔 / 英灵肖像)
  * into a single placeholder entry for clean CE picker lists.
+ * Picks cover in priority: user preferredId > first owned copy > first family entry.
  */
-export function collapseCommemorativeCes(equips: MasterEquip[]): MasterEquip[] {
-  const seenFamily = new Set<string>();
+export function collapseCommemorativeCes(
+  equips: MasterEquip[],
+  options?: {
+    preferredIds?: Partial<Record<CommemorativeFamily, number>>;
+    holdingMap?: Map<number, CeHolding>;
+  }
+): MasterEquip[] {
+  const familyGroups = new Map<CommemorativeFamily, MasterEquip[]>();
+  for (const ce of equips) {
+    const fam = getCommemorativeFamily(ce);
+    if (!fam) continue;
+    const arr = familyGroups.get(fam);
+    if (arr) arr.push(ce);
+    else familyGroups.set(fam, [ce]);
+  }
+
+  const pickRepresentative = (fam: CommemorativeFamily): MasterEquip => {
+    const group = familyGroups.get(fam)!;
+    const prefId = options?.preferredIds?.[fam];
+    if (prefId) {
+      const exact = group.find((c) => c.id === prefId);
+      if (exact) return exact;
+    }
+    if (options?.holdingMap) {
+      const owned = group.find((c) => {
+        const h = options.holdingMap!.get(c.id);
+        return h ? h.warehouseTotal + h.storageTotal + h.presentBox > 0 : false;
+      });
+      if (owned) return owned;
+    }
+    return group[0];
+  };
+
+  const seenFamily = new Set<CommemorativeFamily>();
   const out: MasterEquip[] = [];
   for (const ce of equips) {
-    let family: string | null = null;
-    let aliasName: string | null = null;
-    if (ce.name.startsWith("英灵极点")) {
-      family = "polar";
-      aliasName = "英灵极点（通用+2% 占位）";
-    } else if (ce.name.startsWith("英灵逢魔")) {
-      family = "foma";
-      aliasName = "英灵逢魔（FSN+10% 占位）";
-    } else if (ce.name.startsWith("英灵肖像")) {
-      family = "portrait";
-      aliasName = "英灵肖像（固定+50 占位）";
-    }
+    const family = getCommemorativeFamily(ce);
     if (family) {
       if (seenFamily.has(family)) continue;
       seenFamily.add(family);
+      const chosen = pickRepresentative(family);
       out.push({
-        ...ce,
-        name: aliasName!,
+        ...chosen,
+        name: COMMEMORATIVE_FAMILY_LABELS[family],
         // Ensure Heroic Spirit Portrait placeholder is always party-wide even if col=108 Darius had bondTarget="self"
-        bondTarget: family === "portrait" ? "pt_all" : ce.bondTarget,
+        bondTarget: family === "portrait" ? "pt_all" : chosen.bondTarget,
       });
     } else {
       out.push(ce);
@@ -1217,6 +1336,10 @@ export interface SlotBondEvaluation {
   totalMultiplier: number;
   bondPoints: number;
   minStageBondPoints?: number;
+  /** True when a capped 10~14 bond servant is temporarily simulating +1 Chaldea Dreamfire */
+  simulatedDreamfire?: boolean;
+  /** Exact bond points needed to reach bondCap+1 under simulated Dreamfire preview */
+  simulatedNeedNextCap?: number;
   matchedTraitCeNames: string[];
   conditionalStageHints: string[];
   ceEvaluations: {
@@ -1230,6 +1353,7 @@ export interface TeamBondEvaluation {
   totalBondPoints: number;
   avgOwnBondPoints: number;
   maxBond15Count: number;
+  simulatedDreamfireCount: number;
   supportInFront: boolean;
   hasDuplicateCeConflict: boolean;
   hasSimulatedMlb: boolean;
@@ -1611,6 +1735,7 @@ export function evaluateTeamBond(
 
   let totalBondPoints = 0;
   let activeOwnCount = 0;
+  let simulatedDreamfireCount = 0;
 
   const slotEvals: SlotBondEvaluation[] = slots.map((s) => {
     const normSvtId = normalizeServantId(s.svtId);
@@ -1656,8 +1781,23 @@ export function evaluateTeamBond(
       totalAuraBonus +
       personalBonus;
 
+    const simulatedDreamfire =
+      svt.bondCategory === "capped" &&
+      svt.bondCap < 15 &&
+      Boolean(s.simulateDreamfire);
     const isMaxed =
-      svt.bondCategory === "max15" || svt.bondCategory === "capped";
+      svt.bondCategory === "max15" ||
+      (svt.bondCategory === "capped" && !simulatedDreamfire);
+
+    let simulatedNeedNextCap: number | undefined;
+    if (simulatedDreamfire) {
+      const nextCap = Math.min(15, svt.bondCap + 1);
+      const growth = svt.master.bondGrowth;
+      const nextThreshold =
+        nextCap >= 1 && nextCap <= growth.length ? growth[nextCap - 1] : 0;
+      simulatedNeedNextCap =
+        nextThreshold > svt.bondPoints ? nextThreshold - svt.bondPoints : 0;
+    }
 
     // Evaluate trait CEs strictly per single real stage so mutually exclusive forms NEVER stack!
     const stages = getServantRealStages(svt.master);
@@ -1715,6 +1855,9 @@ export function evaluateTeamBond(
     if (!isMaxed) {
       totalBondPoints += best.pts;
       activeOwnCount += 1;
+      if (simulatedDreamfire) {
+        simulatedDreamfireCount += 1;
+      }
     }
 
     return {
@@ -1735,6 +1878,8 @@ export function evaluateTeamBond(
       totalMultiplier: isMaxed ? 0 : (1 + frontBonus) * best.inner,
       bondPoints: best.pts,
       minStageBondPoints: minPts < best.pts ? minPts : undefined,
+      simulatedDreamfire: simulatedDreamfire || undefined,
+      simulatedNeedNextCap,
       matchedTraitCeNames: best.matchedNames,
       conditionalStageHints,
       ceEvaluations: ceEvals,
@@ -1747,6 +1892,7 @@ export function evaluateTeamBond(
     avgOwnBondPoints:
       activeOwnCount > 0 ? Math.round(totalBondPoints / activeOwnCount) : 0,
     maxBond15Count,
+    simulatedDreamfireCount,
     supportInFront,
     hasDuplicateCeConflict,
     hasSimulatedMlb,

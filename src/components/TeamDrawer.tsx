@@ -16,7 +16,9 @@ import {
   Search,
   BookOpen,
   ChevronDown,
+  ChevronUp,
   UserMinus,
+  Flame,
 } from "lucide-react";
 import {
   CeHolding,
@@ -42,6 +44,10 @@ import {
 } from "../utils/bondCalc";
 import { CePickerModal } from "./CePickerModal";
 import { QuestPickerModal } from "./QuestPickerModal";
+import {
+  ServantQuickPicker,
+  ServantQuickPickerAnchor,
+} from "./ServantQuickPicker";
 import { LoadMoreBar } from "./LoadMoreBar";
 import { useAppDrag } from "../utils/dragContext";
 import { npCardStyle, npTargetShort } from "./ServantCard";
@@ -79,6 +85,7 @@ interface TeamDrawerProps {
   quests: MasterQuest[];
   clearedQuestIds: Set<number>;
   favoriteCeIds: number[];
+  onToggleFavoriteCe?: (ceId: number) => void;
   traitNames: Record<string, string>;
   formatTraitLabel: (t: string) => string;
   customTeams: CustomTeam[];
@@ -120,6 +127,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   quests,
   clearedQuestIds,
   favoriteCeIds,
+  onToggleFavoriteCe,
   traitNames,
   formatTraitLabel,
   customTeams,
@@ -155,6 +163,50 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     pos: number;
     which: "ce1" | "ce2";
   } | null>(null);
+
+  const [quickPickerAnchor, setQuickPickerAnchor] =
+    useState<ServantQuickPickerAnchor | null>(null);
+
+  const ownSlotPosBySvtId = useMemo(() => {
+    const m = new Map<number, number>();
+    slots.forEach((s, i) => {
+      if (!s.isSupport && s.svtId) {
+        const norm = normalizeServantId(s.svtId);
+        if (norm !== null) m.set(norm, i);
+      }
+    });
+    return m;
+  }, [slots]);
+
+  // Capped own servants (bond 10~14 at cap) eligible for temporary Dreamfire (+1 cap) preview
+  const cappedOwnSlotIndices = useMemo(() => {
+    const idxs: number[] = [];
+    slots.forEach((s, i) => {
+      if (s.isSupport || !s.svtId) return;
+      const norm = normalizeServantId(s.svtId);
+      const svt = norm ? servantMap.get(norm) : undefined;
+      if (svt && svt.bondCategory === "capped" && svt.bondCap < 15) {
+        idxs.push(i);
+      }
+    });
+    return idxs;
+  }, [slots, servantMap]);
+
+  const allCappedSimulating =
+    cappedOwnSlotIndices.length > 0 &&
+    cappedOwnSlotIndices.every((i) => Boolean(slots[i]?.simulateDreamfire));
+
+  const toggleAllCappedDreamfire = () => {
+    const nextVal = !allCappedSimulating;
+    const cappedSet = new Set(cappedOwnSlotIndices);
+    onChangeSlots(
+      slots.map((s, i) =>
+        cappedSet.has(i)
+          ? { ...s, simulateDreamfire: nextVal ? true : undefined }
+          : s
+      )
+    );
+  };
 
   const [slotMenu, setSlotMenu] = useState<{
     x: number;
@@ -1076,7 +1128,50 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   · 15绊×{evalResult.maxBond15Count}
                 </span>
               )}
+              {evalResult.simulatedDreamfireCount > 0 && (
+                <span
+                  className="ml-1"
+                  style={{ color: "var(--status-bond)" }}
+                >
+                  · 含拟梦火×{evalResult.simulatedDreamfireCount}
+                </span>
+              )}
             </div>
+
+            {cappedOwnSlotIndices.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleAllCappedDreamfire}
+                title={
+                  allCappedSimulating
+                    ? "点击关闭全队模拟喂梦火预览，恢复真实羁绊上限"
+                    : `当前编队中有 ${cappedOwnSlotIndices.length} 名已满当前羁绊上限的从者，点击一键临时模拟喂 1 个梦火并预览获取羁绊`
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer"
+                style={
+                  allCappedSimulating
+                    ? {
+                        background: "var(--status-bond-bg)",
+                        borderColor: "var(--status-bond)",
+                        boxShadow: "inset 0 0 0 0.75px var(--status-bond)",
+                        color: "var(--status-bond)",
+                        fontWeight: 600,
+                      }
+                    : {
+                        background: "var(--bg-control)",
+                        borderColor: "var(--status-bond)",
+                        color: "var(--status-bond)",
+                      }
+                }
+              >
+                <Flame className="w-3.5 h-3.5" />
+                <span>
+                  {allCappedSimulating
+                    ? `已拟梦火 (${evalResult.simulatedDreamfireCount})`
+                    : `全队拟梦火 (${cappedOwnSlotIndices.length})`}
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -1399,6 +1494,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           updateSlot(idx, {
                             svtId: null,
                             costOverride: undefined,
+                            simulateDreamfire: undefined,
                             ceId: null,
                             secondCeId: null,
                             grandBondCeMode: "none",
@@ -1416,7 +1512,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   </div>
                 </div>
 
-                {/* Layer A — Precision Servant Row (Swaps ONLY svtId; preserves CEs, isGrand & bonuses!) */}
+                {/* Layer A — Precision Servant Row (Click -> Quick Search Picker; Drag -> Swap ONLY svtId) */}
                 <div
                   data-drop-kind="team-servant"
                   data-drop-pos={idx}
@@ -1436,12 +1532,32 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       e
                     );
                   }}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setQuickPickerAnchor((prev) =>
+                      prev && prev.pos === idx
+                        ? null
+                        : {
+                            pos: idx,
+                            isSupport: slot.isSupport,
+                            currentSvtId: svt ? svt.master.id : null,
+                            rect: {
+                              left: rect.left,
+                              top: rect.top,
+                              bottom: rect.bottom,
+                              width: rect.width,
+                            },
+                          }
+                    );
+                  }}
                   title={
                     svt
-                      ? "按住仅交换从者（保留两槽原有的礼装、冠位与加成设置）"
+                      ? "单击快搜替换从者 · 按住拖动仅交换从者（保留两槽礼装与冠位）· 右键更多操作"
                       : slot.isSupport
-                      ? "可将从者直接拖入助战位（允许与自有从者重复，支持双杀狐/双C呆等）"
-                      : "点下方从者或直接从列表拖入此位"
+                      ? "单击快搜任意助战从者（含15绊/未持有），或直接从列表拖入"
+                      : "单击快搜任意从者，或直接从列表拖入此位"
                   }
                   style={{
                     background: isServantRowHighlight
@@ -1453,14 +1569,18 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       ? slot.isSupport
                         ? "var(--accent-cyan-border)"
                         : "var(--accent-gold-border)"
+                      : quickPickerAnchor?.pos === idx
+                      ? slot.isSupport
+                        ? "var(--accent-cyan-border)"
+                        : "var(--accent-gold-border)"
                       : "transparent",
                     borderStyle: isServantRowHighlight ? "dashed" : "solid",
                     opacity: isServantBeingDragged ? 0.45 : 1,
                   }}
                   className={`rounded-lg border transition-[border-color,background-color,opacity] duration-150 ${
                     svt
-                      ? "pl-0.5 pr-[3px] py-0.5 cursor-grab active:cursor-grabbing"
-                      : "cursor-grab active:cursor-grabbing"
+                      ? "pl-0.5 pr-[3px] py-0.5 cursor-pointer hover:bg-[var(--bg-subtle)]"
+                      : "cursor-pointer hover:bg-[var(--bg-subtle)]"
                   }`}
                 >
                   {svt ? (
@@ -1560,6 +1680,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           <span className="truncate min-w-0">
                             {slot.isSupport
                               ? `${getClassDisplayLabel(svt.master.className)}`
+                              : ev.simulatedDreamfire
+                              ? `${getClassDisplayLabel(svt.master.className)} 绊${svt.bondRank}/${Math.min(15, svt.bondCap + 1)}(拟)`
                               : `${getClassDisplayLabel(svt.master.className)} 绊${svt.bondRank}/${svt.bondCap}`}
                           </span>
                           {svt.master.npForms?.[0] && (
@@ -1584,10 +1706,15 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           updateSlot(
                             idx,
                             slot.isSupport
-                              ? { svtId: null, costOverride: undefined }
+                              ? {
+                                  svtId: null,
+                                  costOverride: undefined,
+                                  simulateDreamfire: undefined,
+                                }
                               : {
                                   svtId: null,
                                   costOverride: undefined,
+                                  simulateDreamfire: undefined,
                                   personalBonus: 0,
                                   auraBonus: 0,
                                   grandBondCeMode: "none",
@@ -1658,8 +1785,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           ? "松手仅交换从者"
                           : "松手放入此位"
                         : slot.isSupport
-                        ? "助战位（可拖入从者）"
-                        : "点下方或拖入从者"}
+                        ? "助战位（点击快搜 / 拖入）"
+                        : "点击快搜或拖入从者"}
                     </div>
                   )}
                 </div>
@@ -1810,7 +1937,16 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       </span>
                       <span
                         className="font-bold tabular-nums whitespace-nowrap shrink-0 text-[11px]"
-                        style={{ color: "var(--accent-gold)" }}
+                        style={{
+                          color: ev.simulatedDreamfire
+                            ? "var(--status-bond)"
+                            : "var(--accent-gold)",
+                        }}
+                        title={
+                          ev.simulatedDreamfire
+                            ? `模拟喂 1 个迦勒底梦火后的单局羁绊获取`
+                            : undefined
+                        }
                       >
                         +{ev.bondPoints.toLocaleString()}
                       </span>
@@ -1844,12 +1980,58 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                           15绊满
                         </span>
                       ) : svt.bondCategory === "capped" ? (
-                        <span
-                          className="shrink-0 font-medium whitespace-nowrap"
-                          style={{ color: "var(--status-danger)" }}
-                        >
-                          已满上限
-                        </span>
+                        ev.simulatedDreamfire ? (
+                          (() => {
+                            const simNeed = ev.simulatedNeedNextCap ?? 0;
+                            const simRuns =
+                              ev.bondPoints > 0
+                                ? Math.ceil(simNeed / ev.bondPoints)
+                                : 0;
+                            return (
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  updateSlot(idx, {
+                                    simulateDreamfire: undefined,
+                                  });
+                                }}
+                                title={`已开启临时模拟喂梦火（绊上限 ${svt.bondCap} → ${Math.min(15, svt.bondCap + 1)}）\n距下级差 ${simNeed.toLocaleString()} 点${
+                                  simRuns > 0 ? `（约 ${simRuns} 局升级）` : ""
+                                }\n点击取消模拟`}
+                                className="inline-flex items-center gap-0.5 px-1 py-0 rounded border shrink-0 font-semibold whitespace-nowrap tabular-nums cursor-pointer hover:brightness-110 transition-colors"
+                                style={{
+                                  background: "var(--status-bond-bg)",
+                                  borderColor: "var(--status-bond)",
+                                  color: "var(--status-bond)",
+                                }}
+                              >
+                                <Flame className="w-2.5 h-2.5 shrink-0" />
+                                <span>拟·差 {simNeed.toLocaleString()}</span>
+                              </button>
+                            );
+                          })()
+                        ) : (
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateSlot(idx, { simulateDreamfire: true });
+                            }}
+                            title={`当前已满 ${svt.bondCap} 绊上限，点击临时模拟喂 1 个迦勒底梦火（${svt.bondCap} → ${Math.min(15, svt.bondCap + 1)}），预览单人及整队羁绊获取（不改真实存档）`}
+                            className="inline-flex items-center gap-0.5 px-1 py-0 rounded border shrink-0 font-medium whitespace-nowrap cursor-pointer hover:brightness-110 transition-colors"
+                            style={{
+                              background: "var(--status-danger-bg)",
+                              borderColor: "var(--status-danger)",
+                              color: "var(--status-danger)",
+                            }}
+                          >
+                            <Flame className="w-2.5 h-2.5 shrink-0" />
+                            <span>已满·拟梦火</span>
+                          </button>
+                        )
                       ) : (
                         (() => {
                           const slotSafeRuns =
@@ -1912,48 +2094,76 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           })}
         </div>
 
-        {/* Presets Panel */}
+        {/* Presets Panel (I08: direct collapse icon, I09: clear tabs, I10: show servant names in custom teams) */}
         {showPresets && (
           <div
-            className="px-4 py-2.5 border-t chaldea-divider space-y-2 max-h-48 overflow-y-auto"
+            className="px-4 py-2.5 border-t chaldea-divider space-y-2 max-h-56 overflow-y-auto"
             style={{ background: "var(--bg-control)" }}
           >
-            <div className="flex items-center gap-2 text-xs">
-              <button
-                onClick={() => setPresetTab("custom")}
-                className="px-2.5 py-1 rounded-lg font-medium border"
-                style={
-                  presetTab === "custom"
-                    ? {
-                        background: "var(--accent-gold-bg)",
-                        borderColor: "var(--accent-gold-border)",
-                        color: "var(--accent-gold)",
-                      }
-                    : {
-                        borderColor: "transparent",
-                        color: "var(--text-secondary)",
-                      }
-                }
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div
+                className="inline-flex items-center gap-1 p-0.5 rounded-xl border chaldea-divider"
+                style={{ background: "var(--bg-card)" }}
               >
-                我的手动方案 ({customTeams.length})
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setPresetTab("custom")}
+                  className="px-3 py-1 rounded-lg font-medium border transition-colors cursor-pointer"
+                  style={
+                    presetTab === "custom"
+                      ? {
+                          background: "var(--accent-gold-bg)",
+                          borderColor: "var(--accent-gold-border)",
+                          boxShadow:
+                            "inset 0 0 0 0.75px var(--accent-gold-border)",
+                          color: "var(--accent-gold)",
+                          fontWeight: 600,
+                        }
+                      : {
+                          borderColor: "transparent",
+                          color: "var(--text-secondary)",
+                        }
+                  }
+                >
+                  我的手动方案 ({customTeams.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPresetTab("ingame")}
+                  className="px-3 py-1 rounded-lg font-medium border transition-colors cursor-pointer"
+                  style={
+                    presetTab === "ingame"
+                      ? {
+                          background: "var(--accent-cyan-bg)",
+                          borderColor: "var(--accent-cyan-border)",
+                          boxShadow:
+                            "inset 0 0 0 0.75px var(--accent-cyan-border)",
+                          color: "var(--accent-cyan)",
+                          fontWeight: 600,
+                        }
+                      : {
+                          borderColor: "transparent",
+                          color: "var(--text-secondary)",
+                        }
+                  }
+                >
+                  游戏内编队 ({inGameDecks.length})
+                </button>
+              </div>
+
               <button
-                onClick={() => setPresetTab("ingame")}
-                className="px-2.5 py-1 rounded-lg font-medium border"
-                style={
-                  presetTab === "ingame"
-                    ? {
-                        background: "var(--accent-cyan-bg)",
-                        borderColor: "var(--accent-cyan-border)",
-                        color: "var(--accent-cyan)",
-                      }
-                    : {
-                        borderColor: "transparent",
-                        color: "var(--text-secondary)",
-                      }
-                }
+                type="button"
+                onClick={() => setShowPresets(false)}
+                title="收起方案面板"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors"
+                style={{
+                  background: "var(--bg-card)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                }}
               >
-                游戏现有编队 userDeck（只读，{inGameDecks.length}）
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>收起</span>
               </button>
             </div>
 
@@ -1967,46 +2177,71 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                  {customTeams.map((t) => (
-                    <div
-                      key={t.id}
-                      className="rounded-xl chaldea-card p-2 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div
-                          className="font-medium truncate"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          {t.name}
+                  {customTeams.map((t) => {
+                    const memberNames = t.slots
+                      .map((s) => {
+                        const normId = s.svtId
+                          ? normalizeServantId(s.svtId)
+                          : null;
+                        const nm = normId
+                          ? servantMap.get(normId)?.master.name ?? `#${normId}`
+                          : "";
+                        if (s.isSupport) return nm ? `[助]${nm}` : "[助战]";
+                        return nm;
+                      })
+                      .filter(Boolean);
+                    return (
+                      <div
+                        key={t.id}
+                        className="rounded-xl chaldea-card p-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div
+                            className="font-semibold truncate"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            {t.name}
+                          </div>
+                          <div
+                            className="text-[11px] truncate"
+                            style={{ color: "var(--text-secondary)" }}
+                            title={memberNames.join(" / ")}
+                          >
+                            {memberNames.length > 0
+                              ? memberNames.join(" / ")
+                              : "空编队"}
+                          </div>
+                          <div
+                            className="text-[10px] tabular-nums"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            基础 {t.baseBond} · {t.updatedAt}
+                          </div>
                         </div>
-                        <div
-                          className="text-[10px]"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          基础 {t.baseBond} · {t.updatedAt}
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onLoadCustomTeam(t)}
+                            className="px-2 py-0.5 rounded-md font-medium cursor-pointer"
+                            style={{
+                              background: "var(--accent-gold-bg)",
+                              color: "var(--accent-gold)",
+                            }}
+                          >
+                            载入
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCustomTeam(t.id)}
+                            className="p-1 rounded-md hover:bg-[var(--status-danger-bg)] cursor-pointer"
+                            style={{ color: "var(--status-danger)" }}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={() => onLoadCustomTeam(t)}
-                          className="px-2 py-0.5 rounded-md font-medium"
-                          style={{
-                            background: "var(--accent-gold-bg)",
-                            color: "var(--accent-gold)",
-                          }}
-                        >
-                          载入
-                        </button>
-                        <button
-                          onClick={() => onDeleteCustomTeam(t.id)}
-                          className="p-1 rounded-md hover:bg-[var(--status-danger-bg)]"
-                          style={{ color: "var(--status-danger)" }}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )
             ) : (
@@ -2085,6 +2320,33 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
               查看从者图鉴详情
             </button>
           )}
+          {(() => {
+            const menuSlot = slots[slotMenu.pos];
+            if (!menuSlot || menuSlot.isSupport || !menuSlot.svtId) return null;
+            const norm = normalizeServantId(menuSlot.svtId);
+            const menuSvt = norm ? servantMap.get(norm) : undefined;
+            if (!menuSvt || menuSvt.bondCategory !== "capped" || menuSvt.bondCap >= 15) {
+              return null;
+            }
+            const isSim = Boolean(menuSlot.simulateDreamfire);
+            return (
+              <button
+                onClick={() => {
+                  updateSlot(slotMenu.pos, {
+                    simulateDreamfire: isSim ? undefined : true,
+                  });
+                  setSlotMenu(null);
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-[var(--bg-subtle)] flex items-center gap-2 border-b chaldea-divider cursor-pointer"
+                style={{ color: "var(--status-bond)" }}
+              >
+                <Flame className="w-3.5 h-3.5" />
+                {isSim
+                  ? "取消模拟喂梦火预览"
+                  : `模拟喂梦火 (${menuSvt.bondCap}→${Math.min(15, menuSvt.bondCap + 1)}绊预览)`}
+              </button>
+            );
+          })()}
           <button
             onClick={() => {
               const s = slots[slotMenu.pos];
@@ -2339,6 +2601,40 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         </div>
       )}
 
+      <ServantQuickPicker
+        anchor={quickPickerAnchor}
+        servantMap={servantMap}
+        ownSlotPosBySvtId={ownSlotPosBySvtId}
+        onSelect={(pos, svtId) => {
+          const defaultCostOv =
+            svtId === 800100 && mashPaladinMode ? 16 : undefined;
+          const next = applyServantDropToSlots(
+            slots,
+            svtId,
+            pos,
+            defaultCostOv
+          );
+          onChangeSlots(next);
+        }}
+        onClear={(pos) => {
+          const target = slots[pos];
+          if (!target) return;
+          updateSlot(
+            pos,
+            target.isSupport
+              ? { svtId: null, costOverride: undefined }
+              : {
+                  svtId: null,
+                  costOverride: undefined,
+                  personalBonus: 0,
+                  auraBonus: 0,
+                  grandBondCeMode: "none",
+                }
+          );
+        }}
+        onClose={() => setQuickPickerAnchor(null)}
+      />
+
       <CePickerModal
         isOpen={cePicker !== null}
         title={
@@ -2357,6 +2653,8 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         }
         equips={equips}
         favoriteCeIds={favoriteCeIds}
+        onToggleFavoriteCe={onToggleFavoriteCe}
+        servantMap={servantMap}
         traitNames={traitNames}
         formatTraitLabel={formatTraitLabel}
         targetIsSupport={cePicker ? Boolean(slots[cePicker.pos]?.isSupport) : false}

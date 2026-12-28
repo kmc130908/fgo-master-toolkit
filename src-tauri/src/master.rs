@@ -1906,19 +1906,18 @@ fn classify_item_category(id: u32, item_type: &str, background: &str) -> Option<
     }
     if matches!(
         id,
-        1 | 2 | 6 | 7 | 16 | 17 | 46 | 48 | 49 | 4001
+        1 | 2 | 3 | 16 | 17 | 18 | 46 | 48 | 49 | 4001
     ) || matches!(
         item_type,
         "qp" | "stone"
-            | "chargeStone"
             | "stoneFragments"
             | "anonymous"
             | "purePri"
+            | "rarePri"
             | "revivalItem"
             | "stormpod"
             | "gachaTicket"
             | "mana"
-            | "rpAdd"
     ) {
         return Some("currency");
     }

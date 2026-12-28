@@ -13,6 +13,7 @@ import {
 import { MasterEquip } from "../types";
 import { CE_EFFECT_LABELS, formatPercent } from "../utils/bondCalc";
 import { BuffCategoryIcon } from "./FgoIcons";
+import { AppCheckbox } from "./AppCheckbox";
 import { FilterStepper } from "./FilterStepper";
 import { LoadMoreBar } from "./LoadMoreBar";
 import { useAppDrag } from "../utils/dragContext";
@@ -360,53 +361,33 @@ export const CeFilterPage: React.FC<CeFilterPageProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
             {hasAccount && (
-              <label
-                className="inline-flex items-center gap-1.5 cursor-pointer"
-                style={{ color: "var(--text-primary)" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={onlyOwned}
-                  onChange={(e) => setOnlyOwned(e.target.checked)}
-                />
-                只看持有
-              </label>
+              <AppCheckbox
+                checked={onlyOwned}
+                onChange={setOnlyOwned}
+                tone="gold"
+                label="只看持有"
+              />
             )}
-            <label
-              className="inline-flex items-center gap-1.5 cursor-pointer"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <input
-                type="checkbox"
-                checked={hideServantBondCe}
-                onChange={(e) => setHideServantBondCe(e.target.checked)}
-              />
-              隐藏从者10绊礼装
-            </label>
-            <label
-              className="inline-flex items-center gap-1.5 cursor-pointer"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <input
-                type="checkbox"
-                checked={hideEventLimited}
-                onChange={(e) => setHideEventLimited(e.target.checked)}
-              />
-              隐藏活动限定
-            </label>
-            <label
-              className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-              style={{ color: "var(--accent-gold)" }}
-            >
-              <input
-                type="checkbox"
-                checked={onlyFavorites}
-                onChange={(e) => setOnlyFavorites(e.target.checked)}
-              />
-              仅看常用池 ({favoriteCeIds.length})
-            </label>
+            <AppCheckbox
+              checked={hideServantBondCe}
+              onChange={setHideServantBondCe}
+              tone="cyan"
+              label="隐藏从者10绊礼装"
+            />
+            <AppCheckbox
+              checked={hideEventLimited}
+              onChange={setHideEventLimited}
+              tone="cyan"
+              label="隐藏活动限定"
+            />
+            <AppCheckbox
+              checked={onlyFavorites}
+              onChange={setOnlyFavorites}
+              tone="gold"
+              label={`仅看常用池 (${favoriteCeIds.length})`}
+            />
           </div>
         </div>
       </section>

@@ -46,29 +46,75 @@ const CLASS_ICON_FILES: Record<string, string> = {
   unBeast: "/fgo-icons/class_unBeast.png",
 };
 
-export function getClassIconSrc(className: string): string {
-  const low = (className || "").toLowerCase();
-  if (low.includes("unbeast") || low.includes("olga")) {
+const CLASS_ICON_LOWER: Record<string, string> = Object.fromEntries(
+  Object.entries(CLASS_ICON_FILES).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+export function resolveClassIconSrc(className: string): string | null {
+  const raw = (className || "").trim();
+  if (!raw) return null;
+  if (CLASS_ICON_FILES[raw]) return CLASS_ICON_FILES[raw];
+
+  const low = raw.toLowerCase();
+  if (low === "unknown" || low === "all") return null;
+  if (
+    low.includes("unbeast") ||
+    low.includes("olga") ||
+    low.includes("aquafragment")
+  ) {
     return CLASS_ICON_FILES.unBeast;
   }
   if (low.includes("beast")) {
     return CLASS_ICON_FILES.beast;
   }
-  return CLASS_ICON_FILES[className] ?? CLASS_ICON_FILES.saber;
+  if (CLASS_ICON_LOWER[low]) {
+    return CLASS_ICON_LOWER[low];
+  }
+  // Handle Atlas Academy quest enemy classes like grandCaster / grandRider / grandBerserker
+  const stripped = low.replace(/^grand/, "");
+  if (stripped && CLASS_ICON_LOWER[stripped]) {
+    return CLASS_ICON_LOWER[stripped];
+  }
+  return null;
+}
+
+export function getClassIconSrc(className: string): string {
+  return resolveClassIconSrc(className) ?? CLASS_ICON_FILES.saber;
 }
 
 export const FgoClassIcon: React.FC<{
   classNameName: string;
   size?: string;
   alt?: string;
-}> = ({ classNameName, size = "w-5 h-5", alt = "" }) => (
-  <img
-    src={getClassIconSrc(classNameName)}
-    alt={alt}
-    draggable={false}
-    className={`${size} object-contain shrink-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.7)]`}
-  />
-);
+  title?: string;
+}> = ({ classNameName, size = "w-5 h-5", alt = "", title }) => {
+  const src = resolveClassIconSrc(classNameName);
+  if (!src) {
+    return (
+      <span
+        title={title || alt || "未知职阶"}
+        aria-label={alt || "未知职阶"}
+        className={`${size} inline-flex items-center justify-center rounded-sm border text-[9px] font-bold leading-none shrink-0 select-none`}
+        style={{
+          background: "var(--bg-control)",
+          borderColor: "var(--border-strong)",
+          color: "var(--text-muted)",
+        }}
+      >
+        ?
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      title={title}
+      draggable={false}
+      className={`${size} object-contain shrink-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.7)]`}
+    />
+  );
+};
 
 export const BuffCategoryIcon: React.FC<{
   category: string;

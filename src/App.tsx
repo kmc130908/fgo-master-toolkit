@@ -44,7 +44,7 @@ import {
   UpdateCheckResult,
 } from "./types";
 import {
-  CLASS_CN_MAP,
+  CLASS_CN_FULL_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
   computeMaxSingleStageCeCount,
@@ -266,6 +266,14 @@ function loadInitialTeamDraft(): PersistedTeamDraft {
             s.auraBonus >= 0
               ? s.auraBonus
               : 0,
+          costOverride:
+            typeof s.costOverride === "number" &&
+            Number.isFinite(s.costOverride) &&
+            s.costOverride >= 0
+              ? s.costOverride
+              : undefined,
+          simulateDreamfire:
+            !isSupport && s.simulateDreamfire === true ? true : undefined,
         };
       });
     }
@@ -352,6 +360,7 @@ export default function App() {
   // Strict scroll position preservation across all pages
   const scrollTopByPageRef = useRef<Record<string, number>>({});
   const servantsListRef = useRef<HTMLDivElement | null>(null);
+  const statsScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Team draft state (auto-restored from localStorage)
   const initialDraftRef = useRef<PersistedTeamDraft | null>(null);
@@ -580,19 +589,17 @@ export default function App() {
     // Save current page scroll before switching
     if (activePage === "servants" && servantsListRef.current) {
       scrollTopByPageRef.current.servants = servantsListRef.current.scrollTop;
-    } else if (activePage !== "codex" && activePage !== "equips") {
-      scrollTopByPageRef.current[activePage] = window.scrollY;
+    } else if (activePage === "stats" && statsScrollRef.current) {
+      scrollTopByPageRef.current.stats = statsScrollRef.current.scrollTop;
     }
     setActivePage(nextPage);
     requestAnimationFrame(() => {
       if (nextPage === "servants" && servantsListRef.current) {
         servantsListRef.current.scrollTop =
           scrollTopByPageRef.current.servants ?? 0;
-      } else if (nextPage !== "codex" && nextPage !== "equips") {
-        window.scrollTo({
-          top: scrollTopByPageRef.current[nextPage] ?? 0,
-          behavior: "instant" as ScrollBehavior,
-        });
+      } else if (nextPage === "stats" && statsScrollRef.current) {
+        statsScrollRef.current.scrollTop =
+          scrollTopByPageRef.current.stats ?? 0;
       }
     });
   };
@@ -1757,7 +1764,7 @@ export default function App() {
   for (const cls of selectedClasses) {
     activeChips.push({
       id: `cls-${cls}`,
-      label: cls === "beast" ? "兽/反兽" : `${CLASS_CN_MAP[cls]}阶`,
+      label: cls === "beast" ? "兽 / 反兽" : CLASS_CN_FULL_MAP[cls] ?? cls,
       onRemove: () =>
         setSelectedClasses(selectedClasses.filter((x) => x !== cls)),
     });
@@ -1865,6 +1872,7 @@ export default function App() {
       quests={master?.quests ?? []}
       clearedQuestIds={clearedQuestIdSet}
       favoriteCeIds={favoriteCeIds}
+      onToggleFavoriteCe={handleToggleFavoriteCe}
       traitNames={master?.traitNames ?? {}}
       formatTraitLabel={formatTraitLabel}
       customTeams={customTeams}
@@ -1882,7 +1890,7 @@ export default function App() {
 
   return (
     <AppDragProvider>
-      <div className="min-h-screen flex flex-col">
+      <div className="h-screen overflow-hidden flex flex-col">
         {/* GPU-composited FGO atmospheric backdrop */}
         <div className="fgo-backdrop" />
 
@@ -1911,7 +1919,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.2</span>
+                  <span>v0.8.3</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -2663,7 +2671,7 @@ export default function App() {
                   scrollTopByPageRef.current.servants =
                     e.currentTarget.scrollTop;
                 }}
-                className="flex-1 overflow-y-auto p-3.5"
+                className="flex-1 overflow-y-auto stable-scroll p-3.5"
               >
                 {masterLoading && !master ? (
                   <div
@@ -2889,16 +2897,24 @@ export default function App() {
             serverMode={effectiveServerMode}
           />
         ) : (
-          <main className="flex-1 p-4 space-y-3 max-w-[1720px] w-full mx-auto anim-page-enter">
-            <InventoryStatsPage
-              account={account}
-              servantMap={cnServantMap}
-              equips={cnEquips}
-              items={master?.items ?? []}
-              commandCodes={master?.commandCodes ?? []}
-              onOpenImport={() => setImportOpen(true)}
-            />
-          </main>
+          <div
+            ref={statsScrollRef}
+            onScroll={(e) => {
+              scrollTopByPageRef.current.stats = e.currentTarget.scrollTop;
+            }}
+            className="flex-1 min-h-0 overflow-y-auto stable-scroll anim-page-enter"
+          >
+            <main className="p-4 space-y-3 max-w-[1720px] w-full mx-auto">
+              <InventoryStatsPage
+                account={account}
+                servantMap={cnServantMap}
+                equips={cnEquips}
+                items={master?.items ?? []}
+                commandCodes={master?.commandCodes ?? []}
+                onOpenImport={() => setImportOpen(true)}
+              />
+            </main>
+          </div>
         )}
 
         {/* Slide-Over Servant Detail Overlay (Underlying page never unmounts -> 100% scroll position preserved!) */}

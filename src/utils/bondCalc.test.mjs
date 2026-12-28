@@ -4,12 +4,15 @@ import {
   OFFICIAL_CLASS_ORDER,
   applyCeSelectionToSlots,
   applyServantDropToSlots,
+  collapseCommemorativeCes,
   computeMaxSingleStageCeCount,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
   filterEquipsForProgressMode,
   filterServantsForProgressMode,
+  formatCeDetailText,
+  getClassFullLabel,
   getGrandQuestClasses,
   isNearHarvest,
   matchesNpCardAndType,
@@ -1537,4 +1540,124 @@ test("v0.8.2: Mash Paladin costOverride (0C <-> 16C) affects costUsed and moves 
   assert.equal(swapped[1].svtId, 800100);
   assert.equal(swapped[1].costOverride, 16);
   assert.equal(evaluateTeamBond(swapped, 1000, 0, map, ceMap, null).costUsed, 32);
+});
+
+test("v0.8.2 feedback batch: commemorative CE cover priority, official class labels, and servantName placeholder cleanup", () => {
+  const portraits = [
+    { id: 9401060, collectionNo: 108, name: "英灵肖像：大流士三世", face: "darius.png", bondTarget: "self" },
+    { id: 9401070, collectionNo: 109, name: "英灵肖像：阿尔托莉雅", face: "artoria.png", bondTarget: "pt_all" },
+    { id: 9401080, collectionNo: 110, name: "英灵肖像：贞德", face: "jeanne.png", bondTarget: "pt_all" },
+  ];
+  const holdings = new Map([
+    [9401070, { ceId: 9401070, warehouseTotal: 1, warehouseMlb: 1, warehouseLoose: 0, warehouseLocked: 1, storageTotal: 0, storageMlb: 0, storageLoose: 0, storageLocked: 0, presentBox: 0 }],
+  ]);
+
+  // 1. Default owned-first selection picks Artoria (owned) over Darius (first)
+  const ownedFirst = collapseCommemorativeCes(portraits, { holdingMap: holdings });
+  assert.equal(ownedFirst.length, 1);
+  assert.equal(ownedFirst[0].id, 9401070);
+  assert.equal(ownedFirst[0].face, "artoria.png");
+  assert.equal(ownedFirst[0].name, "英灵肖像（固定+50 占位）");
+
+  // 2. Explicit user preferredId overrides owned-first
+  const customCover = collapseCommemorativeCes(portraits, {
+    preferredIds: { portrait: 9401080 },
+    holdingMap: holdings,
+  });
+  assert.equal(customCover.length, 1);
+  assert.equal(customCover[0].id, 9401080);
+  assert.equal(customCover[0].face, "jeanne.png");
+
+  // 3. Official Chinese full class labels & Grand enemy class prefixes
+  assert.equal(getClassFullLabel("caster"), "魔术师");
+  assert.equal(getClassFullLabel("grandCaster"), "冠位魔术师");
+  assert.equal(getClassFullLabel("moonCancer"), "月之癌");
+  assert.equal(getClassFullLabel("alterEgo"), "他人格");
+  assert.equal(getClassFullLabel("aquaFragment"), "反兽");
+  assert.equal(getClassFullLabel("unknown"), "未知职阶");
+
+  // 4. CE detail [servantName ID] placeholder cleanup
+  const mashMap = new Map([
+    [800100, { master: { id: 800100, name: "玛修·基列莱特" } }],
+  ]);
+  assert.equal(
+    formatCeDetailText("[servantName 800100](盾兵)装备时", mashMap),
+    "玛修·基列莱特(盾兵)装备时"
+  );
+});
+
+test("v0.8.2 I19: Temporary Dreamfire preview unlocks bond calculation for capped 10~14 servants only", () => {
+  const growth15 = [
+    1000, 3000, 6000, 10000, 15000,
+    50000, 150000, 350000, 700000, 1500000,
+    2590000, 3820000, 5180000, 6680000, 8320000,
+  ];
+  const capped10 = {
+    ...mkSvt(100100, 16, "capped", 0, 30),
+    bondRank: 10,
+    bondCap: 10,
+    bondPoints: 1500000,
+    needCurrentCap: 0,
+    master: { ...mkSvt(100100, 16).master, bondGrowth: growth15 },
+  };
+  const active5 = {
+    ...mkSvt(200100, 16, "active", 5000, 3),
+    bondRank: 5,
+    bondCap: 10,
+    bondPoints: 15000,
+    needCurrentCap: 1485000,
+    master: { ...mkSvt(200100, 16).master, bondGrowth: growth15 },
+  };
+  const max15 = {
+    ...mkSvt(300100, 16, "max15", 0, 0),
+    bondRank: 15,
+    bondCap: 15,
+    bondPoints: 8320000,
+    needCurrentCap: 0,
+    master: { ...mkSvt(300100, 16).master, bondGrowth: growth15 },
+  };
+  const svtMap = new Map([
+    [100100, capped10],
+    [200100, active5],
+    [300100, max15],
+  ]);
+
+  // Without simulateDreamfire: capped10 gets 0, active5 gets 1000 * 1.2 (front) * 1.25 (max15 aura) = 1500
+  const baseSlots = [
+    mkSlot(0, { svtId: 100100 }),
+    mkSlot(1, { svtId: 200100 }),
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3, { svtId: 300100 }),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  const rOff = evaluateTeamBond(baseSlots, 1000, 0, svtMap, ceMap, null);
+  assert.equal(rOff.slots[0].bondPoints, 0);
+  assert.equal(rOff.slots[0].simulatedDreamfire, undefined);
+  assert.equal(rOff.simulatedDreamfireCount, 0);
+  // Frontline support gives +0.04 -> frontBonus=0.24; max15 gives +0.25 -> 1000 * 1.24 = 1240 -> 1240 * 1.25 = 1550
+  assert.equal(rOff.slots[1].bondPoints, 1550);
+  assert.equal(rOff.totalBondPoints, 1550);
+  assert.equal(rOff.avgOwnBondPoints, 1550);
+
+  // Enable simulateDreamfire on capped10 (and try passing it on max15 too -> max15 must stay 0!)
+  const simSlots = baseSlots.map((s) =>
+    s.position === 0 || s.position === 3 ? { ...s, simulateDreamfire: true } : s
+  );
+  const rOn = evaluateTeamBond(simSlots, 1000, 0, svtMap, ceMap, null);
+  assert.equal(rOn.slots[0].bondPoints, 1550);
+  assert.equal(rOn.slots[0].simulatedDreamfire, true);
+  assert.equal(rOn.slots[0].simulatedNeedNextCap, 1090000);
+  assert.equal(rOn.slots[3].bondPoints, 0);
+  assert.equal(rOn.slots[3].simulatedDreamfire, undefined);
+  assert.equal(rOn.simulatedDreamfireCount, 1);
+  assert.equal(rOn.totalBondPoints, 3100);
+  assert.equal(rOn.avgOwnBondPoints, 1550);
+
+  // Swapping servant rows moves simulateDreamfire together with the capped servant
+  const swapped = swapTeamServantsOnly(simSlots, 0, 1);
+  assert.equal(swapped[0].svtId, 200100);
+  assert.equal(swapped[0].simulateDreamfire, undefined);
+  assert.equal(swapped[1].svtId, 100100);
+  assert.equal(swapped[1].simulateDreamfire, true);
 });

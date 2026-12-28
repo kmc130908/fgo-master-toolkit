@@ -453,6 +453,8 @@ export interface CustomTeamSlot {
   personalBonus: number;
   auraBonus: number;
   costOverride?: number | null;
+  /** Temporary preview flag: simulate feeding 1 Chaldea Dreamfire (+1 bond cap) for a capped 10~14 bond servant */
+  simulateDreamfire?: boolean;
 }
 
 export interface CustomTeam {

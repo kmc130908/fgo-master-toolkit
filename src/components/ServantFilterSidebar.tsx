@@ -35,6 +35,7 @@ import {
   OFFICIAL_CLASS_ORDER,
 } from "../utils/bondCalc";
 import { BuffCategoryIcon, FgoClassIcon } from "./FgoIcons";
+import { AppCheckbox } from "./AppCheckbox";
 import { FilterStepper } from "./FilterStepper";
 import { npCardStyle } from "./ServantCard";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
@@ -381,68 +382,48 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           open={openBond}
           onToggle={() => setOpenBond(!openBond)}
         >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-            <label
-              className="inline-flex items-center gap-1 cursor-pointer font-medium"
-              style={{ color: "var(--accent-cyan)" }}
-            >
-              <input
-                type="checkbox"
-                checked={props.showActive}
-                onChange={(e) => props.setShowActive(e.target.checked)}
-              />
-              未满 ({props.bondStats.active})
-            </label>
-            <label
-              className="inline-flex items-center gap-1 cursor-pointer font-medium"
-              style={{ color: "var(--status-danger)" }}
-            >
-              <input
-                type="checkbox"
-                checked={props.showCapped}
-                onChange={(e) => props.setShowCapped(e.target.checked)}
-              />
-              可梦火 ({props.bondStats.capped})
-            </label>
-            <label
-              className="inline-flex items-center gap-1 cursor-pointer font-medium"
-              style={{ color: "var(--accent-gold)" }}
-            >
-              <input
-                type="checkbox"
-                checked={props.showMax15}
-                onChange={(e) => props.setShowMax15(e.target.checked)}
-              />
-              15绊 ({props.bondStats.max15})
-            </label>
-          </div>
-
           {props.hasAccount && (
-            <div className="flex items-center gap-3 text-xs">
-              <label
-                className="inline-flex items-center gap-1 cursor-pointer"
-                style={{ color: "var(--text-primary)" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={props.onlyOwned}
-                  onChange={(e) => props.setOnlyOwned(e.target.checked)}
-                />
-                只看持有
-              </label>
-              <label
-                className="inline-flex items-center gap-1 cursor-pointer"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={props.includeStorage}
-                  onChange={(e) => props.setIncludeStorage(e.target.checked)}
-                />
-                含保管室
-              </label>
+            <div className="grid grid-cols-2 gap-1.5">
+              <AppCheckbox
+                checked={props.onlyOwned}
+                onChange={props.setOnlyOwned}
+                tone="gold"
+                className="w-full py-1"
+                label="仅看已持有"
+              />
+              <AppCheckbox
+                checked={props.includeStorage}
+                onChange={props.setIncludeStorage}
+                tone="cyan"
+                className="w-full py-1"
+                label="含灵基保管室"
+              />
             </div>
           )}
+
+          <div className="grid grid-cols-[1fr_1.18fr_0.92fr] gap-1.5">
+            <AppCheckbox
+              checked={props.showActive}
+              onChange={props.setShowActive}
+              tone="cyan"
+              className="w-full !px-1 py-1"
+              label={`未满绊 (${props.bondStats.active})`}
+            />
+            <AppCheckbox
+              checked={props.showCapped}
+              onChange={props.setShowCapped}
+              tone="danger"
+              className="w-full !px-1 py-1"
+              label={`可喂梦火 (${props.bondStats.capped})`}
+            />
+            <AppCheckbox
+              checked={props.showMax15}
+              onChange={props.setShowMax15}
+              tone="gold"
+              className="w-full !px-1 py-1"
+              label={`满15绊 (${props.bondStats.max15})`}
+            />
+          </div>
         </AccordionSection>
 
         {/* 2. 20% Trait Bond CEs (2-Column Compact Grid) */}
@@ -925,43 +906,23 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <label
-                className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-                style={{
-                  color: props.includeConditionalBuffs
-                    ? "var(--status-warn)"
-                    : "var(--text-muted)",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={props.includeConditionalBuffs}
-                  onChange={(e) =>
-                    props.setIncludeConditionalBuffs(e.target.checked)
-                  }
-                />
-                含特性限定拐
-              </label>
+              <AppCheckbox
+                checked={props.includeConditionalBuffs}
+                onChange={props.setIncludeConditionalBuffs}
+                tone="warn"
+                size="xs"
+                label="含特性限定拐"
+              />
 
               {props.includeConditionalBuffs && (
-                <label
-                  className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-                  style={{
-                    color: props.excludeExternalFieldBuffs
-                      ? "var(--accent-cyan)"
-                      : "var(--text-secondary)",
-                  }}
+                <AppCheckbox
+                  checked={props.excludeExternalFieldBuffs}
+                  onChange={props.setExcludeExternalFieldBuffs}
+                  tone="cyan"
+                  size="xs"
                   title="排除需要外部提供场地才能触发的增伤（保留自带场地与普通特性限定）"
-                >
-                  <input
-                    type="checkbox"
-                    checked={props.excludeExternalFieldBuffs}
-                    onChange={(e) =>
-                      props.setExcludeExternalFieldBuffs(e.target.checked)
-                    }
-                  />
-                  排除非自带场地限定
-                </label>
+                  label="排除非自带场地限定"
+                />
               )}
             </div>
           </div>
@@ -1160,35 +1121,23 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 <Zap className="w-3 h-3" style={{ color: "var(--accent-cyan)" }} />
                 自充幅度
               </span>
-              <div className="flex items-center gap-2">
-                <label
-                  className="inline-flex items-center gap-0.5 cursor-pointer"
-                  style={{ color: "var(--text-secondary)" }}
+              <div className="flex items-center gap-1">
+                <AppCheckbox
+                  checked={props.chargeIncludeConditional}
+                  onChange={props.setChargeIncludeConditional}
+                  tone="cyan"
+                  size="xs"
                   title="计入特定阶段/形态分支可达的自充（如妖兰 1~2 破三技能 100% 充能）"
-                >
-                  <input
-                    type="checkbox"
-                    checked={props.chargeIncludeConditional}
-                    onChange={(e) =>
-                      props.setChargeIncludeConditional(e.target.checked)
-                    }
-                  />
-                  含阶段分支
-                </label>
-                <label
-                  className="inline-flex items-center gap-0.5 cursor-pointer"
-                  style={{ color: "var(--text-secondary)" }}
+                  label="含阶段分支"
+                />
+                <AppCheckbox
+                  checked={props.chargeIncludeAppend2}
+                  onChange={props.setChargeIncludeAppend2}
+                  tone="gold"
+                  size="xs"
                   title="计入附加技能2满级 +20% 初始NP"
-                >
-                  <input
-                    type="checkbox"
-                    checked={props.chargeIncludeAppend2}
-                    onChange={(e) =>
-                      props.setChargeIncludeAppend2(e.target.checked)
-                    }
-                  />
-                  含被动2
-                </label>
+                  label="含被动2"
+                />
               </div>
             </div>
             <div className="grid grid-cols-6 gap-1 text-[0.6875rem]">
@@ -1288,22 +1237,14 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           </div>
 
           <div className="flex items-center justify-between text-xs">
-            <label
-              className="inline-flex items-center gap-1.5 cursor-pointer font-medium"
-              style={{
-                color: props.includeSkillSpecial
-                  ? "var(--status-np)"
-                  : "var(--text-secondary)",
-              }}
+            <AppCheckbox
+              checked={props.includeSkillSpecial}
+              onChange={props.setIncludeSkillSpecial}
+              tone="np"
+              size="xs"
               title="勾选后，技能付与的特攻状态（如狂周那、超人熊）也计入特攻筛选"
-            >
-              <input
-                type="checkbox"
-                checked={props.includeSkillSpecial}
-                onChange={(e) => props.setIncludeSkillSpecial(e.target.checked)}
-              />
-              含技能特攻
-            </label>
+              label="含技能特攻"
+            />
 
             <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[0.6875rem]">
               {(["OR", "AND"] as const).map((m) => (

@@ -142,6 +142,8 @@
     font-variant-numeric: tabular-nums;
     line-height: 1.45;
     margin: 0;
+    height: 100%;
+    overflow: hidden;
   }
 
   body {
@@ -234,15 +236,17 @@
   contain-intrinsic-size: auto 128px;
 }
 
-/* Smooth GPU-composited page, drawer & modal transitions */
+.stable-scroll {
+  scrollbar-gutter: stable;
+}
+
+/* Smooth GPU-composited page, drawer & modal transitions (opacity-only for pages to prevent viewport overflow/reflow snap) */
 @keyframes fgoPageEnter {
   from {
     opacity: 0;
-    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -278,7 +282,7 @@
 }
 
 .anim-page-enter {
-  animation: fgoPageEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fgoPageEnter 120ms ease-out both;
 }
 
 .anim-drawer-right {

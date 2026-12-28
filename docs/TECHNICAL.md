@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.2）** 的系统架构、模块职责、数据解析规范、本地图片缓存协议与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.3）** 的系统架构、模块职责、数据解析规范、本地图片缓存协议与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -83,29 +83,32 @@ flowchart TB
 
 | 路径 | 职责说明 |
 |---|---|
-| `src/App.tsx` | 顶栏四分页导航、全局「国服 \| 日服」进度开关、单按钮循环「小/中/大」缩放切换、主题切换、独立 `[增伤标签]` 展示开关、玛修帕拉丁形态同步、选冠位戴冠战自动职阶筛选、配队草稿持久化与增量事件处理 |
-| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`formLabel`、`isEnded`） |
-| `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配与纯合成层轻量过渡动效 |
+| `src/App.tsx` | 顶栏四分页导航（视口锁定零重排跳动）、全局「国服 \| 日服」进度开关、单按钮循环「小/中/大」缩放切换、主题切换、独立 `[增伤标签]` 展示开关、玛修帕拉丁形态同步、选冠位戴冠战自动职阶筛选、配队草稿持久化与增量事件处理 |
+| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`simulateDreamfire`、`formLabel`、`isEnded`） |
+| `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配、`stable-scroll` 恒定滚动条槽位与纯透明度轻量切页过渡 |
 | `src/utils/uiScale.ts` | 全局界面缩放管理（`小 100% / 中 110% / 大 120%` 单按钮循环），通过根 `html { font-size }` 与 CSS 变量缩放 |
-| `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算及三层拖拽纯函数 |
+| `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER` 与官方中文职阶全名 `CLASS_CN_FULL_MAP`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算、满上限从者临时模拟喂梦火预览（`simulateDreamfire`）、纪念礼装占位封面解析（`collapseCommemorativeCes`）、`[servantName]` 文本清洗与三层拖拽纯函数 |
 | `src/utils/fgoAliases.ts` | FGO 国服高频黑话与别名词典（支持从者与礼装双向模糊搜索） |
 | `src/utils/imageUrl.ts` | 将远程 Atlas 图片 URL 映射为 `fgoimg://` 本地缓存协议地址 |
 | `src/utils/dragContext.tsx` | 三层自定义指针拖拽上下文（`AppDragProvider`），支持 `servant-from-pool`、`team-servant`、`ce-from-pool`、`team-ce`（含助战冠位同槽互换）、`team-slot` |
 | `src/utils/useSmoothScroll.ts` | 轻量平滑滚轮滚动钩子 |
-| `src/components/ServantFilterSidebar.tsx` | 可折叠左侧筛选栏：精简羁绊状态、20% 特性礼装/挂件技能固定高度零弹跳槽位、官方 5×3 职阶网格、3×4 技能网格与单行对象筛选、宝具/特攻/自定义特性筛选 |
+| `src/components/AppCheckbox.tsx` | 统一无方框对号的语义色切换胶囊按钮（带加粗内描边开启态）与圆角滑动开关，替代全项目浏览器原生复选框 |
+| `src/components/ServantFilterSidebar.tsx` | 可折叠左侧筛选栏：两行填满对齐的羁绊状态胶囊、20% 特性礼装/挂件技能固定高度零弹跳槽位、官方 5×3 职阶网格、3×4 技能网格与单行对象筛选、宝具/特攻/自定义特性筛选 |
 | `src/components/ServantCard.tsx` | 从者展示组件（极简/详细/表格）：统一 `1宝~5宝` 文案、玛修卡片直接一键切换 `常规 0C ↔ 帕拉丁 16C`、支持拖拽入队与隐藏管理 |
-| `src/components/ServantCodexPage.tsx` | 全量从者图鉴页：网格/分栏双视图、官方职阶顺序排序、日服/新强化快捷筛 |
+| `src/components/ServantCodexPage.tsx` | 全量从者图鉴页：网格/分栏双视图、宽栏官方中文职阶全名筛选、官方职阶顺序排序、日服/新强化快捷筛 |
 | `src/components/ServantDetailPanel.tsx` | 从者全量详情面板：无和谐立绘/灵衣切换、精准区分强化本（`强化后/强化前`）与灵基切换技能（`1~2再临/3再临`、`帕拉丁/奥尔特瑙斯/常规`）、多条 NP 增加目标标注、主动与附加技能 A1–A5 真实等级表 |
-| `src/components/CeCodexPage.tsx` | 统一「礼装图鉴」页：9 维升降序排序、个人当前最高练度白值对比、日服未实装筛选 |
-| `src/components/TeamDrawer.tsx` | 冻结配队栏：`@container` 响应式排版全面适配小/中/大缩放、右侧 `×` 四行对齐、从者头像左下角 Cost（玛修可点切 `0C/16C`）+ 右下角 `N宝`、冠位双礼装等宽纯图标+右下 `[满]`、单行冠位绊装、「清空 ▾」分项清空菜单、助战冠位双礼装同槽互换 |
+| `src/components/CeCodexPage.tsx` | 统一「礼装图鉴」页：2×3 六大视图模式（效果筛选与配队 / 活动礼装整理 / 从者10绊礼装 / 纪念赠送礼装 / 经验礼装收集 / 情人节礼装）、隐藏偏好自动记忆、固定高度零弹跳效果筛选槽、左侧盘点筛选与统一升降序排序、个人当前最高练度白值对比 |
+| `src/components/CeInventoryPage.tsx` | 礼装五大盘点与收集子视图（活动礼装整理表、从者10绊礼装、纪念赠送礼装、经验礼装、情人节礼装），均支持统一正序/倒序排序与详情联动 |
+| `src/components/TeamDrawer.tsx` | 冻结配队栏：`@container` 响应式排版、左键单击从者位弹出快速搜索、满上限从者单槽/全队一键「拟梦火」临时突破预览、方案面板直接收起按钮与强化分段 Tab（自定义方案展示队内从者名）、冠位双礼装并排、助战冠位双礼装同槽互换 |
+| `src/components/ServantQuickPicker.tsx` | 配队栏槽位左键单击弹出的轻量从者快搜浮层：绕过主列表筛选、支持黑话与「名字 职阶」复合搜索区分同位体、富信息候选行与全键盘操作 |
 | `src/components/LightweightButton.tsx` | 顶栏 `轻量` 快捷按钮，同步 `localStorage` 缓存关闭窗口行为消除首帧闪烁 |
-| `src/components/QuestPickerModal.tsx` | 固定高度关卡选择器：默认隐藏一次性与已结束的终章空想树追忆战（`isEnded`），点开关可查并打 `已结束` 标签，选戴冠战自动联动职阶筛选 |
-| `src/components/CePickerModal.tsx` | 固定高度配队槽位礼装选择器 |
+| `src/components/QuestPickerModal.tsx` | 固定高度关卡选择器：冠位战及特殊敌人精确职阶图标映射、默认隐藏一次性与已结束追忆战（`isEnded`），选戴冠战自动联动职阶筛选 |
+| `src/components/CePickerModal.tsx` | 固定高度配队槽位礼装选择器：默认单列「常驻羁绊礼装」并独立拆分「常用礼装」、「全部礼装」剔除常驻羁绊并支持 9 维升降序与直接图钉加入常用、三大纪念占位礼装支持自动优先已持有与就地「换卡面」持久化 |
 | `src/components/ResourceCenterModal.tsx` | 离线资源与设置中心：刷新图鉴、自定义图片缓存目录与跨盘符无损迁移进度条、批量离线下载、GitHub 更新下载、无闪烁关闭行为三选一 |
-| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（纯国服数据，遵循官方职阶顺序） |
+| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（纯国服数据）：放大视觉尺度、顶部 12 张带 FGO 官方道具图标的核心资源卡（含金方块原图与 `userGame` 特殊货币库存实时同步）、完整列对齐无缩写的从者/礼装/种火/芙芙分布统计 |
 | `src/components/FilterStepper.tsx` | 紧凑固定高度 `h-7`「备选至少 − K/N +」步进器组件 |
 | `src/components/ImportModal.tsx` | 三合一数据导入与导出中心（一键抓包 / 目录监控 / 手动导入 + **导出最新脱敏抓包 JSON / 一键复制**，已自动合入局后实时增量，兼容 Chaldea 等第三方软件） |
-| `src/components/FgoIcons.tsx` | 游戏内官方职阶图标与 Buff 图标组件（资源位于 `public/fgo-icons/`） |
+| `src/components/FgoIcons.tsx` | 游戏内官方职阶图标（支持 `grand*` 冠位前缀与 `aquaFragment` 解析及未知职阶 `?` 徽章）与 Buff 图标组件（资源位于 `public/fgo-icons/`） |
 
 ---
 
@@ -211,5 +214,5 @@ npm run tauri build -- --no-bundle
 
 ### 发布流程备忘
 1. 完成前后端单测与 `npm run tauri build` 编译，将产物复制为 `E:\FGO御主工具箱\FGO御主工具箱.exe`；
-2. 提交代码并打版本标签（如 `git tag -a v0.8.2 -m "v0.8.2"`），执行 `git push origin main && git push origin v0.8.2`；
-3. 本机未安装 `gh` CLI 时，可直接通过内置浏览器打开 `https://github.com/kmc130908/fgo-master-toolkit/releases/new?tag=v0.8.2` 填写更新日志、上传 `FGO御主工具箱.exe` 并发布正式 Release。
+2. 提交代码并打版本标签（如 `git tag -a v0.8.3 -m "v0.8.3"`），执行 `git push origin main && git push origin v0.8.3`；
+3. 本机未安装 `gh` CLI 时，可直接通过内置浏览器打开 `https://github.com/kmc130908/fgo-master-toolkit/releases/new?tag=v0.8.3` 填写更新日志、上传 `FGO御主工具箱.exe` 并发布正式 Release。

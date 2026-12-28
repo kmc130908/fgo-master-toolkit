@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Search, X, MapPin, CheckCircle2, Flame, Layers, Eye } from "lucide-react";
 import { MasterQuest } from "../types";
+import { getClassFullLabel } from "../utils/bondCalc";
 import { FgoClassIcon } from "./FgoIcons";
 import { LoadMoreBar } from "./LoadMoreBar";
 
@@ -481,13 +482,18 @@ export const QuestPickerModal: React.FC<QuestPickerModalProps> = ({
                       {q.recommendLv && <span>推荐 {q.recommendLv}</span>}
                       {q.classes.length > 0 && (
                         <span className="inline-flex items-center gap-0.5">
-                          {q.classes.slice(0, 4).map((c, idx) => (
-                            <FgoClassIcon
-                              key={idx}
-                              classNameName={c}
-                              size="w-3.5 h-3.5"
-                            />
-                          ))}
+                          {q.classes.slice(0, 4).map((c, idx) => {
+                            const label = getClassFullLabel(c);
+                            return (
+                              <FgoClassIcon
+                                key={idx}
+                                classNameName={c}
+                                size="w-3.5 h-3.5"
+                                alt={label}
+                                title={label}
+                              />
+                            );
+                          })}
                         </span>
                       )}
                     </div>

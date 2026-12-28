@@ -35,7 +35,7 @@ import {
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
   evaluateServantTraitMatch,
-  getClassDisplayLabel,
+  getClassFullLabel,
   sqRewardForNextRank,
 } from "../utils/bondCalc";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
@@ -225,7 +225,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     forms.length > 1 ? forms[selectedFormIdx] ?? forms[0] : null;
 
   const effectiveClassName = activeFormProfile?.className || master.className;
-  const classLabel = getClassDisplayLabel(effectiveClassName);
+  const classLabel = getClassFullLabel(effectiveClassName);
   const hasCensoredDiff = master.cnName && master.cnName !== master.name;
 
   const matched20Ces = useMemo(() => {
@@ -824,7 +824,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   color: "var(--text-primary)",
                 }}
               >
-                {classLabel}阶
+                {classLabel}
               </span>
               <span
                 className="px-2 py-0.5 rounded-lg border"

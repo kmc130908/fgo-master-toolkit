@@ -19,12 +19,13 @@ import {
   ParsedAccount,
 } from "../types";
 import {
-  CLASS_CN_MAP,
+  CLASS_CN_FULL_MAP,
   OFFICIAL_CLASS_ORDER,
   getClassFilterKey,
 } from "../utils/bondCalc";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
+import { AppCheckbox } from "./AppCheckbox";
 import { LoadMoreBar } from "./LoadMoreBar";
 
 interface InventoryStatsPageProps {
@@ -41,13 +42,13 @@ type StatsSubTab = "warehouse" | "materials" | "coins_cc";
 const CLASS_ORDER: readonly string[] = OFFICIAL_CLASS_ORDER;
 
 const EXP_CLASS_MAP: Record<number, string> = {
-  1: "剑",
-  2: "弓",
-  3: "枪",
-  4: "骑",
-  5: "术",
-  6: "杀",
-  7: "狂",
+  1: "剑士",
+  2: "弓兵",
+  3: "枪兵",
+  4: "骑兵",
+  5: "魔术师",
+  6: "暗匿者",
+  7: "狂战士",
   70: "全职阶",
 };
 
@@ -58,8 +59,10 @@ const CE_FLAG_LABELS: Record<string, string> = {
   svtEquipFriendShip: "从者10绊礼装",
   svtEquipChocolate: "情人节礼装",
   svtEquipExp: "经验礼装",
-  svtEquipCampaign: "纪念/活动赠送",
+  svtEquipCampaign: "纪念赠送礼装",
   svtEquipManaExchange: "达芬奇商店",
+  unknown: "掉落率 / 特殊礼装",
+  other: "其他礼装",
 };
 
 const ITEM_CAT_LABELS: Record<string, string> = {
@@ -323,40 +326,160 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
     return { totalWh, totalSt, totalPb, rows };
   }, [account]);
 
-  // 5. Key Resources Quick Bar
+  // 5. Key Resources Quick Bar (with official FGO item icons resolved from master items)
+  const itemIconMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const it of items) {
+      if (it.icon) m.set(it.id, it.icon);
+    }
+    return m;
+  }, [items]);
+
+  const RARE_PRISM_ICON_FALLBACK =
+    "https://static.atlasacademy.io/CN/Items/18.png";
+
   const keyResources = useMemo(() => {
     const ug = account?.userInfo;
     const cnt = (id: number) => itemCountMap.get(id)?.warehouse ?? 0;
+    const iconOf = (id: number, fallbackUrl = "") => {
+      const raw = itemIconMap.get(id) || fallbackUrl;
+      return raw ? resolveFgoImageUrl(raw) : "";
+    };
     return [
-      { label: "QP", value: formatQp(ug?.qp ?? 0), sub: (ug?.qp ?? 0).toLocaleString(), accent: "var(--accent-gold)" },
+      {
+        label: "QP",
+        value: formatQp(ug?.qp ?? 0),
+        sub: (ug?.qp ?? 0).toLocaleString(),
+        accent: "var(--accent-gold)",
+        iconUrl: iconOf(1),
+      },
       {
         label: "圣晶石",
         value: (ug?.stone ?? 0).toLocaleString(),
-        sub: `免 ${ug?.freeStone ?? 0} / 付 ${ug?.chargeStone ?? 0}`,
+        sub: `免费 ${ug?.freeStone ?? 0} · 付费 ${ug?.chargeStone ?? 0}`,
         accent: "var(--accent-cyan)",
+        iconUrl: iconOf(2),
       },
-      { label: "呼符", value: cnt(4001).toLocaleString(), sub: "抽卡券", accent: "var(--accent-gold)" },
-      { label: "绿方块", value: (ug?.mana ?? 0).toLocaleString(), sub: "魔力棱镜", accent: "var(--status-safe)" },
-      { label: "金方块", value: (ug?.rarePri ?? 0).toLocaleString(), sub: "稀有棱镜", accent: "var(--accent-gold)" },
-      { label: "白方块", value: cnt(46).toLocaleString(), sub: "纯净棱镜", accent: "var(--text-primary)" },
-      { label: "迦勒底梦火", value: cnt(1000).toLocaleString(), sub: "绊上限解放", accent: "var(--status-bond)" },
-      { label: "圣杯", value: cnt(7999).toLocaleString(), sub: "等级上限", accent: "var(--accent-gold)" },
-      { label: "传承结晶", value: cnt(6999).toLocaleString(), sub: "技能10级", accent: "var(--accent-cyan)" },
-      { label: "金苹果", value: cnt(100).toLocaleString(), sub: `银${cnt(101)} / 铜${cnt(102)} / 蓝${cnt(104)}`, accent: "var(--status-warn)" },
-      { label: "巡灵之叶", value: cnt(48).toLocaleString(), sub: "活动从者兑换", accent: "var(--status-safe)" },
-      { label: "星光之砂", value: cnt(50).toLocaleString(), sub: "星盘强化", accent: "var(--accent-cyan)" },
+      {
+        label: "呼符",
+        value: cnt(4001).toLocaleString(),
+        sub: "单抽召唤券",
+        accent: "var(--accent-gold)",
+        iconUrl: iconOf(4001),
+      },
+      {
+        label: "绿方块",
+        value: (ug?.mana ?? 0).toLocaleString(),
+        sub: "魔力棱镜",
+        accent: "var(--status-safe)",
+        iconUrl: iconOf(3),
+      },
+      {
+        label: "金方块",
+        value: (ug?.rarePri ?? 0).toLocaleString(),
+        sub: "稀有魔力棱镜",
+        accent: "var(--accent-gold)",
+        iconUrl: iconOf(18, RARE_PRISM_ICON_FALLBACK),
+      },
+      {
+        label: "白方块",
+        value: cnt(46).toLocaleString(),
+        sub: "纯净棱镜",
+        accent: "var(--text-primary)",
+        iconUrl: iconOf(46),
+      },
+      {
+        label: "迦勒底梦火",
+        value: cnt(1000).toLocaleString(),
+        sub: "羁绊上限解放",
+        accent: "var(--status-bond)",
+        iconUrl: iconOf(1000),
+      },
+      {
+        label: "圣杯",
+        value: cnt(7999).toLocaleString(),
+        sub: "等级上限解放",
+        accent: "var(--accent-gold)",
+        iconUrl: iconOf(7999),
+      },
+      {
+        label: "传承结晶",
+        value: cnt(6999).toLocaleString(),
+        sub: "技能满级强化",
+        accent: "var(--accent-cyan)",
+        iconUrl: iconOf(6999),
+      },
+      {
+        label: "金苹果",
+        value: cnt(100).toLocaleString(),
+        sub: `银 ${cnt(101)} · 铜 ${cnt(102)} · 蓝 ${cnt(104)}`,
+        accent: "var(--status-warn)",
+        iconUrl: iconOf(100),
+      },
+      {
+        label: "巡灵之叶",
+        value: cnt(48).toLocaleString(),
+        sub: "活动从者兑换",
+        accent: "var(--status-safe)",
+        iconUrl: iconOf(48),
+      },
+      {
+        label: "星光之砂",
+        value: cnt(50).toLocaleString(),
+        sub: "职阶星盘强化",
+        accent: "var(--accent-cyan)",
+        iconUrl: iconOf(50),
+      },
     ];
-  }, [account, itemCountMap]);
+  }, [account, itemCountMap, itemIconMap]);
 
-  // 6. Filtered Material & Item Grid
+  // 6. Filtered Material & Item Grid (syncs userGame currencies QP / Stone / Mana / RarePri & hides duplicate/obsolete internal entries)
+  const effectiveItems = useMemo(() => {
+    const hasRarePrism = items.some((it) => it.id === 18);
+    if (hasRarePrism) return items;
+    const syntheticRarePrism: MasterItem = {
+      id: 18,
+      name: "稀有魔力棱镜",
+      itemType: "rarePri",
+      category: "currency",
+      icon: RARE_PRISM_ICON_FALLBACK,
+      background: "gold",
+    };
+    return [syntheticRarePrism, ...items].sort((a, b) => a.id - b.id);
+  }, [items]);
+
   const filteredItems = useMemo(() => {
     const q = itemSearch.trim().toLowerCase();
-    const list = items
+    const ug = account?.userInfo;
+    const list = effectiveItems
       .map((it) => {
         const c = itemCountMap.get(it.id) ?? { warehouse: 0, presentBox: 0 };
-        return { item: it, warehouse: c.warehouse, presentBox: c.presentBox, total: c.warehouse + c.presentBox };
+        // FGO stores QP (1), Saint Quartz (2), Mana Prism (3), and Rare Prism (18) in userGame instead of userItem
+        let warehouse = c.warehouse;
+        if (ug) {
+          if (it.id === 1) warehouse = ug.qp ?? 0;
+          else if (it.id === 2) warehouse = ug.stone ?? 0;
+          else if (it.id === 3) warehouse = ug.mana ?? 0;
+          else if (it.id === 18) warehouse = ug.rarePri ?? 0;
+        }
+        return {
+          item: it,
+          warehouse,
+          presentBox: c.presentBox,
+          total: warehouse + c.presentBox,
+        };
       })
       .filter((r) => {
+        // Filter out internal split-stone entries (id 6/7) and zero-count legacy raid/event RP riceballs or duplicate fragment slots
+        if (r.item.id === 6 || r.item.id === 7) return false;
+        if (r.item.itemType === "rpAdd" && r.total === 0) return false;
+        if (
+          r.item.itemType === "stoneFragments" &&
+          r.item.id !== 16 &&
+          r.total === 0
+        ) {
+          return false;
+        }
         if (itemCat === "present_only") {
           if (r.presentBox === 0) return false;
         } else if (itemCat !== "all" && r.item.category !== itemCat) {
@@ -364,7 +487,9 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         }
         if (hideZeroItems && r.total === 0) return false;
         // Skip noisy unowned old ticket/select items when viewing "all"
-        if (itemCat === "all" && r.item.category === "other" && r.total === 0) return false;
+        if (itemCat === "all" && r.item.category === "other" && r.total === 0) {
+          return false;
+        }
         if (q && !r.item.name.toLowerCase().includes(q)) return false;
         return true;
       });
@@ -375,7 +500,15 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
       list.sort((a, b) => a.total - b.total || a.item.id - b.item.id);
     }
     return list;
-  }, [items, itemCountMap, itemCat, itemSearch, itemSort, hideZeroItems]);
+  }, [
+    effectiveItems,
+    account,
+    itemCountMap,
+    itemCat,
+    itemSearch,
+    itemSort,
+    hideZeroItems,
+  ]);
 
   // 7. Servant Coins & Command Codes
   const coinRows = useMemo(() => {
@@ -451,10 +584,10 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {!account.hasFullInventory && (
         <div
-          className="rounded-xl border px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+          className="rounded-xl border px-4 py-3 flex items-center justify-between gap-3 text-sm"
           style={{
             background: "var(--status-warn-bg)",
             borderColor: "var(--status-warn)",
@@ -467,7 +600,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           </span>
           <button
             onClick={onOpenImport}
-            className="px-3 py-1 rounded-lg font-semibold shrink-0"
+            className="px-3.5 py-1.5 rounded-lg font-semibold shrink-0 cursor-pointer"
             style={{
               background: "var(--accent-gold)",
               color: "var(--accent-gold-ink)",
@@ -478,110 +611,149 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         </div>
       )}
 
-      {/* Key Currencies & Rare Resources Overview */}
-      <section className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
+      {/* Key Currencies & Rare Resources Overview (I03 / I04: spacious typography + balanced right icon anchor) */}
+      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
         {keyResources.map((r) => (
           <div
             key={r.label}
-            className="rounded-xl chaldea-panel px-3 py-2 flex flex-col justify-between"
+            className="rounded-2xl chaldea-panel px-4 py-3 flex items-center justify-between gap-2.5"
           >
-            <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              {r.label}
-            </span>
-            <span
-              className="text-base font-bold tabular-nums leading-snug mt-0.5"
-              style={{ color: r.accent }}
+            <div className="min-w-0 flex-1 flex flex-col justify-between">
+              <span
+                className="text-[13px] font-semibold leading-tight"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {r.label}
+              </span>
+              <span
+                className="text-[22px] font-bold tabular-nums leading-tight mt-1 tracking-tight"
+                style={{ color: r.accent }}
+              >
+                {r.value}
+              </span>
+              <span
+                className="text-xs truncate tabular-nums mt-1"
+                style={{ color: "var(--text-muted)" }}
+                title={r.sub}
+              >
+                {r.sub}
+              </span>
+            </div>
+            <div
+              className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: "var(--border-subtle)",
+              }}
             >
-              {r.value}
-            </span>
-            <span
-              className="text-[10px] truncate tabular-nums"
-              style={{ color: "var(--text-muted)" }}
-              title={r.sub}
-            >
-              {r.sub}
-            </span>
+              {r.iconUrl ? (
+                <img
+                  src={r.iconUrl}
+                  alt={r.label}
+                  loading="lazy"
+                  draggable={false}
+                  className="w-9 h-9 object-contain"
+                />
+              ) : (
+                <Gem
+                  className="w-6 h-6"
+                  style={{ color: r.accent }}
+                />
+              )}
+            </div>
           </div>
         ))}
       </section>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div
-          className="inline-flex rounded-xl border chaldea-divider p-0.5 text-xs"
+          className="inline-flex rounded-xl border chaldea-divider p-1 text-sm"
           style={{ background: "var(--bg-control)" }}
         >
           <button
             onClick={() => setSubTab("warehouse")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors duration-150"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
               subTab === "warehouse"
-                ? { background: "var(--accent-gold-bg)", color: "var(--accent-gold)" }
+                ? {
+                    background: "var(--accent-gold-bg)",
+                    color: "var(--accent-gold)",
+                    fontWeight: 600,
+                  }
                 : { color: "var(--text-secondary)" }
             }
           >
-            <Layers className="w-3.5 h-3.5" />
+            <Layers className="w-4 h-4" />
             仓库 / 保管室 / 礼物箱总览
           </button>
           <button
             onClick={() => setSubTab("materials")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors duration-150"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
               subTab === "materials"
-                ? { background: "var(--accent-cyan-bg)", color: "var(--accent-cyan)" }
+                ? {
+                    background: "var(--accent-cyan-bg)",
+                    color: "var(--accent-cyan)",
+                    fontWeight: 600,
+                  }
                 : { color: "var(--text-secondary)" }
             }
           >
-            <Gem className="w-3.5 h-3.5" />
+            <Gem className="w-4 h-4" />
             材料与道具库存 ({items.length})
           </button>
           <button
             onClick={() => setSubTab("coins_cc")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors duration-150"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
               subTab === "coins_cc"
-                ? { background: "var(--status-bond-bg)", color: "var(--status-bond)" }
+                ? {
+                    background: "var(--status-bond-bg)",
+                    color: "var(--status-bond)",
+                    fontWeight: 600,
+                  }
                 : { color: "var(--text-secondary)" }
             }
           >
-            <Coins className="w-3.5 h-3.5" />
+            <Coins className="w-4 h-4" />
             从者硬币 & 指令纹章
           </button>
         </div>
 
-        <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+        <span className="text-xs" style={{ color: "var(--text-muted)" }}>
           数据时间：{account.importedAt}（礼物箱均已单列展示）
         </span>
       </div>
 
       {/* TAB 1: Warehouse / Second Archive / Present Box Overview */}
       {subTab === "warehouse" && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {/* 4-Category Summary Table */}
           <section className="rounded-2xl chaldea-panel overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr
-                  className="border-b chaldea-divider text-[11px]"
+                  className="border-b chaldea-divider text-xs"
                   style={{ background: "var(--bg-control)", color: "var(--text-secondary)" }}
                 >
-                  <th className="py-2.5 px-4">资产大类</th>
-                  <th className="py-2.5 px-3 text-right">
-                    <span className="inline-flex items-center gap-1">
-                      <Box className="w-3.5 h-3.5" /> 普通仓库
+                  <th className="py-3 px-5">资产大类</th>
+                  <th className="py-3 px-4 text-right">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Box className="w-4 h-4" /> 普通仓库
                     </span>
                   </th>
-                  <th className="py-2.5 px-3 text-right">
-                    <span className="inline-flex items-center gap-1">
-                      <Archive className="w-3.5 h-3.5" /> 灵基保管室
+                  <th className="py-3 px-4 text-right">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Archive className="w-4 h-4" /> 灵基保管室
                     </span>
                   </th>
-                  <th className="py-2.5 px-3 text-right">
-                    <span className="inline-flex items-center gap-1" style={{ color: "var(--accent-gold)" }}>
-                      <Gift className="w-3.5 h-3.5" /> 礼物箱（单列）
+                  <th className="py-3 px-4 text-right">
+                    <span className="inline-flex items-center gap-1.5" style={{ color: "var(--accent-gold)" }}>
+                      <Gift className="w-4 h-4" /> 礼物箱（单列）
                     </span>
                   </th>
-                  <th className="py-2.5 px-4 text-right">总计</th>
+                  <th className="py-3 px-5 text-right">总计</th>
                 </tr>
               </thead>
               <tbody className="tabular-nums">
@@ -593,13 +765,13 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     pb: servantStats.totalPb,
                   },
                   {
-                    name: "概念礼装（含活动/经验/情人节/绊礼装）",
+                    name: "概念礼装（含活动 / 经验 / 情人节 / 绊礼装）",
                     wh: ceStats.totalWh,
                     st: ceStats.totalSt,
                     pb: ceStats.totalPb,
                   },
                   {
-                    name: "种火（睿智业火/猛火/大火）",
+                    name: "种火（睿智业火 / 猛火 / 大火）",
                     wh: expStats.totalWh,
                     st: expStats.totalSt,
                     pb: expStats.totalPb,
@@ -612,19 +784,19 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                   },
                 ].map((row) => (
                   <tr key={row.name} className="border-b chaldea-divider last:border-b-0">
-                    <td className="py-2.5 px-4 font-semibold" style={{ color: "var(--text-primary)" }}>
+                    <td className="py-3.5 px-5 font-semibold" style={{ color: "var(--text-primary)" }}>
                       {row.name}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-medium" style={{ color: "var(--text-primary)" }}>
+                    <td className="py-3.5 px-4 text-right font-medium text-[15px]" style={{ color: "var(--text-primary)" }}>
                       {row.wh.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-medium" style={{ color: "var(--accent-cyan)" }}>
+                    <td className="py-3.5 px-4 text-right font-medium text-[15px]" style={{ color: "var(--accent-cyan)" }}>
                       {row.st.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-semibold" style={{ color: "var(--accent-gold)" }}>
+                    <td className="py-3.5 px-4 text-right font-semibold text-[15px]" style={{ color: "var(--accent-gold)" }}>
                       {row.pb.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-4 text-right font-bold" style={{ color: "var(--status-safe)" }}>
+                    <td className="py-3.5 px-5 text-right font-bold text-base" style={{ color: "var(--status-safe)" }}>
                       {(row.wh + row.st + row.pb).toLocaleString()}
                     </td>
                   </tr>
@@ -634,21 +806,21 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           </section>
 
           {/* Grid: Servants by Rarity & Class */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {/* Servants by Rarity */}
-            <section className="rounded-2xl chaldea-panel p-4 space-y-2.5">
-              <h3 className="text-[13px] font-semibold flex items-center gap-1.5" style={{ color: "var(--accent-gold)" }}>
-                <Swords className="w-4 h-4" />
-                从者分布 · 按稀有度
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Servants by Rarity & Class */}
+            <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
+              <h3 className="text-[15px] font-bold flex items-center gap-2" style={{ color: "var(--accent-gold)" }}>
+                <Swords className="w-4.5 h-4.5" />
+                从者分布 · 按稀有度与职阶
               </h3>
-              <table className="w-full text-xs border-collapse tabular-nums">
+              <table className="w-full text-sm border-collapse tabular-nums">
                 <thead>
-                  <tr className="border-b chaldea-divider text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    <th className="py-1.5 text-left">星级</th>
-                    <th className="py-1.5 text-right">去重位</th>
-                    <th className="py-1.5 text-right">仓库</th>
-                    <th className="py-1.5 text-right">保管室</th>
-                    <th className="py-1.5 text-right">礼物箱</th>
+                  <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
+                    <th className="py-2 text-left">星级</th>
+                    <th className="py-2 text-right">去重人数</th>
+                    <th className="py-2 text-right">普通仓库</th>
+                    <th className="py-2 text-right">灵基保管室</th>
+                    <th className="py-2 text-right">礼物箱</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -657,19 +829,19 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     if (!b) return null;
                     return (
                       <tr key={r} className="border-b chaldea-divider last:border-b-0">
-                        <td className="py-1.5 font-semibold" style={{ color: "var(--accent-gold)" }}>
+                        <td className="py-2.5 font-semibold" style={{ color: "var(--accent-gold)" }}>
                           ★{r}
                         </td>
-                        <td className="py-1.5 text-right font-semibold" style={{ color: "var(--text-primary)" }}>
+                        <td className="py-2.5 text-right font-bold" style={{ color: "var(--text-primary)" }}>
                           {b.unique.size}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--text-primary)" }}>
+                        <td className="py-2.5 text-right" style={{ color: "var(--text-primary)" }}>
                           {b.warehouse}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--accent-cyan)" }}>
+                        <td className="py-2.5 text-right" style={{ color: "var(--accent-cyan)" }}>
                           {b.storage}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--accent-gold)" }}>
+                        <td className="py-2.5 text-right" style={{ color: "var(--accent-gold)" }}>
                           {b.presentBox}
                         </td>
                       </tr>
@@ -678,35 +850,38 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 </tbody>
               </table>
 
-              {/* Servants by Class */}
-              <h4 className="text-xs font-semibold pt-2" style={{ color: "var(--text-secondary)" }}>
-                按职阶统计（仓库 / 保管室 / 礼物箱）
+              {/* Servants by Class (3x5 spacious grid with full official class names & full labels) */}
+              <h4 className="text-[13px] font-semibold pt-2" style={{ color: "var(--text-secondary)" }}>
+                按职阶统计（去重人数 · 仓库 / 保管室 / 礼物箱）
               </h4>
-              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 {CLASS_ORDER.map((cls) => {
                   const b = servantStats.byClass[cls];
                   if (!b) return null;
                   return (
                     <div
                       key={cls}
-                      className="rounded-lg border px-2 py-1.5 text-[11px] tabular-nums"
+                      className="rounded-xl border px-3 py-2.5 tabular-nums"
                       style={{
                         background: "var(--bg-control)",
                         borderColor: "var(--border-subtle)",
                       }}
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="inline-flex items-center gap-1 font-medium" style={{ color: "var(--text-primary)" }}>
-                          <FgoClassIcon classNameName={cls} size="w-3.5 h-3.5" />
-                          {cls === "beast" ? "兽" : CLASS_CN_MAP[cls]}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap" style={{ color: "var(--text-primary)" }}>
+                          <FgoClassIcon classNameName={cls} size="w-4.5 h-4.5" />
+                          {CLASS_CN_FULL_MAP[cls] ?? cls}
                         </span>
-                        <span className="font-bold" style={{ color: "var(--accent-gold)" }}>
-                          {b.unique.size}
+                        <span className="text-sm font-bold" style={{ color: "var(--accent-gold)" }}>
+                          {b.unique.size} 位
                         </span>
                       </div>
-                      <div className="text-[10px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-                        仓{b.warehouse} 保{b.storage}
-                        {b.presentBox > 0 ? ` 礼${b.presentBox}` : ""}
+                      <div className="text-xs mt-1 flex flex-wrap items-center gap-x-2" style={{ color: "var(--text-secondary)" }}>
+                        <span>仓库 <strong style={{ color: "var(--text-primary)" }}>{b.warehouse}</strong></span>
+                        <span>保管室 <strong style={{ color: "var(--accent-cyan)" }}>{b.storage}</strong></span>
+                        {b.presentBox > 0 && (
+                          <span>礼物箱 <strong style={{ color: "var(--accent-gold)" }}>{b.presentBox}</strong></span>
+                        )}
                       </div>
                     </div>
                   );
@@ -715,19 +890,19 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             </section>
 
             {/* CEs by Rarity & Category */}
-            <section className="rounded-2xl chaldea-panel p-4 space-y-2.5">
-              <h3 className="text-[13px] font-semibold flex items-center gap-1.5" style={{ color: "var(--accent-cyan)" }}>
-                <Sparkles className="w-4 h-4" />
+            <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
+              <h3 className="text-[15px] font-bold flex items-center gap-2" style={{ color: "var(--accent-cyan)" }}>
+                <Sparkles className="w-4.5 h-4.5" />
                 礼装分布 · 按稀有度与分类
               </h3>
-              <table className="w-full text-xs border-collapse tabular-nums">
+              <table className="w-full text-sm border-collapse tabular-nums">
                 <thead>
-                  <tr className="border-b chaldea-divider text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    <th className="py-1.5 text-left">稀有度</th>
-                    <th className="py-1.5 text-right">仓库</th>
-                    <th className="py-1.5 text-right">保管室</th>
-                    <th className="py-1.5 text-right">礼物箱</th>
-                    <th className="py-1.5 text-right">小计</th>
+                  <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
+                    <th className="py-2 text-left">稀有度</th>
+                    <th className="py-2 text-right">普通仓库</th>
+                    <th className="py-2 text-right">灵基保管室</th>
+                    <th className="py-2 text-right">礼物箱</th>
+                    <th className="py-2 text-right">小计</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -736,20 +911,20 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     if (!b) return null;
                     return (
                       <tr key={r} className="border-b chaldea-divider last:border-b-0">
-                        <td className="py-1.5 font-semibold" style={{ color: "var(--accent-gold)" }}>
+                        <td className="py-2.5 font-semibold" style={{ color: "var(--accent-gold)" }}>
                           ★{r}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--text-primary)" }}>
-                          {b.warehouse}
+                        <td className="py-2.5 text-right" style={{ color: "var(--text-primary)" }}>
+                          {b.warehouse.toLocaleString()}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--accent-cyan)" }}>
-                          {b.storage}
+                        <td className="py-2.5 text-right" style={{ color: "var(--accent-cyan)" }}>
+                          {b.storage.toLocaleString()}
                         </td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--accent-gold)" }}>
-                          {b.presentBox}
+                        <td className="py-2.5 text-right" style={{ color: "var(--accent-gold)" }}>
+                          {b.presentBox.toLocaleString()}
                         </td>
-                        <td className="py-1.5 text-right font-semibold" style={{ color: "var(--status-safe)" }}>
-                          {b.warehouse + b.storage + b.presentBox}
+                        <td className="py-2.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
+                          {(b.warehouse + b.storage + b.presentBox).toLocaleString()}
                         </td>
                       </tr>
                     );
@@ -757,53 +932,67 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 </tbody>
               </table>
 
-              <h4 className="text-xs font-semibold pt-2" style={{ color: "var(--text-secondary)" }}>
-                按官方分类（仓库 / 保管室 / 礼物箱）
+              <h4 className="text-[13px] font-semibold pt-2" style={{ color: "var(--text-secondary)" }}>
+                按官方分类统计
               </h4>
-              <div className="space-y-1 text-xs tabular-nums">
-                {Object.entries(ceStats.byFlag)
-                  .sort(
-                    (a, b) =>
-                      b[1].warehouse +
-                      b[1].storage +
-                      b[1].presentBox -
-                      (a[1].warehouse + a[1].storage + a[1].presentBox)
-                  )
-                  .map(([flag, b]) => (
-                    <div
-                      key={flag}
-                      className="flex items-center justify-between px-2.5 py-1 rounded-lg"
-                      style={{ background: "var(--bg-control)" }}
-                    >
-                      <span style={{ color: "var(--text-primary)" }}>
-                        {CE_FLAG_LABELS[flag] ?? flag}
-                      </span>
-                      <span style={{ color: "var(--text-secondary)" }}>
-                        仓 <strong style={{ color: "var(--text-primary)" }}>{b.warehouse}</strong> · 保{" "}
-                        <strong style={{ color: "var(--accent-cyan)" }}>{b.storage}</strong> · 礼箱{" "}
-                        <strong style={{ color: "var(--accent-gold)" }}>{b.presentBox}</strong>
-                      </span>
-                    </div>
-                  ))}
-              </div>
+              <table className="w-full text-sm border-collapse tabular-nums">
+                <thead>
+                  <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
+                    <th className="py-2 text-left">官方分类</th>
+                    <th className="py-2 text-right">普通仓库</th>
+                    <th className="py-2 text-right">灵基保管室</th>
+                    <th className="py-2 text-right">礼物箱</th>
+                    <th className="py-2 text-right">小计</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.entries(ceStats.byFlag)
+                    .sort(
+                      (a, b) =>
+                        b[1].warehouse +
+                        b[1].storage +
+                        b[1].presentBox -
+                        (a[1].warehouse + a[1].storage + a[1].presentBox)
+                    )
+                    .map(([flag, b]) => (
+                      <tr key={flag} className="border-b chaldea-divider last:border-b-0">
+                        <td className="py-2.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                          {CE_FLAG_LABELS[flag] ?? flag}
+                        </td>
+                        <td className="py-2.5 text-right font-medium" style={{ color: "var(--text-primary)" }}>
+                          {b.warehouse.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 text-right font-medium" style={{ color: "var(--accent-cyan)" }}>
+                          {b.storage.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 text-right font-medium" style={{ color: "var(--accent-gold)" }}>
+                          {b.presentBox.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
+                          {(b.warehouse + b.storage + b.presentBox).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
             </section>
           </div>
 
           {/* Grid: EXP Cards & Fou Cards */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* EXP Cards */}
-            <section className="rounded-2xl chaldea-panel p-4 space-y-2.5">
-              <h3 className="text-[13px] font-semibold" style={{ color: "var(--accent-gold)" }}>
+            <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
+              <h3 className="text-[15px] font-bold" style={{ color: "var(--accent-gold)" }}>
                 种火分布 · 按星级与职阶
               </h3>
-              <table className="w-full text-xs border-collapse tabular-nums">
+              <table className="w-full text-sm border-collapse tabular-nums">
                 <thead>
-                  <tr className="border-b chaldea-divider text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    <th className="py-1.5 text-left">稀有度</th>
-                    <th className="py-1.5 text-right">仓库</th>
-                    <th className="py-1.5 text-right">保管室</th>
-                    <th className="py-1.5 text-right">礼物箱</th>
-                    <th className="py-1.5 text-right">合计</th>
+                  <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
+                    <th className="py-2 text-left">稀有度</th>
+                    <th className="py-2 text-right">普通仓库</th>
+                    <th className="py-2 text-right">灵基保管室</th>
+                    <th className="py-2 text-right">礼物箱</th>
+                    <th className="py-2 text-right">合计</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -820,17 +1009,17 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                         : `★${r} 种火`;
                     return (
                       <tr key={r} className="border-b chaldea-divider last:border-b-0">
-                        <td className="py-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                        <td className="py-2.5 font-medium" style={{ color: "var(--text-primary)" }}>
                           {lbl}
                         </td>
-                        <td className="py-1.5 text-right">{b.warehouse.toLocaleString()}</td>
-                        <td className="py-1.5 text-right" style={{ color: "var(--accent-cyan)" }}>
+                        <td className="py-2.5 text-right">{b.warehouse.toLocaleString()}</td>
+                        <td className="py-2.5 text-right" style={{ color: "var(--accent-cyan)" }}>
                           {b.storage.toLocaleString()}
                         </td>
-                        <td className="py-1.5 text-right font-semibold" style={{ color: "var(--accent-gold)" }}>
+                        <td className="py-2.5 text-right font-semibold" style={{ color: "var(--accent-gold)" }}>
                           {b.presentBox.toLocaleString()}
                         </td>
-                        <td className="py-1.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
+                        <td className="py-2.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
                           {(b.warehouse + b.storage + b.presentBox).toLocaleString()}
                         </td>
                       </tr>
@@ -839,48 +1028,51 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 </tbody>
               </table>
 
-              <div className="flex flex-wrap gap-1.5 pt-1 text-[11px] tabular-nums">
+              <div className="flex flex-wrap gap-2 pt-1 text-xs tabular-nums">
                 {Object.entries(expStats.byClass).map(([cls, b]) => (
                   <span
                     key={cls}
-                    className="px-2 py-1 rounded-lg border"
+                    className="px-3 py-1.5 rounded-xl border"
                     style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
                   >
-                    <strong style={{ color: "var(--text-primary)" }}>{cls}</strong>：仓{b.warehouse} / 保{b.storage} / 礼箱{b.presentBox}
+                    <strong style={{ color: "var(--text-primary)" }}>{cls}</strong>：仓库{" "}
+                    <strong style={{ color: "var(--text-primary)" }}>{b.warehouse.toLocaleString()}</strong> · 保管室{" "}
+                    <strong style={{ color: "var(--accent-cyan)" }}>{b.storage.toLocaleString()}</strong> · 礼物箱{" "}
+                    <strong style={{ color: "var(--accent-gold)" }}>{b.presentBox.toLocaleString()}</strong>
                   </span>
                 ))}
               </div>
             </section>
 
             {/* Fou Cards */}
-            <section className="rounded-2xl chaldea-panel p-4 space-y-2.5">
-              <h3 className="text-[13px] font-semibold" style={{ color: "var(--status-bond)" }}>
+            <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
+              <h3 className="text-[15px] font-bold" style={{ color: "var(--status-bond)" }}>
                 芙芙分布 · 按星级与 HP / ATK
               </h3>
-              <table className="w-full text-xs border-collapse tabular-nums">
+              <table className="w-full text-sm border-collapse tabular-nums">
                 <thead>
-                  <tr className="border-b chaldea-divider text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    <th className="py-1.5 text-left">种类</th>
-                    <th className="py-1.5 text-right">仓库</th>
-                    <th className="py-1.5 text-right">保管室</th>
-                    <th className="py-1.5 text-right">礼物箱</th>
-                    <th className="py-1.5 text-right">合计</th>
+                  <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
+                    <th className="py-2 text-left">种类</th>
+                    <th className="py-2 text-right">普通仓库</th>
+                    <th className="py-2 text-right">灵基保管室</th>
+                    <th className="py-2 text-right">礼物箱</th>
+                    <th className="py-2 text-right">合计</th>
                   </tr>
                 </thead>
                 <tbody>
                   {fouStats.rows.map((row) => (
                     <tr key={row.key} className="border-b chaldea-divider last:border-b-0">
-                      <td className="py-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                      <td className="py-2.5 font-medium" style={{ color: "var(--text-primary)" }}>
                         {row.label}
                       </td>
-                      <td className="py-1.5 text-right">{row.warehouse.toLocaleString()}</td>
-                      <td className="py-1.5 text-right" style={{ color: "var(--accent-cyan)" }}>
+                      <td className="py-2.5 text-right">{row.warehouse.toLocaleString()}</td>
+                      <td className="py-2.5 text-right" style={{ color: "var(--accent-cyan)" }}>
                         {row.storage.toLocaleString()}
                       </td>
-                      <td className="py-1.5 text-right font-semibold" style={{ color: "var(--accent-gold)" }}>
+                      <td className="py-2.5 text-right font-semibold" style={{ color: "var(--accent-gold)" }}>
                         {row.presentBox.toLocaleString()}
                       </td>
-                      <td className="py-1.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
+                      <td className="py-2.5 text-right font-bold" style={{ color: "var(--status-safe)" }}>
                         {(row.warehouse + row.storage + row.presentBox).toLocaleString()}
                       </td>
                     </tr>
@@ -894,20 +1086,22 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
 
       {/* TAB 2: Materials & Items Inventory */}
       {subTab === "materials" && (
-        <div className="space-y-3">
-          <section className="rounded-2xl chaldea-panel p-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="space-y-4">
+          <section className="rounded-2xl chaldea-panel p-4 space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               {Object.entries(ITEM_CAT_LABELS).map(([k, lbl]) => (
                 <button
                   key={k}
                   onClick={() => setItemCat(k)}
-                  className="px-2.5 py-1 rounded-lg border transition-colors duration-150 font-medium"
+                  className="px-3 py-1.5 rounded-lg border transition-colors duration-150 font-medium cursor-pointer"
                   style={
                     itemCat === k
                       ? {
                           background: "var(--accent-cyan-bg)",
                           borderColor: "var(--accent-cyan-border)",
+                          boxShadow: "inset 0 0 0 0.75px var(--accent-cyan-border)",
                           color: "var(--accent-cyan)",
+                          fontWeight: 600,
                         }
                       : {
                           background: "var(--bg-control)",
@@ -921,10 +1115,10 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t chaldea-divider text-xs">
-              <div className="relative w-64">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t chaldea-divider text-xs">
+              <div className="relative w-72">
                 <Search
-                  className="w-3.5 h-3.5 absolute left-2.5 top-2"
+                  className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
                   style={{ color: "var(--text-muted)" }}
                 />
                 <input
@@ -932,25 +1126,24 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                   value={itemSearch}
                   onChange={(e) => setItemSearch(e.target.value)}
                   placeholder="搜材料或道具名（如：黑灰 / 羽毛 / 心脏）..."
-                  className="w-full rounded-xl chaldea-input pl-8 pr-3 py-1.5 text-xs"
+                  className="w-full rounded-xl chaldea-input pl-9 pr-3 py-2 text-sm"
                 />
               </div>
 
               <div className="flex items-center gap-3">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer" style={{ color: "var(--text-secondary)" }}>
-                  <input
-                    type="checkbox"
-                    checked={hideZeroItems}
-                    onChange={(e) => setHideZeroItems(e.target.checked)}
-                  />
-                  隐藏数量为 0
-                </label>
+                <AppCheckbox
+                  checked={hideZeroItems}
+                  onChange={setHideZeroItems}
+                  tone="cyan"
+                  size="md"
+                  label="隐藏数量为 0"
+                />
                 <select
                   value={itemSort}
                   onChange={(e) =>
                     setItemSort(e.target.value as "default" | "count_desc" | "count_asc")
                   }
-                  className="rounded-lg chaldea-input px-2.5 py-1 text-xs"
+                  className="rounded-lg chaldea-input px-3 py-1.5 text-xs cursor-pointer"
                 >
                   <option value="default">默认编号序</option>
                   <option value="count_desc">持有数量 ↓</option>
@@ -960,7 +1153,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             </div>
           </section>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
             {filteredItems.map(({ item, warehouse, presentBox, total }) => {
               const borderVar =
                 item.background === "gold"
@@ -974,7 +1167,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
               return (
                 <div
                   key={item.id}
-                  className={`rounded-xl chaldea-card p-2 flex items-center gap-2 border ${
+                  className={`rounded-xl chaldea-card p-2.5 flex items-center gap-2.5 border ${
                     total === 0 ? "opacity-50" : ""
                   }`}
                   style={{ borderColor: borderVar }}
@@ -987,18 +1180,18 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                       src={resolveFgoImageUrl(item.icon)}
                       alt={item.name}
                       loading="lazy"
-                      className="w-10 h-10 rounded-lg object-contain shrink-0 bg-black/20 p-0.5"
+                      className="w-11 h-11 rounded-lg object-contain shrink-0 bg-black/20 p-0.5"
                     />
                   )}
                   <div className="min-w-0 flex-1">
                     <div
-                      className="text-[11px] font-medium truncate"
+                      className="text-xs font-medium truncate"
                       style={{ color: "var(--text-primary)" }}
                     >
                       {item.name}
                     </div>
                     <div
-                      className="text-sm font-bold tabular-nums leading-tight mt-0.5"
+                      className="text-base font-bold tabular-nums leading-tight mt-0.5"
                       style={{
                         color:
                           total === 0
@@ -1011,11 +1204,11 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                             : "var(--accent-gold)",
                       }}
                     >
-                      {warehouse.toLocaleString()}
+                      {item.id === 1 ? formatQp(warehouse) : warehouse.toLocaleString()}
                     </div>
                     {presentBox > 0 && (
                       <div
-                        className="text-[10px] font-semibold tabular-nums"
+                        className="text-[11px] font-semibold tabular-nums"
                         style={{ color: "var(--accent-cyan)" }}
                       >
                         礼物箱 +{presentBox.toLocaleString()}
@@ -1031,54 +1224,54 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
 
       {/* TAB 3: Servant Coins & Command Codes */}
       {subTab === "coins_cc" && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Servant Coins */}
-          <section className="rounded-2xl chaldea-panel p-4 space-y-3">
+          <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-[13px] font-semibold" style={{ color: "var(--accent-gold)" }}>
+                <h3 className="text-[15px] font-bold" style={{ color: "var(--accent-gold)" }}>
                   从者硬币库存 ({coinRows.length} 位从者 · 共 {totalCoins.toLocaleString()} 枚)
                 </h3>
               </div>
-              <div className="relative w-44">
-                <Search className="w-3.5 h-3.5 absolute left-2.5 top-2" style={{ color: "var(--text-muted)" }} />
+              <div className="relative w-52">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--text-muted)" }} />
                 <input
                   type="text"
                   value={coinSearch}
                   onChange={(e) => setCoinSearch(e.target.value)}
                   placeholder="搜从者名..."
-                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1 text-xs"
+                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1.5 text-xs"
                 />
               </div>
             </div>
 
-            <div className="max-h-[520px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
+            <div className="max-h-[540px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
               {coinRows.slice(0, coinLimit).map(({ sid, num, svt }) => (
                 <div
                   key={sid}
-                  className="rounded-lg border px-2 py-1.5 flex items-center justify-between gap-2 text-xs"
+                  className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm"
                   style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     {svt?.master.face && (
                       <img
                         src={resolveFgoImageUrl(svt.master.face)}
                         alt={svt.master.name}
                         loading="lazy"
-                        className="w-8 h-8 rounded object-cover shrink-0"
+                        className="w-9 h-9 rounded-lg object-cover shrink-0"
                       />
                     )}
                     <div className="min-w-0">
-                      <div className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
+                      <div className="font-semibold truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
                         {svt?.master.name ?? `#${sid}`}
                       </div>
-                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                         ★{svt?.master.rarity ?? "?"}
                       </div>
                     </div>
                   </div>
                   <span
-                    className="font-bold tabular-nums shrink-0"
+                    className="font-bold tabular-nums shrink-0 text-sm"
                     style={{ color: num >= 120 ? "var(--accent-gold)" : "var(--text-primary)" }}
                   >
                     {num.toLocaleString()} 枚
@@ -1096,21 +1289,21 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           </section>
 
           {/* Command Codes */}
-          <section className="rounded-2xl chaldea-panel p-4 space-y-3">
+          <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-[13px] font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                <h3 className="text-[15px] font-bold" style={{ color: "var(--accent-cyan)" }}>
                   指令纹章统计 ({ccStats.totalOwnedKinds}/{commandCodes.length} 种 · 共 {ccStats.totalCopies} 枚)
                 </h3>
               </div>
-              <div className="relative w-44">
-                <Search className="w-3.5 h-3.5 absolute left-2.5 top-2" style={{ color: "var(--text-muted)" }} />
+              <div className="relative w-52">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--text-muted)" }} />
                 <input
                   type="text"
                   value={ccSearch}
                   onChange={(e) => setCcSearch(e.target.value)}
                   placeholder="搜纹章名..."
-                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1 text-xs"
+                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1.5 text-xs"
                 />
               </div>
             </div>
@@ -1122,45 +1315,45 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 return (
                   <span
                     key={r}
-                    className="px-2.5 py-1 rounded-lg border"
+                    className="px-3 py-1.5 rounded-lg border"
                     style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
                   >
                     <strong style={{ color: "var(--accent-gold)" }}>★{r}</strong>{" "}
-                    {b.ownedKinds}/{b.masterTotal} 种 ({b.totalCopies}枚)
+                    {b.ownedKinds}/{b.masterTotal} 种（{b.totalCopies} 枚）
                   </span>
                 );
               })}
             </div>
 
-            <div className="max-h-[470px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
+            <div className="max-h-[480px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
               {ccStats.list.slice(0, ccLimit).map(({ cc, count }) => (
                 <div
                   key={cc.id}
-                  className={`rounded-lg border px-2 py-1.5 flex items-center justify-between gap-2 text-xs ${
+                  className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm ${
                     count === 0 ? "opacity-45" : ""
                   }`}
                   style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     {cc.face && (
                       <img
                         src={resolveFgoImageUrl(cc.face)}
                         alt={cc.name}
                         loading="lazy"
-                        className="w-8 h-8 rounded object-cover shrink-0"
+                        className="w-9 h-9 rounded-lg object-cover shrink-0"
                       />
                     )}
                     <div className="min-w-0">
-                      <div className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
+                      <div className="font-semibold truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
                         {cc.name}
                       </div>
-                      <div className="text-[10px]" style={{ color: "var(--accent-gold)" }}>
+                      <div className="text-[11px]" style={{ color: "var(--accent-gold)" }}>
                         {"★".repeat(cc.rarity)}
                       </div>
                     </div>
                   </div>
                   <span
-                    className="font-bold tabular-nums shrink-0"
+                    className="font-bold tabular-nums shrink-0 text-sm"
                     style={{ color: count > 0 ? "var(--accent-cyan)" : "var(--text-muted)" }}
                   >
                     {count > 0 ? `×${count}` : "未持有"}

@@ -29,6 +29,7 @@ import {
   ServerProgressMode,
 } from "../types";
 import {
+  CLASS_CN_FULL_MAP,
   CLASS_CN_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
@@ -781,9 +782,15 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
               <FgoClassIcon
                 classNameName={cls}
                 size="w-3.5 h-3.5"
-                alt={CLASS_CN_MAP[cls]}
+                alt={CLASS_CN_FULL_MAP[cls]}
               />
-              <span>{cls === "beast" ? "兽" : CLASS_CN_MAP[cls]}</span>
+              <span>
+                {wide
+                  ? CLASS_CN_FULL_MAP[cls] ?? cls
+                  : cls === "beast"
+                  ? "兽"
+                  : CLASS_CN_MAP[cls]}
+              </span>
             </button>
           );
         })}
@@ -997,7 +1004,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
                 gridScrollTopRef.current = top;
                 onSaveScrollTop?.(top);
               }}
-              className="flex-1 overflow-y-auto p-3.5"
+              className="flex-1 overflow-y-auto stable-scroll p-3.5"
             >
               {filteredAndSortedList.length === 0 ? (
                 <div
@@ -1047,7 +1054,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
                           }
                         }}
                         title={`No.${s.master.collectionNo} ${s.master.name} (★${s.master.rarity}) · 点击看详情，按住可拖入上方配队栏`}
-                        className={`perf-card group rounded-xl chaldea-card p-1.5 flex flex-col gap-1.5 cursor-pointer select-none transition-all hover:border-[var(--accent-gold-border)] ${
+                        className={`perf-card group rounded-xl chaldea-card p-1.5 flex flex-col gap-1.5 cursor-pointer select-none transition-[border-color,background-color,opacity] duration-150 hover:border-[var(--accent-gold-border)] ${
                           isUnowned ? "opacity-60 hover:opacity-95" : ""
                         }`}
                         style={{
