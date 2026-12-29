@@ -8,10 +8,97 @@ use tauri::{AppHandle, Emitter};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const MANAGED_SUBDIR_NAME: &str = "fgo_img_cache";
+const MANIFEST_FILE_NAME: &str = ".fgo_cache_manifest.txt";
+const KNOWN_CACHE_TOP_DIRS: &[&str] = &[
+    "Faces",
+    "CharaGraph",
+    "Items",
+    "Equip",
+    "CommandCodes",
+    "Servants",
+    "CharaFigure",
+    "CharaIcon",
+    "ClassIcons",
+    "MasterFigure",
+];
+
 fn is_valid_non_empty_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
+}
+
+fn normalize_rel_key(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn load_manifest(dir: &Path) -> HashSet<String> {
+    let path = dir.join(MANIFEST_FILE_NAME);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    text.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
+fn append_manifest_entry(dir: &Path, rel_path: &str) {
+    use std::io::Write;
+    let clean = rel_path.replace('\\', "/");
+    let path = dir.join(MANIFEST_FILE_NAME);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{}", clean);
+    }
+}
+
+fn save_manifest(dir: &Path, entries: &HashSet<String>) {
+    let path = dir.join(MANIFEST_FILE_NAME);
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let mut sorted: Vec<&str> = entries.iter().map(|s| s.as_str()).collect();
+    sorted.sort_unstable();
+    let content = sorted.join("\n") + "\n";
+    let _ = std::fs::write(&path, content);
+}
+
+fn is_known_atlas_cache_rel(rel_key: &str) -> bool {
+    let mut parts = rel_key.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_none() {
+        return false;
+    }
+    if !KNOWN_CACHE_TOP_DIRS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(first))
+    {
+        return false;
+    }
+    let low = rel_key.to_lowercase();
+    low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+}
+
+fn is_managed_cache_rel(rel_key: &str, manifest: &HashSet<String>) -> bool {
+    if rel_key == MANIFEST_FILE_NAME {
+        return false;
+    }
+    if rel_key.contains(".tmp.") || rel_key.ends_with(".migrate.tmp") {
+        return false;
+    }
+    manifest.contains(rel_key) || is_known_atlas_cache_rel(rel_key)
 }
 
 const ATLAS_JP_STATIC: &str = "https://static.atlasacademy.io/JP";
@@ -106,21 +193,72 @@ fn guess_content_type(rel_path: &str) -> &'static str {
     }
 }
 
-fn walk_dir_stats(dir: &Path, files: &mut u64, bytes: &mut u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn walk_managed_dir_stats(
+    root: &Path,
+    cur: &Path,
+    manifest: &HashSet<String>,
+    files: &mut u64,
+    bytes: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk_dir_stats(&p, files, bytes);
+            walk_managed_dir_stats(root, &p, manifest, files, bytes);
         } else if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
-                *files += 1;
-                *bytes += meta.len();
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let key = normalize_rel_key(rel);
+                    if is_managed_cache_rel(&key, manifest) {
+                        *files += 1;
+                        *bytes += meta.len();
+                    }
+                }
             }
         }
     }
+}
+
+fn dir_has_unmanaged_entries(root: &Path, cur: &Path, manifest: &HashSet<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(cur) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let first = normalize_rel_key(rel);
+                if cur == root
+                    && !KNOWN_CACHE_TOP_DIRS
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&first))
+                {
+                    return true;
+                }
+            }
+            if dir_has_unmanaged_entries(root, &p, manifest) {
+                return true;
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let key = normalize_rel_key(rel);
+                    if key == MANIFEST_FILE_NAME
+                        || key.contains(".tmp.")
+                        || key.ends_with(".migrate.tmp")
+                    {
+                        continue;
+                    }
+                    if !is_managed_cache_rel(&key, manifest) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn normalize_path_cmp(p: &Path) -> String {
@@ -156,19 +294,24 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     nb.starts_with(&pa) || na.starts_with(&pb)
 }
 
-fn collect_relative_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+fn collect_managed_relative_files(
+    root: &Path,
+    cur: &Path,
+    manifest: &HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_relative_files(root, &p, out);
+            collect_managed_relative_files(root, &p, manifest, out);
         } else if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 if let Ok(rel) = p.strip_prefix(root) {
-                    let s = rel.to_string_lossy();
-                    if !s.contains(".tmp.") && !s.ends_with(".migrate.tmp") {
+                    let key = normalize_rel_key(rel);
+                    if is_managed_cache_rel(&key, manifest) {
                         out.push(rel.to_path_buf());
                     }
                 }
@@ -177,14 +320,24 @@ fn collect_relative_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn remove_empty_subdirs(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn remove_empty_managed_subdirs(root: &Path, cur: &Path) {
+    let Ok(entries) = std::fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            remove_empty_subdirs(&p);
+            if cur == root {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !KNOWN_CACHE_TOP_DIRS
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&name_str))
+                {
+                    continue;
+                }
+            }
+            remove_empty_managed_subdirs(root, &p);
             let _ = std::fs::remove_dir(&p);
         }
     }
@@ -234,9 +387,10 @@ impl ImageCacheManager {
 
     pub fn stats(&self) -> ImageCacheStats {
         let dir = self.current_dir();
+        let manifest = load_manifest(&dir);
         let mut files = 0u64;
         let mut bytes = 0u64;
-        walk_dir_stats(&dir, &mut files, &mut bytes);
+        walk_managed_dir_stats(&dir, &dir, &manifest, &mut files, &mut bytes);
         let is_default_dir = normalize_path_cmp(&dir) == normalize_path_cmp(&self.default_dir);
         ImageCacheStats {
             cached_files: files,
@@ -254,6 +408,8 @@ impl ImageCacheManager {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
+    /// Safely clear ONLY app-managed cached images inside the cache directory (R01).
+    /// Never recursively deletes unrelated user files in custom directories.
     pub fn clear_cache(&self) -> Result<()> {
         if self.migrating.load(Ordering::SeqCst) {
             return Err(anyhow::anyhow!("正在迁移图片缓存目录，请稍后再清空"));
@@ -261,16 +417,43 @@ impl ImageCacheManager {
         self.cancel_download();
         let dir = self.current_dir();
         if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
+            let manifest = load_manifest(&dir);
+            let mut managed_files = Vec::new();
+            collect_managed_relative_files(&dir, &dir, &manifest, &mut managed_files);
+            for rel in managed_files {
+                let _ = std::fs::remove_file(dir.join(rel));
+            }
+            let _ = std::fs::remove_file(dir.join(MANIFEST_FILE_NAME));
+            remove_empty_managed_subdirs(&dir, &dir);
+        } else {
+            std::fs::create_dir_all(&dir)?;
         }
-        std::fs::create_dir_all(&dir)?;
         Ok(())
     }
 
-    /// Safely migrate image cache directory to `target_dir` (same-volume atomic rename or cross-volume copy+verify+cleanup).
+    /// Resolve a user-picked target directory into an isolated app-managed cache directory (R01).
+    /// Keeps `default_dir` and already-dedicated `fgo_img_cache` paths as-is; otherwise places cache
+    /// inside `<chosen>/fgo_img_cache` so unrelated user files in `<chosen>` can never be mixed or deleted.
+    fn resolve_managed_target(&self, chosen: PathBuf) -> PathBuf {
+        if normalize_path_cmp(&chosen) == normalize_path_cmp(&self.default_dir) {
+            return chosen;
+        }
+        let already_dedicated = chosen
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(MANAGED_SUBDIR_NAME))
+            .unwrap_or(false);
+        if already_dedicated {
+            return chosen;
+        }
+        chosen.join(MANAGED_SUBDIR_NAME)
+    }
+
+    /// Safely migrate image cache directory to `chosen_dir` (same-volume atomic rename or cross-volume copy+verify+cleanup).
+    /// Strictly isolates custom dirs into a dedicated `fgo_img_cache` subdir and ONLY moves app-managed cache files (R01).
     pub fn migrate_cache_dir(
         &self,
-        target_dir: PathBuf,
+        chosen_dir: PathBuf,
         app: Option<&AppHandle>,
     ) -> Result<ImageCacheStats> {
         if self.progress.lock().unwrap().running {
@@ -293,6 +476,16 @@ impl ImageCacheManager {
         let _guard = MigrateGuard(Arc::clone(&self.migrating));
 
         let old_dir = self.current_dir();
+        if normalize_path_cmp(&old_dir) == normalize_path_cmp(&chosen_dir) {
+            return Ok(self.stats());
+        }
+        if paths_overlap(&old_dir, &chosen_dir) {
+            return Err(anyhow::anyhow!(
+                "目标目录不能是当前缓存目录的子目录或父目录，请另选独立文件夹"
+            ));
+        }
+
+        let target_dir = self.resolve_managed_target(chosen_dir);
         if normalize_path_cmp(&old_dir) == normalize_path_cmp(&target_dir) {
             return Ok(self.stats());
         }
@@ -310,9 +503,10 @@ impl ImageCacheManager {
             .map_err(|e| anyhow::anyhow!("目标目录无写入权限 {}: {}", target_dir.display(), e))?;
         let _ = std::fs::remove_file(&probe);
 
+        let old_manifest = load_manifest(&old_dir);
         let mut rel_files = Vec::new();
         if old_dir.exists() {
-            collect_relative_files(&old_dir, &old_dir, &mut rel_files);
+            collect_managed_relative_files(&old_dir, &old_dir, &old_manifest, &mut rel_files);
         }
         let total = rel_files.len() as u64;
         let new_dir_str = target_dir.to_string_lossy().to_string();
@@ -331,12 +525,14 @@ impl ImageCacheManager {
             );
         }
 
-        // Fast path: if target is completely empty and on the same volume, try atomic directory rename
+        // Fast path: ONLY allow directory rename when old_dir has ZERO unmanaged user files AND target_dir is empty!
+        let old_has_unmanaged =
+            old_dir.exists() && dir_has_unmanaged_entries(&old_dir, &old_dir, &old_manifest);
         let target_is_empty = std::fs::read_dir(&target_dir)
             .map(|mut it| it.next().is_none())
             .unwrap_or(false);
         let mut fast_moved = false;
-        if total > 0 && target_is_empty {
+        if total > 0 && target_is_empty && !old_has_unmanaged {
             if std::fs::remove_dir(&target_dir).is_ok() {
                 if std::fs::rename(&old_dir, &target_dir).is_ok() {
                     fast_moved = true;
@@ -348,6 +544,7 @@ impl ImageCacheManager {
         }
 
         if !fast_moved && total > 0 {
+            let mut target_manifest = load_manifest(&target_dir);
             let mut copied_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(rel_files.len());
             for (i, rel) in rel_files.iter().enumerate() {
                 let src = old_dir.join(rel);
@@ -381,6 +578,7 @@ impl ImageCacheManager {
                     }
                     std::fs::rename(&tmp_dst, &dst)?;
                 }
+                target_manifest.insert(normalize_rel_key(rel));
                 copied_pairs.push((src, dst));
 
                 let done = (i as u64) + 1;
@@ -400,22 +598,30 @@ impl ImageCacheManager {
                     }
                 }
             }
+            save_manifest(&target_dir, &target_manifest);
 
-            // Switch active directory FIRST before deleting old files
+            // Switch active directory FIRST before deleting old managed files
             *self.cache_dir.write().unwrap() = target_dir.clone();
 
-            // Safely delete verified migrated files from old directory
+            // Safely delete ONLY verified migrated managed files from old directory
             for (src, _) in copied_pairs {
                 let _ = std::fs::remove_file(&src);
             }
-            remove_empty_subdirs(&old_dir);
-            if std::fs::read_dir(&old_dir)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false)
+            let _ = std::fs::remove_file(old_dir.join(MANIFEST_FILE_NAME));
+            remove_empty_managed_subdirs(&old_dir, &old_dir);
+            if !old_has_unmanaged
+                && std::fs::read_dir(&old_dir)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
             {
                 let _ = std::fs::remove_dir(&old_dir);
             }
         } else {
+            let mut target_manifest = load_manifest(&target_dir);
+            for rel in &rel_files {
+                target_manifest.insert(normalize_rel_key(rel));
+            }
+            save_manifest(&target_dir, &target_manifest);
             *self.cache_dir.write().unwrap() = target_dir.clone();
         }
 
@@ -477,6 +683,7 @@ impl ImageCacheManager {
         if !meta.is_file() || meta.len() == 0 {
             return Err(anyhow::anyhow!("Persisted file verification failed: {}", rel_path));
         }
+        append_manifest_entry(&self.current_dir(), rel_path);
         Ok(())
     }
 
@@ -712,11 +919,15 @@ mod tests {
         let nested = mgr.current_dir().join("sub");
         assert!(mgr.migrate_cache_dir(nested, None).is_err());
 
-        // Migrate to custom_dir
+        // Migrate to custom_dir -> isolated inside custom_dir/fgo_img_cache (R01)
         let st = mgr.migrate_cache_dir(custom_dir.clone(), None).unwrap();
         assert_eq!(st.cached_files, 1);
         assert!(!st.is_default_dir);
-        assert_eq!(std::fs::read(custom_dir.join("Faces/100100.png")).unwrap(), b"IMG_BYTES_123");
+        let managed_custom = custom_dir.join(MANAGED_SUBDIR_NAME);
+        assert_eq!(
+            std::fs::read(managed_custom.join("Faces/100100.png")).unwrap(),
+            b"IMG_BYTES_123"
+        );
         assert!(!sample.exists());
 
         // Migrate back to default_dir
@@ -725,6 +936,71 @@ mod tests {
         assert_eq!(st2.cached_files, 1);
         assert!(st2.is_default_dir);
         assert_eq!(std::fs::read(default_dir.join("Faces/100100.png")).unwrap(), b"IMG_BYTES_123");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_r01_unrelated_files_preserved_across_clear_migrate_and_reset() {
+        let root = std::env::temp_dir().join(format!("fgo_img_r01_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_dir = root.join("app");
+        let user_dir = root.join("user_docs");
+        let next_dir = root.join("next_location");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        // Pre-populate unrelated user files in user_dir
+        let demo_file = user_dir.join("demo.txt");
+        let nested_doc = user_dir.join("MyNotes").join("keep.md");
+        std::fs::write(&demo_file, b"DO NOT DELETE").unwrap();
+        std::fs::create_dir_all(nested_doc.parent().unwrap()).unwrap();
+        std::fs::write(&nested_doc, b"KEEP ME").unwrap();
+
+        // Scenario A: Selecting user_dir for migration creates isolated subdir and leaves demo.txt untouched
+        let mgr = ImageCacheManager::new(&app_dir);
+        let img = mgr.local_path("Faces/100100.png");
+        std::fs::create_dir_all(img.parent().unwrap()).unwrap();
+        std::fs::write(&img, b"PNG_DATA").unwrap();
+        mgr.migrate_cache_dir(user_dir.clone(), None).unwrap();
+        mgr.clear_cache().unwrap();
+        assert_eq!(std::fs::read(&demo_file).unwrap(), b"DO NOT DELETE");
+        assert_eq!(std::fs::read(&nested_doc).unwrap(), b"KEEP ME");
+
+        // Scenario B: Legacy mixed custom directory (user_dir directly configured in v0.8.2/v0.8.3)
+        let legacy_mgr = ImageCacheManager::with_custom_dir(&app_dir, Some(user_dir.to_str().unwrap()));
+        let legacy_img = legacy_mgr.local_path("Faces/200100.png");
+        std::fs::create_dir_all(legacy_img.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_img, b"LEGACY_PNG").unwrap();
+
+        // Stats must only count managed cache files, not demo.txt / keep.md
+        assert_eq!(legacy_mgr.stats().cached_files, 1);
+
+        // Migrating away from legacy mixed dir must move ONLY cache image, leaving user files untouched
+        legacy_mgr.migrate_cache_dir(next_dir.clone(), None).unwrap();
+        assert!(!legacy_img.exists());
+        assert_eq!(std::fs::read(&demo_file).unwrap(), b"DO NOT DELETE");
+        assert_eq!(std::fs::read(&nested_doc).unwrap(), b"KEEP ME");
+        assert!(!next_dir.join(MANAGED_SUBDIR_NAME).join("demo.txt").exists());
+        assert_eq!(
+            std::fs::read(next_dir.join(MANAGED_SUBDIR_NAME).join("Faces/200100.png")).unwrap(),
+            b"LEGACY_PNG"
+        );
+
+        // Clearing legacy mixed dir directly must also preserve demo.txt / keep.md
+        let legacy_mgr2 = ImageCacheManager::with_custom_dir(&app_dir, Some(user_dir.to_str().unwrap()));
+        let legacy_img2 = legacy_mgr2.local_path("Items/18.png");
+        std::fs::create_dir_all(legacy_img2.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_img2, b"RARE_PRISM").unwrap();
+        legacy_mgr2.clear_cache().unwrap();
+        assert!(!legacy_img2.exists());
+        assert_eq!(std::fs::read(&demo_file).unwrap(), b"DO NOT DELETE");
+        assert_eq!(std::fs::read(&nested_doc).unwrap(), b"KEEP ME");
+
+        // Resetting back to default dir keeps user files untouched
+        legacy_mgr.migrate_cache_dir(legacy_mgr.default_dir(), None).unwrap();
+        assert_eq!(std::fs::read(&demo_file).unwrap(), b"DO NOT DELETE");
+        assert_eq!(std::fs::read(&nested_doc).unwrap(), b"KEEP ME");
 
         let _ = std::fs::remove_dir_all(&root);
     }

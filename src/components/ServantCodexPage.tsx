@@ -814,11 +814,11 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
   // =========================================================================
   if (viewMode === "grid") {
     return (
-      <div className="h-[calc(100vh-var(--app-header-h,54px))] flex flex-col overflow-hidden anim-page-enter">
+      <div className="flex-1 min-h-0 flex flex-col overflow-clip anim-page-enter">
         {teamDrawerSlot}
 
         {gridDetailSvtId !== null && activeServant ? (
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 min-h-0 overflow-clip">
             <ServantDetailPanel
               key={`${masterRevision}:${activeServant.master.id}`}
               servant={activeServant}
@@ -868,7 +868,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
             />
           </div>
         ) : (
-          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col overflow-clip">
             {/* Top Toolbar */}
             <div
               className="px-4 py-2.5 border-b chaldea-divider flex flex-wrap items-center gap-2.5 shrink-0"
@@ -1004,7 +1004,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
                 gridScrollTopRef.current = top;
                 onSaveScrollTop?.(top);
               }}
-              className="flex-1 overflow-y-auto stable-scroll p-3.5"
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll p-3.5"
             >
               {filteredAndSortedList.length === 0 ? (
                 <div
@@ -1238,11 +1238,11 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
   // SPLIT DETAIL MODE (Collapsible Left List + Right ServantDetailPanel)
   // =========================================================================
   return (
-    <div className="h-[calc(100vh-var(--app-header-h,54px))] flex overflow-hidden anim-page-enter">
+    <div className="flex-1 min-h-0 flex overflow-clip anim-page-enter">
       {/* Left Collapsible Master List Column (widened to 340px / 21.25rem) */}
       {sidebarOpen && (
         <aside
-          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
+          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
           style={{ background: "var(--bg-panel)" }}
         >
           <div className="p-3 border-b chaldea-divider space-y-2 shrink-0">
@@ -1394,7 +1394,7 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
               splitScrollTopRef.current = top;
               onSaveScrollTop?.(top);
             }}
-            className="flex-1 overflow-y-auto p-2 space-y-1.5"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 space-y-1.5"
           >
             {filteredAndSortedList.length === 0 ? (
               <div
@@ -1582,9 +1582,9 @@ export const ServantCodexPage: React.FC<ServantCodexPageProps> = ({
       )}
 
       {/* Right Full Detail Pane (TeamDrawer pinned on top, matching Servant Bond & CE Codex pages) */}
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-clip">
         {teamDrawerSlot}
-        <div className="flex-1 min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-clip">
           {activeServant ? (
             <ServantDetailPanel
               key={`${masterRevision}:${activeServant.master.id}`}

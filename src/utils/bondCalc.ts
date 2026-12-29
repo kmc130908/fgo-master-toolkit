@@ -112,6 +112,130 @@ export function normalizeServantId(svtId: number | null | undefined): number | n
 }
 
 /**
+ * Hydrate saved custom-team slots cleanly:
+ * - Preserves valid `costOverride` (e.g. Mash Paladin 16 Cost) (R08)
+ * - Always resets temporary `simulateDreamfire` preview flag (R09)
+ */
+export function hydrateCustomTeamSlots(
+  rawSlots: CustomTeamSlot[]
+): CustomTeamSlot[] {
+  return rawSlots.map((s, idx) => ({
+    position: s.position ?? idx,
+    svtId: normalizeServantId(s.svtId ?? null),
+    ceId: s.ceId ?? null,
+    ceMlb: s.ceMlb,
+    secondCeId: s.secondCeId ?? null,
+    secondCeMlb: s.secondCeMlb,
+    isGrand: Boolean(s.isGrand),
+    grandBondCeMode: s.grandBondCeMode ?? "none",
+    isSupport: Boolean(s.isSupport),
+    personalBonus: s.personalBonus ?? 0,
+    auraBonus: s.auraBonus ?? 0,
+    costOverride:
+      typeof s.costOverride === "number" &&
+      Number.isFinite(s.costOverride) &&
+      s.costOverride >= 0
+        ? s.costOverride
+        : undefined,
+    simulateDreamfire: undefined,
+  }));
+}
+
+/**
+ * Toggle a servant into/out of team slots via quick-add button (R09).
+ * Always clears `simulateDreamfire` whenever a slot's servant is removed or replaced.
+ */
+export function toggleServantInTeamSlots(
+  prev: CustomTeamSlot[],
+  svtId: number,
+  mashPaladinMode: boolean
+): CustomTeamSlot[] {
+  const normId = normalizeServantId(svtId);
+  if (!normId) return prev;
+  const ownIdx = prev.findIndex(
+    (s) => !s.isSupport && normalizeServantId(s.svtId) === normId
+  );
+  if (ownIdx >= 0) {
+    return prev.map((s, i) =>
+      i === ownIdx
+        ? {
+            ...s,
+            svtId: null,
+            costOverride: undefined,
+            simulateDreamfire: undefined,
+            personalBonus: 0,
+            auraBonus: 0,
+            grandBondCeMode: "none",
+          }
+        : s
+    );
+  }
+  const emptyOwnIdx = prev.findIndex(
+    (s) => !s.isSupport && s.svtId === null
+  );
+  if (emptyOwnIdx >= 0) {
+    return prev.map((s, i) =>
+      i === emptyOwnIdx
+        ? {
+            ...s,
+            svtId: normId,
+            costOverride:
+              normId === 800100 && mashPaladinMode ? 16 : undefined,
+            simulateDreamfire: undefined,
+            personalBonus: 0,
+            auraBonus: 0,
+            grandBondCeMode: "none",
+          }
+        : s
+    );
+  }
+  // All own slots full: toggle support slot if empty or already holding this servant
+  const supIdx = prev.findIndex((s) => s.isSupport);
+  if (supIdx >= 0) {
+    if (normalizeServantId(prev[supIdx].svtId) === normId) {
+      return prev.map((s, i) =>
+        i === supIdx
+          ? {
+              ...s,
+              svtId: null,
+              costOverride: undefined,
+              simulateDreamfire: undefined,
+            }
+          : s
+      );
+    }
+    if (prev[supIdx].svtId === null) {
+      return prev.map((s, i) =>
+        i === supIdx
+          ? {
+              ...s,
+              svtId: normId,
+              costOverride: undefined,
+              simulateDreamfire: undefined,
+            }
+          : s
+      );
+    }
+  }
+  return prev;
+}
+
+/**
+ * Count distinct owned servants from an account independently of UI filter state (R10).
+ */
+export function countOwnedUniqueServants(
+  account: ParsedAccount | null
+): number {
+  if (!account) return 0;
+  const set = new Set<number>();
+  for (const s of account.ownedServants) {
+    const nid = normalizeServantId(s.svtId);
+    if (nid) set.add(nid);
+  }
+  return set.size;
+}
+
+/**
  * Drop a servant from the pool onto any team slot (own or support).
  * - Own slot: places svtId into target slot; if svtId already exists in another own slot,
  *   clears that other own slot's svtId so own slots never have duplicate servants.

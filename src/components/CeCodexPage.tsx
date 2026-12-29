@@ -675,11 +675,11 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     : "";
 
   return (
-    <div className="h-[calc(100vh-var(--app-header-h,54px))] flex overflow-hidden anim-page-enter">
+    <div className="flex-1 min-h-0 flex overflow-clip anim-page-enter">
       {/* Left Collapsible CE Codex Sidebar (widened to 340px / 21.25rem) */}
       {sidebarOpen && (
         <aside
-          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
+          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
           style={{ background: "var(--bg-panel)" }}
         >
           {/* Sidebar Header + Search */}
@@ -753,7 +753,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
           </div>
 
           {/* Sidebar Scroll Body */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-3.5">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 space-y-3.5">
             {/* Sub-View Mode Switcher (Unifies CE Filter + CE Inventory!) */}
             <div className="space-y-1.5">
               <div
@@ -1443,7 +1443,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
       )}
 
       {/* Right Main Workspace */}
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-clip">
         {teamDrawerSlot}
 
         {/* Toolbar */}
@@ -1929,7 +1929,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
         <div
           ref={scrollRef}
           onScroll={(e) => onSaveScrollTop?.(e.currentTarget.scrollTop)}
-          className="flex-1 overflow-y-auto stable-scroll p-3.5"
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll p-3.5"
         >
           {mode !== "filter" ? (
             <CeInventoryPage

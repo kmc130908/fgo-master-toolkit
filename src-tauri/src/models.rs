@@ -17,6 +17,8 @@ pub struct MasterUserInfo {
     pub cost_max: u32,
     pub friend_code: String,
     #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
     pub qp: u64,
     #[serde(default)]
     pub stone: u32,
@@ -111,7 +113,30 @@ pub struct IdCountLocations {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BagItemInstance {
+    pub svt_id: u32,
+    pub kind: String, // "ce" | "exp" | "fou"
+    pub in_storage: bool,
+    pub lv: u32,
+    pub limit_count: u32,
+    pub atk: u32,
+    pub hp: u32,
+    pub is_lock: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentBoxEntry {
+    pub gift_type: u32,
+    pub object_id: u32,
+    pub num: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParsedAccount {
+    #[serde(default)]
+    pub account_key: String,
     pub user_info: MasterUserInfo,
     pub owned_servants: Vec<OwnedServant>,
     pub bond_records: HashMap<u32, BondRecord>,
@@ -135,6 +160,10 @@ pub struct ParsedAccount {
     pub servant_coins: HashMap<u32, u32>,
     #[serde(default)]
     pub command_codes: HashMap<u32, u32>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bag_instances: HashMap<String, BagItemInstance>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub present_box_entries: HashMap<String, PresentBoxEntry>,
     #[serde(default)]
     pub has_full_inventory: bool,
     pub imported_at: String,
@@ -715,14 +744,31 @@ pub struct ImportHistoryItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountSummary {
+    pub account_key: String,
+    pub alias: String,
+    pub master_name: String,
+    pub master_lv: u32,
+    pub friend_code: String,
+    pub servant_count: u32,
+    pub imported_at: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountSnapshotSummary {
     pub id: i64,
+    #[serde(default)]
+    pub account_key: String,
     pub master_name: String,
     pub master_lv: u32,
     pub servant_count: u32,
     pub source_type: String,
     pub source_label: String,
     pub imported_at: String,
+    #[serde(default)]
+    pub has_raw_packet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

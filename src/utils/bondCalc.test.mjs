@@ -6,6 +6,7 @@ import {
   applyServantDropToSlots,
   collapseCommemorativeCes,
   computeMaxSingleStageCeCount,
+  countOwnedUniqueServants,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
@@ -14,6 +15,7 @@ import {
   formatCeDetailText,
   getClassFullLabel,
   getGrandQuestClasses,
+  hydrateCustomTeamSlots,
   isNearHarvest,
   matchesNpCardAndType,
   matchesNpFilters,
@@ -21,6 +23,7 @@ import {
   projectServantForProgressMode,
   reconcileOwnSlotsAfterSupportChange,
   swapTeamServantsOnly,
+  toggleServantInTeamSlots,
 } from "./bondCalc.ts";
 import { matchesCeSearch, matchesServantSearch } from "./fgoAliases.ts";
 import { calcNpDamage } from "./damageCalc.ts";
@@ -1660,4 +1663,66 @@ test("v0.8.2 I19: Temporary Dreamfire preview unlocks bond calculation for cappe
   assert.equal(swapped[0].simulateDreamfire, undefined);
   assert.equal(swapped[1].svtId, 100100);
   assert.equal(swapped[1].simulateDreamfire, true);
+});
+
+test("v0.8.4 R08/R09/R10: custom team preserves costOverride, quick toggle clears simulateDreamfire, and owned count ignores filters", () => {
+  const mash = mkSvt(800100, 0);
+  const cappedA = {
+    ...mkSvt(100100, 16, "capped", 0, 30),
+    bondRank: 10,
+    bondCap: 10,
+  };
+  const cappedB = {
+    ...mkSvt(200100, 16, "capped", 0, 30),
+    bondRank: 11,
+    bondCap: 11,
+  };
+  const svtMap = new Map([
+    [800100, mash],
+    [100100, cappedA],
+    [200100, cappedB],
+  ]);
+
+  // R08: Loading a saved custom team preserves Mash Paladin costOverride (16) and resets simulateDreamfire
+  const savedSlots = [
+    mkSlot(0, { svtId: 800100, costOverride: 16 }),
+    mkSlot(1, { svtId: 100100, simulateDreamfire: true }),
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  const hydrated = hydrateCustomTeamSlots(savedSlots);
+  assert.equal(hydrated[0].costOverride, 16);
+  assert.equal(hydrated[1].simulateDreamfire, undefined);
+  assert.equal(evaluateTeamBond(hydrated, 1000, 0, svtMap, ceMap, null).costUsed, 32);
+
+  // R09: Removing cappedA via quick toggle clears simulateDreamfire so adding cappedB does NOT inherit it
+  const withDreamfire = [
+    mkSlot(0, { svtId: 100100, simulateDreamfire: true }),
+    mkSlot(1),
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  const afterRemove = toggleServantInTeamSlots(withDreamfire, 100100, false);
+  assert.equal(afterRemove[0].svtId, null);
+  assert.equal(afterRemove[0].simulateDreamfire, undefined);
+  const afterAddB = toggleServantInTeamSlots(afterRemove, 200100, false);
+  assert.equal(afterAddB[0].svtId, 200100);
+  assert.equal(afterAddB[0].simulateDreamfire, undefined);
+
+  // R10: countOwnedUniqueServants deduplicates multiple copies and migrates legacy form IDs
+  const mockAccount = {
+    ownedServants: [
+      { svtId: 100100 },
+      { svtId: 100100 }, // duplicate copy
+      { svtId: 600700 },
+      { svtId: 600710 }, // legacy Hyde -> Jekyll 600700
+      { svtId: 800100 },
+    ],
+  };
+  assert.equal(countOwnedUniqueServants(mockAccount), 3);
+  assert.equal(countOwnedUniqueServants(null), 0);
 });

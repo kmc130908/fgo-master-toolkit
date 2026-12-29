@@ -27,6 +27,7 @@ import {
   EyeOff,
 } from "lucide-react";
 import {
+  AccountSummary,
   AppSettings,
   AppTheme,
   BuffSource,
@@ -48,6 +49,7 @@ import {
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
   computeMaxSingleStageCeCount,
+  countOwnedUniqueServants,
   enrichServants,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
@@ -56,11 +58,13 @@ import {
   filterServantsForProgressMode,
   getClassFilterKey,
   getGrandQuestClasses,
+  hydrateCustomTeamSlots,
   matchesNpFilters,
   normalizeServantId,
+  toggleServantInTeamSlots,
 } from "./utils/bondCalc";
 import { matchesServantSearch } from "./utils/fgoAliases";
-import { useSmoothScroll } from "./utils/useSmoothScroll";
+import { AccountSwitcher } from "./components/AccountSwitcher";
 import { ImportModal } from "./components/ImportModal";
 import { LightweightButton } from "./components/LightweightButton";
 import {
@@ -90,10 +94,20 @@ import { useUiScale } from "./utils/uiScale";
 type ActivePage = "servants" | "codex" | "equips" | "stats";
 
 const TEAM_DRAFT_STORAGE_KEY = "fgo-team-draft-v1";
+const TEAM_DRAFT_LEGACY_MIGRATED_KEY = "fgo-team-draft-legacy-migrated";
 const SERVER_MODE_STORAGE_KEY = "fgo-server-progress-mode";
 const PROXY_POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
 const HIDDEN_BOND_SVTS_KEY = "fgo-hidden-bond-svts";
+const HIDDEN_SVTS_LEGACY_MIGRATED_KEY = "fgo-hidden-svts-legacy-migrated";
 const BOND_SORT_STORAGE_KEY = "fgo-bond-sort-v1";
+
+function draftStorageKeyFor(accountKey?: string | null): string {
+  return accountKey ? `${TEAM_DRAFT_STORAGE_KEY}::${accountKey}` : TEAM_DRAFT_STORAGE_KEY;
+}
+
+function hiddenSvtsStorageKeyFor(accountKey?: string | null): string {
+  return accountKey ? `${HIDDEN_BOND_SVTS_KEY}::${accountKey}` : HIDDEN_BOND_SVTS_KEY;
+}
 
 type BondSortKey =
   | "cap"
@@ -144,9 +158,22 @@ function loadInitialBondSort(): { key: BondSortKey; dir: SortDir } {
   return { key: "cap", dir: "asc" };
 }
 
-function loadInitialHiddenSvts(): number[] {
+function loadHiddenSvtsForAccount(accountKey?: string | null): number[] {
   try {
-    const raw = localStorage.getItem(HIDDEN_BOND_SVTS_KEY);
+    const scopedKey = hiddenSvtsStorageKeyFor(accountKey);
+    let raw = localStorage.getItem(scopedKey);
+    if (
+      raw === null &&
+      accountKey &&
+      !localStorage.getItem(HIDDEN_SVTS_LEGACY_MIGRATED_KEY)
+    ) {
+      const legacy = localStorage.getItem(HIDDEN_BOND_SVTS_KEY);
+      if (legacy !== null) {
+        localStorage.setItem(scopedKey, legacy);
+        raw = legacy;
+      }
+      localStorage.setItem(HIDDEN_SVTS_LEGACY_MIGRATED_KEY, accountKey);
+    }
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -177,14 +204,27 @@ function emptySlots(): CustomTeamSlot[] {
   }));
 }
 
-function loadInitialTeamDraft(): PersistedTeamDraft {
+function loadTeamDraftForAccount(accountKey?: string | null): PersistedTeamDraft {
   const fallback: PersistedTeamDraft = {
     slots: emptySlots(),
     activityBonus: 0,
     selectedEventId: null,
   };
   try {
-    const raw = localStorage.getItem(TEAM_DRAFT_STORAGE_KEY);
+    const scopedKey = draftStorageKeyFor(accountKey);
+    let raw = localStorage.getItem(scopedKey);
+    if (
+      raw === null &&
+      accountKey &&
+      !localStorage.getItem(TEAM_DRAFT_LEGACY_MIGRATED_KEY)
+    ) {
+      const legacy = localStorage.getItem(TEAM_DRAFT_STORAGE_KEY);
+      if (legacy !== null) {
+        localStorage.setItem(scopedKey, legacy);
+        raw = legacy;
+      }
+      localStorage.setItem(TEAM_DRAFT_LEGACY_MIGRATED_KEY, accountKey);
+    }
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedTeamDraft> | null;
     if (!parsed || typeof parsed !== "object") return fallback;
@@ -298,7 +338,6 @@ function loadInitialTeamDraft(): PersistedTeamDraft {
 }
 
 export default function App() {
-  useSmoothScroll();
   const {
     scale: uiScale,
     cycleScale: cycleUiScale,
@@ -329,8 +368,11 @@ export default function App() {
   const [masterError, setMasterError] = useState<string | null>(null);
 
   const [account, setAccount] = useState<ParsedAccount | null>(null);
+  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [customTeams, setCustomTeams] = useState<CustomTeam[]>([]);
   const [favoriteCeIds, setFavoriteCeIds] = useState<number[]>([]);
+  const activeAccountKeyRef = useRef<string | null>(null);
+  const accountHydratedRef = useRef(false);
 
   const [importOpen, setImportOpen] = useState(false);
   const [resourceModalOpen, setResourceModalOpen] = useState(false);
@@ -362,10 +404,10 @@ export default function App() {
   const servantsListRef = useRef<HTMLDivElement | null>(null);
   const statsScrollRef = useRef<HTMLDivElement | null>(null);
 
-  // Team draft state (auto-restored from localStorage)
+  // Team draft state (auto-restored from localStorage, scoped per active account)
   const initialDraftRef = useRef<PersistedTeamDraft | null>(null);
   if (initialDraftRef.current === null) {
-    initialDraftRef.current = loadInitialTeamDraft();
+    initialDraftRef.current = loadTeamDraftForAccount(null);
   }
   const [teamSlots, setTeamSlots] = useState<CustomTeamSlot[]>(
     () => initialDraftRef.current!.slots
@@ -384,15 +426,19 @@ export default function App() {
     () => initialDraftRef.current!.selectedEventId
   );
 
-  // Auto-persist active team draft to localStorage
+  // Auto-persist active team draft to account-scoped localStorage
   useEffect(() => {
+    if (!accountHydratedRef.current) return;
     try {
       const payload: PersistedTeamDraft = {
         slots: teamSlots,
         activityBonus: teamActivityBonus,
         selectedEventId,
       };
-      localStorage.setItem(TEAM_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(
+        draftStorageKeyFor(activeAccountKeyRef.current),
+        JSON.stringify(payload)
+      );
     } catch {
       // Ignore storage quota or restricted context errors
     }
@@ -463,7 +509,7 @@ export default function App() {
     "card"
   );
   const [hiddenSvtIds, setHiddenSvtIds] = useState<number[]>(() =>
-    loadInitialHiddenSvts()
+    loadHiddenSvtsForAccount(null)
   );
   const [showHiddenPopover, setShowHiddenPopover] = useState(false);
   const [showHiddenInList, setShowHiddenInList] = useState(false);
@@ -535,9 +581,14 @@ export default function App() {
   }, [bondSort]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(HIDDEN_BOND_SVTS_KEY, JSON.stringify(hiddenSvtIds));
-    } catch {}
+    if (accountHydratedRef.current) {
+      try {
+        localStorage.setItem(
+          hiddenSvtsStorageKeyFor(activeAccountKeyRef.current),
+          JSON.stringify(hiddenSvtIds)
+        );
+      } catch {}
+    }
     if (hiddenSvtIds.length === 0) {
       setShowHiddenPopover(false);
       setShowHiddenInList(false);
@@ -624,15 +675,86 @@ export default function App() {
     }
   }, [optionalBuffCats.length, optionalBuffMin]);
 
+  const applyActiveAccountState = (
+    nextAcc: ParsedAccount | null,
+    forceReloadScoped = false
+  ) => {
+    const nextKey = nextAcc?.accountKey || null;
+    const keyChanged = nextKey !== activeAccountKeyRef.current;
+    setAccount(nextAcc);
+    if (keyChanged || forceReloadScoped || !accountHydratedRef.current) {
+      activeAccountKeyRef.current = nextKey;
+      const draft = loadTeamDraftForAccount(nextKey);
+      setTeamSlots(draft.slots);
+      setTeamActivityBonus(draft.activityBonus);
+      setSelectedEventId(draft.selectedEventId);
+      setHiddenSvtIds(loadHiddenSvtsForAccount(nextKey));
+      accountHydratedRef.current = true;
+    }
+  };
+
+  const refreshAccountsAndTeams = async () => {
+    try {
+      const [accList, teams] = await Promise.all([
+        invoke<AccountSummary[]>("list_accounts"),
+        invoke<CustomTeam[]>("list_custom_teams"),
+      ]);
+      setAccounts(accList);
+      setCustomTeams(teams);
+    } catch (e) {
+      console.error("refresh accounts/teams err:", e);
+    }
+  };
+
+  const handleSwitchAccount = async (accountKey: string) => {
+    const switched = await invoke<ParsedAccount>("switch_account", {
+      accountKey,
+    });
+    applyActiveAccountState(switched, true);
+    await refreshAccountsAndTeams();
+    showSyncToast(
+      `已切换账号：${switched.userInfo.name} (Lv.${switched.userInfo.lv})`,
+      3000
+    );
+  };
+
+  const handleRenameAccount = async (accountKey: string, alias: string) => {
+    const updated = await invoke<AccountSummary[]>("rename_account", {
+      accountKey,
+      alias,
+    });
+    setAccounts(updated);
+  };
+
+  const handleDeleteAccount = async (accountKey: string) => {
+    const nextAcc = await invoke<ParsedAccount | null>("delete_account", {
+      accountKey,
+    });
+    try {
+      localStorage.removeItem(draftStorageKeyFor(accountKey));
+      localStorage.removeItem(hiddenSvtsStorageKeyFor(accountKey));
+    } catch {}
+    applyActiveAccountState(nextAcc, true);
+    await refreshAccountsAndTeams();
+    showSyncToast(
+      nextAcc
+        ? `已删除账号，已切换至 ${nextAcc.userInfo.name}`
+        : "已删除账号数据",
+      3000
+    );
+  };
+
   const loadInitial = async () => {
     try {
-      const [acc, teams, favs, settings] = await Promise.all([
+      const [acc, accList, teams, favs, settings] = await Promise.all([
         invoke<ParsedAccount | null>("get_account"),
+        invoke<AccountSummary[]>("list_accounts"),
         invoke<CustomTeam[]>("list_custom_teams"),
         invoke<number[]>("get_favorite_ces"),
         invoke<AppSettings>("get_settings"),
       ]);
-      if (acc) setAccount(acc);
+      applyActiveAccountState(acc, true);
+      setAccounts(accList);
       setCustomTeams(teams);
       setFavoriteCeIds(favs);
       if (settings.theme === "light" || settings.theme === "dark") {
@@ -803,7 +925,12 @@ export default function App() {
   useEffect(() => {
     loadInitial();
     const unlistenAcc = listen<ParsedAccount>("account-updated", (ev) => {
-      setAccount(ev.payload);
+      applyActiveAccountState(ev.payload);
+      refreshAccountsAndTeams();
+    });
+    const unlistenCleared = listen<void>("account-cleared", () => {
+      applyActiveAccountState(null, true);
+      refreshAccountsAndTeams();
     });
     // Only live proxy captures trigger post-capture handling; snapshot rollbacks never do (R05)
     const unlistenProxyCap = listen<ParsedAccount>("proxy-captured", (ev) => {
@@ -832,7 +959,8 @@ export default function App() {
     const unlistenProxyInc = listen<ParsedAccount>(
       "proxy-incremental",
       (ev) => {
-        setAccount(ev.payload);
+        applyActiveAccountState(ev.payload);
+        refreshAccountsAndTeams();
         setProxyErrorBanner(null);
         showSyncToast("实时增量同步：羁绊与资源已更新", 3500);
       }
@@ -858,6 +986,7 @@ export default function App() {
         incrementalToastTimerRef.current = null;
       }
       unlistenAcc.then((fn) => fn());
+      unlistenCleared.then((fn) => fn());
       unlistenProxyCap.then((fn) => fn());
       unlistenProxyInc.then((fn) => fn());
       unlistenProxyErr.then((fn) => fn());
@@ -1119,6 +1248,11 @@ export default function App() {
       .sort((a, b) => b.count - a.count);
   }, [effectiveServants, includeSkillSpecial]);
 
+  const ownedServantCount = useMemo(
+    () => countOwnedUniqueServants(account),
+    [account]
+  );
+
   const bondStats = useMemo(() => {
     let active = 0;
     let capped = 0;
@@ -1132,7 +1266,14 @@ export default function App() {
       else max15++;
     }
     return { active, capped, max15 };
-  }, [enrichedServants, onlyOwned, account, includeStorage]);
+  }, [
+    enrichedServants,
+    onlyOwned,
+    account,
+    includeStorage,
+    showHiddenInList,
+    hiddenSvtIdSet,
+  ]);
 
   // Map own in-team servants to their exact slot bond points so auto overflow checks never contradict TeamDrawer
   const inTeamBondBySvtId = useMemo(() => {
@@ -1471,58 +1612,9 @@ export default function App() {
 
   const handleAddToTeam = (svtId: number) => {
     setTeamDrawerOpen(true);
-    setTeamSlots((prev) => {
-      const ownIdx = prev.findIndex(
-        (s) => !s.isSupport && s.svtId === svtId
-      );
-      if (ownIdx >= 0) {
-        return prev.map((s, i) =>
-          i === ownIdx
-            ? {
-                ...s,
-                svtId: null,
-                costOverride: undefined,
-                personalBonus: 0,
-                auraBonus: 0,
-                grandBondCeMode: "none",
-              }
-            : s
-        );
-      }
-      const emptyOwnIdx = prev.findIndex(
-        (s) => !s.isSupport && s.svtId === null
-      );
-      if (emptyOwnIdx >= 0) {
-        return prev.map((s, i) =>
-          i === emptyOwnIdx
-            ? {
-                ...s,
-                svtId,
-                costOverride:
-                  svtId === 800100 && mashPaladinMode ? 16 : undefined,
-                personalBonus: 0,
-                auraBonus: 0,
-                grandBondCeMode: "none",
-              }
-            : s
-        );
-      }
-      // All own slots full: toggle support slot if empty or already holding this servant
-      const supIdx = prev.findIndex((s) => s.isSupport);
-      if (supIdx >= 0) {
-        if (prev[supIdx].svtId === svtId) {
-          return prev.map((s, i) =>
-            i === supIdx ? { ...s, svtId: null } : s
-          );
-        }
-        if (prev[supIdx].svtId === null) {
-          return prev.map((s, i) =>
-            i === supIdx ? { ...s, svtId } : s
-          );
-        }
-      }
-      return prev;
-    });
+    setTeamSlots((prev) =>
+      toggleServantInTeamSlots(prev, svtId, mashPaladinMode)
+    );
   };
 
   const handleSaveCustomTeam = async (name: string, note: string) => {
@@ -1559,21 +1651,7 @@ export default function App() {
   };
 
   const handleLoadCustomTeam = (t: CustomTeam) => {
-    setTeamSlots(
-      t.slots.map((s, idx) => ({
-        position: s.position ?? idx,
-        svtId: normalizeServantId(s.svtId ?? null),
-        ceId: s.ceId ?? null,
-        ceMlb: s.ceMlb,
-        secondCeId: s.secondCeId ?? null,
-        secondCeMlb: s.secondCeMlb,
-        isGrand: Boolean(s.isGrand),
-        grandBondCeMode: s.grandBondCeMode ?? "none",
-        isSupport: Boolean(s.isSupport),
-        personalBonus: s.personalBonus ?? 0,
-        auraBonus: s.auraBonus ?? 0,
-      }))
-    );
+    setTeamSlots(hydrateCustomTeamSlots(t.slots));
     const qId = t.questId ?? null;
     const qCat = t.questCategory ?? "";
     setTeamBaseBond(t.baseBond);
@@ -1890,13 +1968,13 @@ export default function App() {
 
   return (
     <AppDragProvider>
-      <div className="h-screen overflow-hidden flex flex-col">
+      <div className="h-full w-full overflow-clip flex flex-col">
         {/* GPU-composited FGO atmospheric backdrop */}
         <div className="fgo-backdrop" />
 
         {/* Top Header */}
-        <header className="sticky top-0 z-30 h-[var(--app-header-h)] chaldea-header backdrop-blur-md px-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="relative z-30 shrink-0 h-[var(--app-header-h)] chaldea-header backdrop-blur-md px-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <img
               src="/app-icon.png"
               alt="FGO 御主工具箱"
@@ -1919,7 +1997,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.3</span>
+                  <span>v0.8.4</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -1938,27 +2016,20 @@ export default function App() {
                   )}
                 </button>
               </h1>
-              <div
-                className="text-[11px] truncate"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {account ? (
-                  <>
-                    {account.userInfo.name} (Lv.{account.userInfo.lv}) · 持有{" "}
-                    <span style={{ color: "var(--accent-gold)" }}>
-                      {bondStats.active + bondStats.capped + bondStats.max15}
-                    </span>{" "}
-                    从者
-                  </>
-                ) : (
-                  "未导入抓包"
-                )}
-              </div>
+              <AccountSwitcher
+                account={account}
+                accounts={accounts}
+                ownedServantCount={ownedServantCount}
+                onSwitchAccount={handleSwitchAccount}
+                onRenameAccount={handleRenameAccount}
+                onDeleteAccount={handleDeleteAccount}
+                onOpenImport={() => setImportOpen(true)}
+              />
             </div>
 
             {/* Page Navigation Tabs */}
             <nav
-              className="ml-2 inline-flex rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
+              className="ml-1 inline-flex rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
               style={{ background: "var(--bg-control)" }}
             >
               {(
@@ -2234,7 +2305,7 @@ export default function App() {
 
         {/* Main Page Content */}
         {activePage === "servants" ? (
-          <div className="h-[calc(100vh-var(--app-header-h))] flex overflow-hidden anim-page-enter">
+          <div className="flex-1 min-h-0 flex overflow-clip anim-page-enter">
             {/* Left Collapsible Filter Sidebar */}
             {sidebarOpen && (
               <ServantFilterSidebar
@@ -2333,7 +2404,7 @@ export default function App() {
             )}
 
             {/* Right Main Workspace: TeamDrawer (top) + Toolbar + Independent Scrollable Servant Grid */}
-            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-clip">
               {teamDrawerNode(true)}
 
               {/* Compact 1-Row Results & View Toolbar */}
@@ -2671,7 +2742,7 @@ export default function App() {
                   scrollTopByPageRef.current.servants =
                     e.currentTarget.scrollTop;
                 }}
-                className="flex-1 overflow-y-auto stable-scroll p-3.5"
+                className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll p-3.5"
               >
                 {masterLoading && !master ? (
                   <div
@@ -2902,7 +2973,7 @@ export default function App() {
             onScroll={(e) => {
               scrollTopByPageRef.current.stats = e.currentTarget.scrollTop;
             }}
-            className="flex-1 min-h-0 overflow-y-auto stable-scroll anim-page-enter"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll anim-page-enter"
           >
             <main className="p-4 space-y-3 max-w-[1720px] w-full mx-auto">
               <InventoryStatsPage
@@ -2967,7 +3038,10 @@ export default function App() {
         <ImportModal
           isOpen={importOpen}
           onClose={() => setImportOpen(false)}
-          onImported={(acc) => setAccount(acc)}
+          onImported={(acc) => {
+            applyActiveAccountState(acc);
+            refreshAccountsAndTeams();
+          }}
         />
 
         {/* Auto-popup confirmation when built-in proxy captures ac.php */}

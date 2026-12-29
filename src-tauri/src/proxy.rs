@@ -854,19 +854,24 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
         match parse_ac_response(&text, "proxy", &label) {
             Ok(parsed) => {
                 let _guard = ctx.import_lock.lock().unwrap();
-                if ctx.db.save_account(&parsed).is_ok() {
-                    let _ = ctx.db.save_sanitized_raw_packet_for_account(&text, &parsed);
-                    ctx.captured_count.fetch_add(1, Ordering::SeqCst);
-                    *ctx.last_capture_at.lock().unwrap() =
-                        Some(Local::now().format("%H:%M:%S").to_string());
-                    ctx.logger.log(format!(
-                        "成功捕获并导入 ac.php！御主 {}，{} 张从者",
-                        parsed.user_info.name,
-                        parsed.owned_servants.len()
-                    ));
-                    let _ = ctx.app.emit("account-updated", &parsed);
-                    // Dedicated live proxy capture event so snapshot rollback never triggers proxy-stop prompt (R05)
-                    let _ = ctx.app.emit("proxy-captured", &parsed);
+                match ctx.db.save_account_with_raw(&parsed, Some(&text)) {
+                    Ok(saved) => {
+                        ctx.captured_count.fetch_add(1, Ordering::SeqCst);
+                        *ctx.last_capture_at.lock().unwrap() =
+                            Some(Local::now().format("%H:%M:%S").to_string());
+                        ctx.logger.log(format!(
+                            "成功捕获并导入 ac.php！御主 {}，{} 张从者",
+                            saved.user_info.name,
+                            saved.owned_servants.len()
+                        ));
+                        let _ = ctx.app.emit("account-updated", &saved);
+                        // Dedicated live proxy capture event so snapshot rollback never triggers proxy-stop prompt (R05)
+                        let _ = ctx.app.emit("proxy-captured", &saved);
+                    }
+                    Err(e) => {
+                        ctx.logger
+                            .log(format!("保存全量抓包失败（已回滚）: {}", e));
+                    }
                 }
             }
             Err(full_err) => {
@@ -874,22 +879,25 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
                 if let Ok(Some(existing)) = ctx.db.load_account() {
                     match merge_ac_incremental(&existing, &text, &label) {
                         Ok(Some(merged)) => {
-                            if ctx.db.save_account(&merged).is_ok() {
-                                let _ = ctx
-                                    .db
-                                    .merge_and_save_incremental_raw_packet(&text, &merged);
-                                ctx.captured_count.fetch_add(1, Ordering::SeqCst);
-                                *ctx.last_capture_at.lock().unwrap() =
-                                    Some(Local::now().format("%H:%M:%S").to_string());
-                                ctx.logger.log(format!(
-                                    "实时增量同步成功 ({}): 御主 {}，{} 张从者",
-                                    host,
-                                    merged.user_info.name,
-                                    merged.owned_servants.len()
-                                ));
-                                let _ = ctx.app.emit("account-updated", &merged);
-                                // Emit proxy-incremental (NOT proxy-captured) so farming isn't interrupted by stop-proxy prompt
-                                let _ = ctx.app.emit("proxy-incremental", &merged);
+                            match ctx.db.save_incremental_account_with_raw(&merged, &text) {
+                                Ok(saved) => {
+                                    ctx.captured_count.fetch_add(1, Ordering::SeqCst);
+                                    *ctx.last_capture_at.lock().unwrap() =
+                                        Some(Local::now().format("%H:%M:%S").to_string());
+                                    ctx.logger.log(format!(
+                                        "实时增量同步成功 ({}): 御主 {}，{} 张从者",
+                                        host,
+                                        saved.user_info.name,
+                                        saved.owned_servants.len()
+                                    ));
+                                    let _ = ctx.app.emit("account-updated", &saved);
+                                    // Emit proxy-incremental (NOT proxy-captured) so farming isn't interrupted by stop-proxy prompt
+                                    let _ = ctx.app.emit("proxy-incremental", &saved);
+                                }
+                                Err(e) => {
+                                    ctx.logger
+                                        .log(format!("增量同步保存失败（已回滚）: {}", e));
+                                }
                             }
                             return;
                         }

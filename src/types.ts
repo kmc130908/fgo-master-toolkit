@@ -3,6 +3,7 @@ export interface MasterUserInfo {
   lv: number;
   costMax: number;
   friendCode: string;
+  userId?: string;
   qp?: number;
   stone?: number;
   freeStone?: number;
@@ -73,6 +74,7 @@ export interface IdCountLocations {
 }
 
 export interface ParsedAccount {
+  accountKey?: string;
   userInfo: MasterUserInfo;
   ownedServants: OwnedServant[];
   bondRecords: Record<string, BondRecord>;
@@ -554,14 +556,27 @@ export interface ImportHistoryItem {
   importedAt: string;
 }
 
+export interface AccountSummary {
+  accountKey: string;
+  alias: string;
+  masterName: string;
+  masterLv: number;
+  friendCode: string;
+  servantCount: number;
+  importedAt: string;
+  isActive: boolean;
+}
+
 export interface AccountSnapshotSummary {
   id: number;
+  accountKey?: string;
   masterName: string;
   masterLv: number;
   servantCount: number;
   sourceType: string;
   sourceLabel: string;
   importedAt: string;
+  hasRawPacket?: boolean;
 }
 
 export interface RawPacketMeta {

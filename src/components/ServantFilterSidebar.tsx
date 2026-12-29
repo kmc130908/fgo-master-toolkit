@@ -282,7 +282,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
   return (
     <aside
-      className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-hidden"
+      className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
       style={{ background: "var(--bg-panel)" }}
     >
       {/* Top Sticky Search + Collapse Header */}
@@ -368,7 +368,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
       </div>
 
       {/* Independent Scrollable Accordion Body */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
         {/* 1. Bond Status */}
         <AccordionSection
           title="羁绊状态"

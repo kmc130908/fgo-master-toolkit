@@ -117,14 +117,13 @@ fn process_watched_file<F>(
                         break;
                     }
                 }
-                if db.save_account(&parsed).is_ok() {
-                    let _ = db.save_sanitized_raw_packet_for_account(&content, &parsed);
+                if let Ok(saved) = db.save_account_with_raw(&parsed, Some(&content)) {
                     guard.last_success_hashes.insert(path.clone(), hash);
                     if let Some(mt) = mtime {
                         guard.latest_imported_mtime = Some(mt);
                     }
                     drop(guard);
-                    on_imported(&parsed);
+                    on_imported(&saved);
                 }
                 break;
             }

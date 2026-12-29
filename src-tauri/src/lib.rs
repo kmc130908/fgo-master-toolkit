@@ -148,6 +148,55 @@ fn get_account(state: State<AppState>) -> Result<Option<ParsedAccount>, String> 
 }
 
 #[tauri::command]
+fn list_accounts(state: State<AppState>) -> Result<Vec<models::AccountSummary>, String> {
+    state.db.list_accounts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn switch_account(
+    account_key: String,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<ParsedAccount, String> {
+    let acc = state
+        .db
+        .switch_account(&account_key)
+        .map_err(|e| format!("切换账号失败: {}", e))?;
+    let _ = app.emit("account-updated", &acc);
+    Ok(acc)
+}
+
+#[tauri::command]
+fn rename_account(
+    account_key: String,
+    alias: String,
+    state: State<AppState>,
+) -> Result<Vec<models::AccountSummary>, String> {
+    state
+        .db
+        .rename_account(&account_key, &alias)
+        .map_err(|e| format!("重命名账号失败: {}", e))
+}
+
+#[tauri::command]
+fn delete_account(
+    account_key: String,
+    state: State<AppState>,
+    app: AppHandle,
+) -> Result<Option<ParsedAccount>, String> {
+    let next = state
+        .db
+        .delete_account(&account_key)
+        .map_err(|e| format!("删除账号失败: {}", e))?;
+    if let Some(ref acc) = next {
+        let _ = app.emit("account-updated", acc);
+    } else {
+        let _ = app.emit("account-cleared", ());
+    }
+    Ok(next)
+}
+
+#[tauri::command]
 fn import_packet_file(
     path: String,
     state: State<AppState>,
@@ -160,12 +209,12 @@ fn import_packet_file(
         .unwrap_or("manual_file")
         .to_string();
     let parsed = parser::parse_ac_response(&raw, "manual", &label).map_err(|e| e.to_string())?;
-    state.db.save_account(&parsed).map_err(|e| e.to_string())?;
-    let _ = state
+    let saved = state
         .db
-        .save_sanitized_raw_packet_for_account(&raw, &parsed);
-    let _ = app.emit("account-updated", &parsed);
-    Ok(parsed)
+        .save_account_with_raw(&parsed, Some(&raw))
+        .map_err(|e| format!("保存账号与原始抓包失败: {}", e))?;
+    let _ = app.emit("account-updated", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -177,12 +226,12 @@ fn import_packet_text(
 ) -> Result<ParsedAccount, String> {
     let lbl = label.unwrap_or_else(|| "pasted_packet".to_string());
     let parsed = parser::parse_ac_response(&raw, "manual", &lbl).map_err(|e| e.to_string())?;
-    state.db.save_account(&parsed).map_err(|e| e.to_string())?;
-    let _ = state
+    let saved = state
         .db
-        .save_sanitized_raw_packet_for_account(&raw, &parsed);
-    let _ = app.emit("account-updated", &parsed);
-    Ok(parsed)
+        .save_account_with_raw(&parsed, Some(&raw))
+        .map_err(|e| format!("保存账号与原始抓包失败: {}", e))?;
+    let _ = app.emit("account-updated", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -277,7 +326,9 @@ async fn get_master_data(
                 return Ok(cached);
             }
         }
-        if let Ok(Some(disk)) = master::load_cached_master(&state.app_data_dir) {
+        if let Ok(Some(disk)) =
+            master::load_cached_master_for_revision(&state.app_data_dir, &details_rev)
+        {
             if !disk.revision.is_empty() && disk.revision == details_rev {
                 *state.master_cache.lock().unwrap() = Some(disk.clone());
                 return Ok(disk);
@@ -415,7 +466,17 @@ fn start_offline_download(
         .lock()
         .unwrap()
         .clone()
-        .or_else(|| master::load_cached_master(&state.app_data_dir).ok().flatten())
+        .or_else(|| {
+            let rev = state
+                .db
+                .get_servant_details_revision()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            master::load_cached_master_for_revision(&state.app_data_dir, &rev)
+                .ok()
+                .flatten()
+        })
         .ok_or_else(|| "请先同步国服基础库后再下载离线图片资源".to_string())?;
 
     let mut urls: Vec<String> = Vec::new();
@@ -697,12 +758,12 @@ fn scan_watch_dir_now(
                 .unwrap_or("watched")
                 .to_string();
             if let Ok(parsed) = parser::parse_ac_response(&raw, "watch", &label) {
-                state.db.save_account(&parsed).map_err(|e| e.to_string())?;
-                let _ = state
+                let saved = state
                     .db
-                    .save_sanitized_raw_packet_for_account(&raw, &parsed);
-                let _ = app.emit("account-updated", &parsed);
-                return Ok(parsed);
+                    .save_account_with_raw(&parsed, Some(&raw))
+                    .map_err(|e| format!("保存账号与原始抓包失败: {}", e))?;
+                let _ = app.emit("account-updated", &saved);
+                return Ok(saved);
             }
         }
     }
@@ -1250,6 +1311,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_account,
+            list_accounts,
+            switch_account,
+            rename_account,
+            delete_account,
             import_packet_file,
             import_packet_text,
             get_raw_packet_meta,

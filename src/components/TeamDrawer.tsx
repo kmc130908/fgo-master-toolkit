@@ -396,7 +396,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   const updateSlot = (pos: number, patch: Partial<CustomTeamSlot>) => {
     let next = slots.map((s) => {
       if (s.position === pos) {
-        return { ...s, ...patch };
+        const merged = { ...s, ...patch };
+        // Clear temporary dreamfire preview whenever servant is removed or slot becomes support (R09)
+        if (patch.svtId === null || merged.isSupport) {
+          merged.simulateDreamfire = undefined;
+        }
+        return merged;
       }
       if (patch.isSupport === true && s.isSupport) {
         return { ...s, isSupport: false };
@@ -421,7 +426,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         if (!s.isSupport && prevSupportPos.has(s.position)) {
           const nid = normalizeServantId(s.svtId);
           if (nid && existingOwnSvts.has(nid)) {
-            return { ...s, svtId: null };
+            return { ...s, svtId: null, simulateDreamfire: undefined };
           }
         }
         return s;
@@ -442,6 +447,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
         ...s,
         svtId: null,
         costOverride: undefined,
+        simulateDreamfire: undefined,
         grandBondCeMode: "none",
         personalBonus: 0,
         auraBonus: 0,
@@ -2622,10 +2628,15 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           updateSlot(
             pos,
             target.isSupport
-              ? { svtId: null, costOverride: undefined }
+              ? {
+                  svtId: null,
+                  costOverride: undefined,
+                  simulateDreamfire: undefined,
+                }
               : {
                   svtId: null,
                   costOverride: undefined,
+                  simulateDreamfire: undefined,
                   personalBonus: 0,
                   auraBonus: 0,
                   grandBondCeMode: "none",

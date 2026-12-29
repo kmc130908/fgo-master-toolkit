@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.3）** 的系统架构、模块职责、数据解析规范、本地图片缓存协议与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.4）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -11,7 +11,8 @@
 ```mermaid
 flowchart TB
     subgraph Frontend["前端渲染层 (React 18 + TypeScript + Tailwind v4)"]
-        App["App.tsx (主状态/国日服开关/缩放/路由/增量提示)"]
+        App["App.tsx (主状态/多账号草稿隔离/国日服开关/缩放/路由/增量提示)"]
+        AS["AccountSwitcher.tsx (顶栏多账号切换/备注/删除面板)"]
         SFS["ServantFilterSidebar.tsx (可折叠左侧筛选栏)"]
         SC["ServantCard.tsx (极简/详细/表格 + 从者拖拽)"]
         SCP["ServantCodexPage.tsx + ServantDetailPanel.tsx (网格/分栏图鉴/8维排序/国日服对比)"]
@@ -32,8 +33,8 @@ flowchart TB
     subgraph Backend["Rust 后端 (src-tauri/src)"]
         Parser["parser.rs (ac.php 全量解析、脱敏原始抓包保存、100..104 附加技能与增量合并)"]
         Master["master.rs (Atlas CN/JP 双波拉取、traitAdd 合并、自充+群充累加、灵基形态标签与差分聚合)"]
-        ImgCache["img_cache.rs (优先日服无和谐缓存 + 自定义存放目录与跨盘符无损迁移)"]
-        DB["db.rs (SQLite 持久化 + latest_raw_packet + shrink_memory)"]
+        ImgCache["img_cache.rs (优先日服无和谐缓存 + 专用子目录 fgo_img_cache 清单隔离与无损迁移)"]
+        DB["db.rs (SQLite 多账号存储 + 账号/快照/原始包单事务绑定 + shrink_memory)"]
         Proxy["proxy.rs (0 阻塞后台解析、证书缓存与长挂加固 MITM 代理)"]
         Tray["tray.rs (Windows 系统托盘、销毁 WebView2 轻量模式与工作集修剪)"]
         ADB["adb.rs (模拟器发现/adb reverse 隧道/残留代理启动自愈/Android 15 系统证书)"]
@@ -66,11 +67,11 @@ flowchart TB
 |---|---|
 | `src/lib.rs` | Tauri 入口、全局 `AppState` 管理、全部 `#[tauri::command]` 注册、`fgoimg` 自定义协议注册、窗口尺寸记忆、启动时自动清理残留 ADB 代理与 `RunEvent::ExitRequested` 轻量驻留拦截 |
 | `src/tray.rs` | Windows 系统托盘图标与右键菜单、关闭窗口行为持久化（`exit` / `tray` / `lightweight`）、销毁 WebView2 真轻量模式与重建主窗口、以及进入轻量模式时的 `master_cache` 释放 + SQLite `PRAGMA shrink_memory` + Win32 `SetProcessWorkingSetSize` 内存修剪 |
-| `src/models.rs` | 前后端共享数据结构（`ParsedAccount`、`RawPacketMeta`、`MasterData`、`MasterServant` 含 `server_status`/`jp_*` 影子字段、`ServantSkillDetail` 含 `form_label`、`MasterQuest` 含 `is_ended`、`CustomTeamSlot` 含 `cost_override`、`AppSettings` 含 `image_cache_dir` 等），均启用 `#[serde(rename_all = "camelCase")]` 与 `#[serde(default)]` |
-| `src/parser.rs` | `ac.php` 登录全量包解析（直出 JSON 与 Base64）、100..104 附加技能与局后增量合并 `merge_ac_incremental`；并提供 `sanitize_raw_ac_packet`（剔除登录凭证）与 `merge_raw_ac_incremental`（将局后增量按 FGO 主键合并回原始 JSON 供第三方工具导出） |
-| `src/master.rs` | 两波并发拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`（修复暗之高扬斯卡娅等 23 骑兽科从者及德拉科/术呆/玛修等特性）、精确累加同技能 `self + party` 充能（修复奥尔加玛丽、太公望等 9 骑自充并标注多条 NP 目标）、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容，原子写入缓存 `master_cn_v16.json` |
-| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；支持自定义缓存目录、同盘符原子重命名与跨盘符（如 C→D）逐文件校验复制迁移、迁移进度推送 `img-cache-migrate-progress` 与父子目录防重叠校验 |
-| `src/db.rs` | `rusqlite`（bundled）本地数据库，管理 `kv_store`（最新账号、最新脱敏原始抓包 `latest_raw_packet` 及元数据、应用设置、关闭行为、常用礼装池）、`custom_teams`、`import_history` 与版本化从者详情表 |
+| `src/models.rs` | 前后端共享数据结构（`ParsedAccount` 含 `account_key`/`bag_instances`/`present_box_entries`、`AccountSummary`、`RawPacketMeta`、`MasterData`、`MasterServant` 含 `server_status`/`jp_*` 影子字段、`ServantSkillDetail` 含 `form_label`、`MasterQuest` 含 `is_ended`、`CustomTeamSlot` 含 `cost_override`、`AppSettings` 含 `image_cache_dir` 等），均启用 `#[serde(rename_all = "camelCase")]` 与 `#[serde(default)]` |
+| `src/parser.rs` | `ac.php` 登录全量包解析（直出 JSON 与 Base64）、100..104 附加技能、按实例 ID 追踪礼装/种火/芙芙与按礼物 ID 追踪礼物箱的增量合并 `merge_ac_incremental`（含跨账号拦截与显式空礼物箱清空）；并提供 `sanitize_raw_ac_packet`（剔除登录凭证）与 `merge_raw_ac_incremental`（区分整表快照表与实体增量表，支持附加技能平行数组原地去重合并） |
+| `src/master.rs` | 两波并发拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`、精确累加同技能 `self + party` 充能、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容；摘要 JSON 按 revision 版本化落盘（`master_cn_v16_<rev>.json`），数据库激活成功后再清理旧版 JSON，保证失败时旧版 100% 离线可用 |
+| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；自定义目录自动落入应用专用子目录 `fgo_img_cache` 并维护写入清单 `.fgo_cache_manifest.txt`，清空与跨盘符迁移仅操作托管缓存文件，严格保护目录内用户原有无关文件 |
+| `src/db.rs` | `rusqlite`（bundled）本地数据库，管理多账号表 `accounts`（按 `friendCode` 自动识别、老库单账号无感迁移）、按账号隔离的 `account_snapshots`（每账号保留最近 3 份，单事务绑定 `payload + raw_packet + raw_packet_meta`，恢复旧版无原始包快照自动清空导出缓存）、`custom_teams`、`import_history`，以及全局共享的 `kv_store`（应用设置、关闭行为、常用礼装池 `favorite_ce_ids`）与版本化从者详情表 |
 | `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 TLS 叶子证书、超时与 Chunked/Keep-Alive 加固、0 阻塞后台解析，全量抓包与局后增量均同步更新脱敏原始抓包缓存 |
 | `src/adb.rs` | 自动发现本机模拟器与 USB 设备；优先 `adb reverse` 本机隧道、自动检测并补装 Android 14/15 Conscrypt APEX 系统证书、托管代理自愈与强制清理 |
 | `src/watcher.rs` | 基于 `notify` 监听 Reqable / MuMu 共享目录，发现新的 `ac.php` 文件自动解析并同步保存脱敏原始抓包 |
@@ -83,9 +84,10 @@ flowchart TB
 
 | 路径 | 职责说明 |
 |---|---|
-| `src/App.tsx` | 顶栏四分页导航（视口锁定零重排跳动）、全局「国服 \| 日服」进度开关、单按钮循环「小/中/大」缩放切换、主题切换、独立 `[增伤标签]` 展示开关、玛修帕拉丁形态同步、选冠位戴冠战自动职阶筛选、配队草稿持久化与增量事件处理 |
-| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`simulateDreamfire`、`formLabel`、`isEnded`） |
-| `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配、`stable-scroll` 恒定滚动条槽位与纯透明度轻量切页过渡 |
+| `src/App.tsx` | 顶栏四分页导航（`overflow: clip` + `flex-1 min-h-0` 全页视口锁定防滚动偏移）、独立去重计算顶栏持有数、多账号草稿/隐藏列表按 `accountKey` 隔离、全局「国服 \| 日服」进度开关、单按钮循环「小/中/大」缩放切换、主题切换、独立 `[增伤标签]` 展示开关、玛修帕拉丁形态同步、选冠位戴冠战自动职阶筛选与增量事件处理 |
+| `src/components/AccountSwitcher.tsx` | 顶栏左上角多账号切换与管理下拉面板：支持一键切换账号、行内自定义备注（大号/小号）、二次确认删除及快捷导入新账号 |
+| `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `AccountSummary`、`RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`simulateDreamfire`、`formLabel`、`isEnded`） |
+| `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配、`html/body/#root` `overflow: clip; overscroll-behavior: none` 视口锁死、`stable-scroll` 恒定滚动条槽位与纯透明度轻量切页过渡 |
 | `src/utils/uiScale.ts` | 全局界面缩放管理（`小 100% / 中 110% / 大 120%` 单按钮循环），通过根 `html { font-size }` 与 CSS 变量缩放 |
 | `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER` 与官方中文职阶全名 `CLASS_CN_FULL_MAP`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算、满上限从者临时模拟喂梦火预览（`simulateDreamfire`）、纪念礼装占位封面解析（`collapseCommemorativeCes`）、`[servantName]` 文本清洗与三层拖拽纯函数 |
 | `src/utils/fgoAliases.ts` | FGO 国服高频黑话与别名词典（支持从者与礼装双向模糊搜索） |
@@ -142,13 +144,13 @@ FGO 登录响应（`ac.php?_key=toplogin` 或 `login`）主体为 URL-encoded Ba
   - 区分 `strengthStatus == 0 && condQuestId == 0` 的灵基切换技能（奥尔加玛丽、托勒密、梅柳齐娜、玛修）与真正的强化本技能，防止误标「已强化 / 强化前 / 强化后」。
 - **国服预载时间差治理**：未到开放时间的强化本标记为 `cn_upcoming`，未开放预载灵衣在国服当前特性中严格剥离 `hasCostume`。
 
-### 3.3 本地离线图片缓存协议与自定义迁移 (`img_cache.rs`)
+### 3.3 本地离线图片缓存协议与安全隔离迁移 (`img_cache.rs`)
 - 前端通过 `resolveFgoImageUrl()` 将 Atlas 图片地址改写为 `http://fgoimg.localhost/<type>/<path>`。
-- 默认存放于 `%APPDATA%/com.fgo.bond.tool/img_cache/`，可在资源中心手动指定自定义存放目录（持久化于 `AppSettings.imageCacheDir`）；切换路径时自动执行安全迁移（同盘符原子重命名，跨盘符逐文件复制+大小校验+进度推送后再清理旧目录，且拒绝父子目录重叠与下载中并发迁移）。
+- 默认存放于 `%APPDATA%/com.fgo.bond.tool/img_cache/`；在资源中心指定自定义目录时自动落入专用子目录 `<目标目录>/fgo_img_cache/` 并维护写入清单 `.fgo_cache_manifest.txt`，清空与跨盘符迁移均严格限于托管文件，绝不误删用户同目录内的其他文档或文件（且拒绝父子目录重叠与下载中并发迁移）。
 
-### 3.4 脱敏原始抓包持久化与第三方导出 (`parser.rs` & `db.rs`)
-- 每次全量抓包/目录监控/手动导入均调用 `sanitize_raw_ac_packet` 剔除 `sign`、`authKey`、`secretKey`、`sessionId`、`skey`、`ticket`、`accessToken` 等敏感凭据后持久化至 SQLite `latest_raw_packet`；
-- 挂机实时增量同步期间，每次局后增量包同步调用 `merge_raw_ac_incremental` 按 FGO 各表主键实时合并回 `cache.replaced`，用户在抓包弹窗可随时导出最新标准 `ac.php` JSON 文件或一键复制到剪贴板供 Chaldea 等第三方规划器使用。
+### 3.4 多账号隔离与脱敏原始抓包导出 (`parser.rs` & `db.rs`)
+- **多账号边界**：按 `friendCode`（兜底 `userId` / 御主名）自动分账存储；每个账号独立拥有账号数据、脱敏原始抓包、最近 3 份快照、自定义配队方案、当前配队草稿与隐藏从者列表；图鉴数据、图片缓存目录、应用设置与常用礼装池（仅存礼装 ID 书签，实际等级/白值按账号隔离）全局共享。
+- **单事务绑定与导出一致性**：全量导入、增量同步、账号切换与快照恢复均在单个 SQLite 事务内原子更新 `payload + raw_packet + raw_packet_meta`（恢复无原始包的旧快照时主动清空导出缓存）；`merge_raw_ac_incremental` 区分整表快照表与实体增量表，确保局部 `cache.replaced.userItem`、空礼物箱 `userPresentBox: []` 与附加技能平行数组升级均与解析结果 100% 一致。
 
 ---
 

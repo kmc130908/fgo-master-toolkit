@@ -93,25 +93,81 @@ struct CostumeOpenInfo {
     label: Option<String>,
 }
 
-fn cache_path(app_data_dir: &PathBuf) -> PathBuf {
-    app_data_dir.join("master_cn_v16.json")
+const MASTER_JSON_PREFIX: &str = "master_cn_v16";
+
+fn legacy_cache_path(app_data_dir: &PathBuf) -> PathBuf {
+    app_data_dir.join(format!("{}.json", MASTER_JSON_PREFIX))
+}
+
+fn sanitize_revision_filename(revision: &str) -> String {
+    let clean: String = revision
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn revision_cache_path(app_data_dir: &PathBuf, revision: &str) -> PathBuf {
+    let safe_rev = sanitize_revision_filename(revision);
+    app_data_dir.join(format!("{}_{}.json", MASTER_JSON_PREFIX, safe_rev))
+}
+
+fn revision_tmp_path(app_data_dir: &PathBuf, revision: &str) -> PathBuf {
+    let safe_rev = sanitize_revision_filename(revision);
+    app_data_dir.join(format!(
+        "{}_{}.{}.tmp",
+        MASTER_JSON_PREFIX,
+        safe_rev,
+        std::process::id()
+    ))
 }
 
 pub fn save_master_json(app_data_dir: &PathBuf, data: &MasterData) -> Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
-    let path = cache_path(app_data_dir);
-    let tmp_path = app_data_dir.join(format!(
-        "master_cn_v16.{}.tmp",
-        std::process::id()
-    ));
+    let path = revision_cache_path(app_data_dir, &data.revision);
+    let tmp_path = revision_tmp_path(app_data_dir, &data.revision);
     let serialized = serde_json::to_string(data)?;
     std::fs::write(&tmp_path, serialized)?;
-    std::fs::rename(&tmp_path, &path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
-/// Atomically stage versioned SQLite details, write summary JSON, and switch active revision ONLY if both succeed (R06).
-/// On any failure (DB or JSON write/rename), cleans up staged rows and leaves the previous active revision + JSON 100% intact!
+fn cleanup_old_master_json_files(app_data_dir: &PathBuf, active_revision: &str) {
+    let active_file = revision_cache_path(app_data_dir, active_revision);
+    let Ok(entries) = std::fs::read_dir(app_data_dir) else {
+        return;
+    };
+    let prefix = format!("{}_", MASTER_JSON_PREFIX);
+    let legacy = format!("{}.json", MASTER_JSON_PREFIX);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || p == active_file {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == legacy || (name_str.starts_with(&prefix) && name_str.ends_with(".json")) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Atomically stage versioned SQLite details, write versioned summary JSON, and switch active revision ONLY if both succeed (R06/R07).
+/// On any failure (DB stage, JSON write/rename, OR SQLite activation), cleans up ONLY the failed revision's artifacts and leaves
+/// the previous active revision + summary JSON 100% intact for offline cold starts!
 pub fn commit_master_update(
     db: &Database,
     app_data_dir: &PathBuf,
@@ -125,8 +181,10 @@ pub fn commit_master_update(
     }
     if let Err(e) = db.activate_master_revision(&data.revision) {
         let _ = db.discard_staged_revision(&data.revision);
+        let _ = std::fs::remove_file(revision_cache_path(app_data_dir, &data.revision));
         return Err(e);
     }
+    cleanup_old_master_json_files(app_data_dir, &data.revision);
     Ok(())
 }
 
@@ -134,16 +192,70 @@ fn load_embedded_quests() -> Vec<MasterQuest> {
     serde_json::from_str(QUESTS_CN_JSON).unwrap_or_default()
 }
 
-pub fn load_cached_master(app_data_dir: &PathBuf) -> Result<Option<MasterData>> {
-    let path = cache_path(app_data_dir);
+fn read_master_file(path: &PathBuf) -> Result<Option<MasterData>> {
     if !path.exists() {
         return Ok(None);
     }
-    let content = std::fs::read_to_string(&path)?;
+    let content = std::fs::read_to_string(path)?;
     let mut data: MasterData = serde_json::from_str(&content)?;
     // Always sync embedded quests so new app releases immediately get cleaned quests_cn.json
     data.quests = load_embedded_quests();
     Ok(Some(data))
+}
+
+/// Load the cached MasterData matching a specific active SQLite revision (R07).
+/// Falls back to legacy `master_cn_v16.json` if it matches the revision.
+pub fn load_cached_master_for_revision(
+    app_data_dir: &PathBuf,
+    revision: &str,
+) -> Result<Option<MasterData>> {
+    if !revision.is_empty() {
+        let rev_path = revision_cache_path(app_data_dir, revision);
+        if let Some(data) = read_master_file(&rev_path)? {
+            if data.revision == revision {
+                return Ok(Some(data));
+            }
+        }
+    }
+    if let Some(legacy) = read_master_file(&legacy_cache_path(app_data_dir))? {
+        if revision.is_empty() || legacy.revision == revision {
+            return Ok(Some(legacy));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(dead_code)]
+pub fn load_cached_master(app_data_dir: &PathBuf) -> Result<Option<MasterData>> {
+    if let Some(legacy) = read_master_file(&legacy_cache_path(app_data_dir))? {
+        return Ok(Some(legacy));
+    }
+    let prefix = format!("{}_", MASTER_JSON_PREFIX);
+    if let Ok(entries) = std::fs::read_dir(app_data_dir) {
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(&prefix) && s.ends_with(".json") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, p));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in candidates {
+            if let Ok(Some(data)) = read_master_file(&p) {
+                return Ok(Some(data));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn load_trait_names() -> HashMap<String, String> {
@@ -4413,7 +4525,8 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("fgo_master_r06_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
-        let db = Database::open(&tmp_dir.join("m.db")).unwrap();
+        let db_path = tmp_dir.join("m.db");
+        let db = Database::open(&db_path).unwrap();
 
         let mk_master = |rev: &str| MasterData {
             revision: rev.to_string(),
@@ -4470,14 +4583,16 @@ mod tests {
             11221
         );
 
-        // 2. Inject JSON write failure by creating a directory at tmp JSON path
-        let blocking_tmp = tmp_dir.join(format!("master_cn_v16.{}.tmp", std::process::id()));
+        // 2. Inject JSON write failure by creating a directory at versioned tmp JSON path
+        let blocking_tmp = revision_tmp_path(&tmp_dir, "rev-2");
         std::fs::create_dir_all(&blocking_tmp).unwrap();
         let err = commit_master_update(&db, &tmp_dir, &mk_master("rev-2"), &[mk_detail(123456)]);
         assert!(err.is_err());
 
         // 3. Old summary JSON, old active revision, and old details MUST all remain untouched!
-        let disk = load_cached_master(&tmp_dir).unwrap().unwrap();
+        let disk = load_cached_master_for_revision(&tmp_dir, "rev-1")
+            .unwrap()
+            .unwrap();
         assert_eq!(disk.revision, "rev-1");
         assert_eq!(db.get_servant_details_revision().unwrap().as_deref(), Some("rev-1"));
         assert_eq!(
@@ -4485,6 +4600,39 @@ mod tests {
             11221
         );
         assert!(db.get_servant_detail(100100, Some("rev-2")).unwrap().is_none());
+
+        // 4. R07: Simulate SQLite activation failure for rev-3 -> rev-1 disk JSON + DB MUST stay offline-usable!
+        let _ = std::fs::remove_dir_all(&blocking_tmp);
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER block_rev3_activate BEFORE INSERT ON kv_store
+                     WHEN NEW.key = 'servant_details_revision' AND NEW.value = 'rev-3'
+                     BEGIN SELECT RAISE(ABORT, 'simulated activation failure'); END;",
+                )
+                .unwrap();
+        }
+        let err_act =
+            commit_master_update(&db, &tmp_dir, &mk_master("rev-3"), &[mk_detail(999999)]);
+        assert!(err_act.is_err());
+        assert_eq!(
+            db.get_servant_details_revision().unwrap().as_deref(),
+            Some("rev-1")
+        );
+        assert!(!revision_cache_path(&tmp_dir, "rev-3").exists());
+        let offline_disk = load_cached_master_for_revision(&tmp_dir, "rev-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(offline_disk.revision, "rev-1");
+        assert_eq!(
+            db.get_servant_detail(100100, Some("rev-1"))
+                .unwrap()
+                .unwrap()
+                .atk_max,
+            11221
+        );
+        assert!(db.get_servant_detail(100100, Some("rev-3")).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

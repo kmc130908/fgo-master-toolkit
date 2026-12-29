@@ -191,6 +191,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         if (disposed) return;
         loadState();
       }),
+      listen<void>("account-cleared", () => {
+        if (disposed) return;
+        loadState();
+      }),
     ];
 
     return () => {
@@ -1383,6 +1387,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                       <span>
                         {snap.masterName} Lv.{snap.masterLv} · {snap.servantCount}从者
                       </span>
+                      {snap.hasRawPacket === false && (
+                        <span
+                          className="ml-1 px-1 py-0 rounded text-[10px]"
+                          style={{
+                            background: "var(--bg-card)",
+                            color: "var(--text-muted)",
+                          }}
+                          title="旧版本快照未附带原始抓包，恢复后将清空原始包导出缓存以避免串号"
+                        >
+                          无原始包
+                        </span>
+                      )}
                       <span className="ml-1.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {snap.importedAt}
                       </span>

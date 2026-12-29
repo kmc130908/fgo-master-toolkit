@@ -1,6 +1,6 @@
 use crate::models::{
-    BondRecord, CeHolding, IdCountLocations, InGameDeck, InGameDeckSlot, MasterUserInfo,
-    OwnedServant, ParsedAccount,
+    BagItemInstance, BondRecord, CeHolding, IdCountLocations, InGameDeck, InGameDeckSlot,
+    MasterUserInfo, OwnedServant, ParsedAccount, PresentBoxEntry,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -291,58 +291,182 @@ fn extract_deleted_uid(row: &Value) -> String {
     }
 }
 
-fn apply_present_box_rows(
+fn extract_present_row_id(row: &Value) -> String {
+    match row {
+        Value::Object(map) => {
+            for key in ["id", "presentId", "userPresentId"] {
+                let s = val_to_string(map.get(key));
+                if !s.is_empty() && s != "0" {
+                    return s;
+                }
+            }
+            String::new()
+        }
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn upsert_present_box_entries(
     arr: &[Value],
-    present_box_servants: &mut HashMap<u32, u32>,
-    exp_map: &mut HashMap<u32, IdCountLocations>,
-    fou_map: &mut HashMap<u32, IdCountLocations>,
-    ce_holdings_map: &mut HashMap<u32, CeHolding>,
-    item_map: &mut HashMap<u32, IdCountLocations>,
+    entries: &mut HashMap<String, PresentBoxEntry>,
 ) {
-    for pb in arr {
+    for (idx, pb) in arr.iter().enumerate() {
         let gift_type = val_to_u32(pb.get("giftType"));
         let object_id = val_to_u32(pb.get("objectId"));
         let num = val_to_u32(pb.get("num")).max(1);
         if object_id == 0 {
             continue;
         }
-        if gift_type == 1 {
-            match classify_svt_id(object_id) {
+        let pid = extract_present_row_id(pb);
+        let key = if !pid.is_empty() {
+            pid
+        } else {
+            format!("anon_pb:{}:{}:{}", gift_type, object_id, idx)
+        };
+        entries.insert(
+            key,
+            PresentBoxEntry {
+                gift_type,
+                object_id,
+                num,
+            },
+        );
+    }
+}
+
+fn apply_present_box_entries(
+    entries: &HashMap<String, PresentBoxEntry>,
+    present_box_servants: &mut HashMap<u32, u32>,
+    exp_map: &mut HashMap<u32, IdCountLocations>,
+    fou_map: &mut HashMap<u32, IdCountLocations>,
+    ce_holdings_map: &mut HashMap<u32, CeHolding>,
+    item_map: &mut HashMap<u32, IdCountLocations>,
+) {
+    for pb in entries.values() {
+        if pb.object_id == 0 {
+            continue;
+        }
+        if pb.gift_type == 1 {
+            match classify_svt_id(pb.object_id) {
                 "servant" => {
-                    *present_box_servants.entry(object_id).or_insert(0) += num;
+                    *present_box_servants.entry(pb.object_id).or_insert(0) += pb.num;
                 }
                 "exp" => {
-                    let entry = exp_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                        id: object_id,
+                    let entry = exp_map.entry(pb.object_id).or_insert_with(|| IdCountLocations {
+                        id: pb.object_id,
                         ..Default::default()
                     });
-                    entry.present_box += num;
+                    entry.present_box += pb.num;
                 }
                 "fou" => {
-                    let entry = fou_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                        id: object_id,
+                    let entry = fou_map.entry(pb.object_id).or_insert_with(|| IdCountLocations {
+                        id: pb.object_id,
                         ..Default::default()
                     });
-                    entry.present_box += num;
+                    entry.present_box += pb.num;
                 }
                 _ => {
                     let entry = ce_holdings_map
-                        .entry(object_id)
+                        .entry(pb.object_id)
                         .or_insert_with(|| CeHolding {
-                            ce_id: object_id,
+                            ce_id: pb.object_id,
                             ..Default::default()
                         });
-                    entry.present_box += num;
+                    entry.present_box += pb.num;
                 }
             }
-        } else if gift_type == 2 {
-            let entry = item_map.entry(object_id).or_insert_with(|| IdCountLocations {
-                id: object_id,
+        } else if pb.gift_type == 2 {
+            let entry = item_map.entry(pb.object_id).or_insert_with(|| IdCountLocations {
+                id: pb.object_id,
                 ..Default::default()
             });
-            entry.present_box += num;
+            entry.present_box += pb.num;
         }
     }
+}
+
+fn rebuild_bag_summaries(
+    bag_instances: &HashMap<String, BagItemInstance>,
+) -> (
+    HashSet<u32>,
+    HashMap<u32, CeHolding>,
+    HashMap<u32, IdCountLocations>,
+    HashMap<u32, IdCountLocations>,
+) {
+    let mut owned_ce_set: HashSet<u32> = HashSet::new();
+    let mut ce_holdings_map: HashMap<u32, CeHolding> = HashMap::new();
+    let mut exp_map: HashMap<u32, IdCountLocations> = HashMap::new();
+    let mut fou_map: HashMap<u32, IdCountLocations> = HashMap::new();
+
+    for inst in bag_instances.values() {
+        if inst.svt_id == 0 {
+            continue;
+        }
+        match inst.kind.as_str() {
+            "exp" => {
+                let entry = exp_map.entry(inst.svt_id).or_insert_with(|| IdCountLocations {
+                    id: inst.svt_id,
+                    ..Default::default()
+                });
+                if inst.in_storage {
+                    entry.storage += 1;
+                } else {
+                    entry.warehouse += 1;
+                }
+            }
+            "fou" => {
+                let entry = fou_map.entry(inst.svt_id).or_insert_with(|| IdCountLocations {
+                    id: inst.svt_id,
+                    ..Default::default()
+                });
+                if inst.in_storage {
+                    entry.storage += 1;
+                } else {
+                    entry.warehouse += 1;
+                }
+            }
+            _ => {
+                owned_ce_set.insert(inst.svt_id);
+                let is_mlb = inst.limit_count >= 4;
+                let entry = ce_holdings_map
+                    .entry(inst.svt_id)
+                    .or_insert_with(|| CeHolding {
+                        ce_id: inst.svt_id,
+                        ..Default::default()
+                    });
+                update_ce_best_stats(entry, inst.lv, inst.limit_count, inst.atk, inst.hp);
+                if inst.in_storage {
+                    entry.storage_total += 1;
+                    if is_mlb {
+                        entry.storage_mlb += 1;
+                    } else {
+                        entry.storage_loose += 1;
+                    }
+                    if inst.is_lock {
+                        entry.storage_locked += 1;
+                    }
+                } else {
+                    entry.warehouse_total += 1;
+                    if is_mlb {
+                        entry.warehouse_mlb += 1;
+                    } else {
+                        entry.warehouse_loose += 1;
+                    }
+                    if inst.is_lock {
+                        entry.warehouse_locked += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (owned_ce_set, ce_holdings_map, exp_map, fou_map)
+}
+
+fn normalize_digits(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
 pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Result<ParsedAccount> {
@@ -408,6 +532,7 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
             estimate_cost_max(raw_lv)
         },
         friend_code: val_to_string(ug.get("friendCode")),
+        user_id: val_to_string(ug.get("userId")),
         qp: val_to_u64(ug.get("qp")),
         stone: val_to_u32(ug.get("stone")),
         free_stone: val_to_u32(ug.get("freeStone")),
@@ -456,10 +581,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     let mut user_svt_id_map: HashMap<String, u32> = HashMap::new();
     let mut user_ce_mlb_map: HashMap<String, bool> = HashMap::new();
     let mut owned_servants: Vec<OwnedServant> = Vec::new();
-    let mut owned_ce_set: HashSet<u32> = HashSet::new();
-    let mut ce_holdings_map: HashMap<u32, CeHolding> = HashMap::new();
-    let mut exp_map: HashMap<u32, IdCountLocations> = HashMap::new();
-    let mut fou_map: HashMap<u32, IdCountLocations> = HashMap::new();
+    let mut bag_instances: HashMap<String, BagItemInstance> = HashMap::new();
+    let mut anon_bag_seq: usize = 0;
 
     for (table_name, in_storage) in [("userSvt", false), ("userSvtStorage", true)] {
         if let Some(arr) = replaced.get(table_name).and_then(|v| v.as_array()) {
@@ -473,7 +596,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
                     user_svt_id_map.insert(uid.clone(), svt_id);
                 }
 
-                match classify_svt_id(svt_id) {
+                let kind = classify_svt_id(svt_id);
+                match kind {
                     "servant" => {
                         let mut append_lvs = vec![0; 5];
                         apply_append_maps_to_lvs(
@@ -499,72 +623,42 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
                             in_storage,
                         });
                     }
-                    "exp" => {
-                        let entry = exp_map.entry(svt_id).or_insert_with(|| IdCountLocations {
-                            id: svt_id,
-                            ..Default::default()
-                        });
-                        if in_storage {
-                            entry.storage += 1;
-                        } else {
-                            entry.warehouse += 1;
-                        }
-                    }
-                    "fou" => {
-                        let entry = fou_map.entry(svt_id).or_insert_with(|| IdCountLocations {
-                            id: svt_id,
-                            ..Default::default()
-                        });
-                        if in_storage {
-                            entry.storage += 1;
-                        } else {
-                            entry.warehouse += 1;
-                        }
-                    }
-                    _ => {
-                        owned_ce_set.insert(svt_id);
+                    "exp" | "fou" | _ => {
                         let lv = val_to_u32(item.get("lv")).max(1);
                         let limit_count = val_to_u32(item.get("limitCount"));
                         let atk = val_to_u32(item.get("atk"));
                         let hp = val_to_u32(item.get("hp"));
                         let is_lock = val_to_u32(item.get("isLock")) != 0;
-                        let is_mlb = limit_count >= 4;
-                        if !uid.is_empty() {
-                            user_ce_mlb_map.insert(uid.clone(), is_mlb);
+                        if kind == "ce" && !uid.is_empty() {
+                            user_ce_mlb_map.insert(uid.clone(), limit_count >= 4);
                         }
-                        let entry = ce_holdings_map
-                            .entry(svt_id)
-                            .or_insert_with(|| CeHolding {
-                                ce_id: svt_id,
-                                ..Default::default()
-                            });
-                        update_ce_best_stats(entry, lv, limit_count, atk, hp);
-                        if in_storage {
-                            entry.storage_total += 1;
-                            if is_mlb {
-                                entry.storage_mlb += 1;
-                            } else {
-                                entry.storage_loose += 1;
-                            }
-                            if is_lock {
-                                entry.storage_locked += 1;
-                            }
+                        let inst_key = if !uid.is_empty() && uid != "0" {
+                            uid
                         } else {
-                            entry.warehouse_total += 1;
-                            if is_mlb {
-                                entry.warehouse_mlb += 1;
-                            } else {
-                                entry.warehouse_loose += 1;
-                            }
-                            if is_lock {
-                                entry.warehouse_locked += 1;
-                            }
-                        }
+                            anon_bag_seq += 1;
+                            format!("anon:{}:{}:{}", table_name, svt_id, anon_bag_seq)
+                        };
+                        bag_instances.insert(
+                            inst_key,
+                            BagItemInstance {
+                                svt_id,
+                                kind: kind.to_string(),
+                                in_storage,
+                                lv,
+                                limit_count,
+                                atk,
+                                hp,
+                                is_lock,
+                            },
+                        );
                     }
                 }
             }
         }
     }
+
+    let (owned_ce_set, mut ce_holdings_map, mut exp_map, mut fou_map) =
+        rebuild_bag_summaries(&bag_instances);
 
     // 4. Items from userItem
     let mut item_map: HashMap<u32, IdCountLocations> = HashMap::new();
@@ -583,11 +677,13 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         }
     }
 
-    // 5. Present Box (userPresentBox) — tracked strictly in its own dedicated bucket!
+    // 5. Present Box (userPresentBox) — tracked strictly by present ID in its own dedicated bucket!
+    let mut present_box_entries: HashMap<String, PresentBoxEntry> = HashMap::new();
     let mut present_box_servants: HashMap<u32, u32> = HashMap::new();
     if let Some(arr) = replaced.get("userPresentBox").and_then(|v| v.as_array()) {
-        apply_present_box_rows(
-            arr,
+        upsert_present_box_entries(arr, &mut present_box_entries);
+        apply_present_box_entries(
+            &present_box_entries,
             &mut present_box_servants,
             &mut exp_map,
             &mut fou_map,
@@ -721,6 +817,7 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     items.sort_by_key(|x| x.id);
 
     Ok(ParsedAccount {
+        account_key: String::new(),
         user_info,
         owned_servants,
         bond_records,
@@ -735,6 +832,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         items,
         servant_coins,
         command_codes,
+        bag_instances,
+        present_box_entries,
         has_full_inventory: true,
         imported_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         source_type: source_type.to_string(),
@@ -744,8 +843,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
 
 /// Merge an incremental FGO `ac.php` response (`cache.updated` / `cache.replaced` / `cache.deleted`)
 /// onto an existing `ParsedAccount` snapshot.
-/// Returns `Ok(None)` when none of the tracked user tables contain non-empty arrays so unrelated
-/// heartbeat or friend-list packets are skipped without touching the database.
+/// Returns `Ok(None)` when none of the tracked user tables contain relevant changes (including
+/// explicit empty `cache.replaced.userPresentBox: []`) or when the packet belongs to another account.
 pub fn merge_ac_incremental(
     existing: &ParsedAccount,
     raw: &str,
@@ -759,21 +858,52 @@ pub fn merge_ac_incremental(
     let updated = cache.get("updated");
     let deleted = cache.get("deleted");
 
-    let has_tracked_change = [replaced, updated, deleted]
-        .into_iter()
-        .flatten()
-        .any(|section| {
-            TRACKED_INCREMENTAL_TABLES.iter().any(|table| {
-                section
-                    .get(*table)
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-            })
-        });
+    let has_explicit_present_box_replace = replaced
+        .and_then(|r| r.get("userPresentBox"))
+        .and_then(|v| v.as_array())
+        .is_some();
+
+    let has_tracked_change = has_explicit_present_box_replace
+        || [replaced, updated, deleted]
+            .into_iter()
+            .flatten()
+            .any(|section| {
+                TRACKED_INCREMENTAL_TABLES.iter().any(|table| {
+                    section
+                        .get(*table)
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                })
+            });
 
     if !has_tracked_change {
         return Ok(None);
+    }
+
+    // Cross-account guard: reject incremental packets that explicitly identify a different account.
+    let existing_fc = normalize_digits(&existing.user_info.friend_code);
+    let existing_uid = existing.user_info.user_id.trim();
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(ug) = section
+            .get("userGame")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        {
+            let inc_fc = normalize_digits(&val_to_string(ug.get("friendCode")));
+            if !existing_fc.is_empty() && !inc_fc.is_empty() && existing_fc != inc_fc {
+                return Ok(None);
+            }
+            let inc_uid = val_to_string(ug.get("userId"));
+            let inc_uid_trim = inc_uid.trim();
+            if !existing_uid.is_empty()
+                && !inc_uid_trim.is_empty()
+                && inc_uid_trim != "0"
+                && existing_uid != inc_uid_trim
+            {
+                return Ok(None);
+            }
+        }
     }
 
     let mut merged = existing.clone();
@@ -789,6 +919,10 @@ pub fn merge_ac_incremental(
                 let raw_fc = val_to_string(ug.get("friendCode"));
                 if !raw_fc.trim().is_empty() {
                     merged.user_info.friend_code = raw_fc;
+                }
+                let raw_uid = val_to_string(ug.get("userId"));
+                if !raw_uid.trim().is_empty() && raw_uid.trim() != "0" {
+                    merged.user_info.user_id = raw_uid;
                 }
                 if let Some(v) = ug.get("lv").filter(|v| !v.is_null()) {
                     merged.user_info.lv = val_to_u32(Some(v));
@@ -1004,7 +1138,12 @@ pub fn merge_ac_incremental(
         .map(|s| (s.user_svt_id.clone(), s.append_skill_lvs.clone()))
         .collect();
 
-    // 8. deleted.userSvt / deleted.userSvtStorage -> remove matching servants
+    // 8. deleted.userSvt / deleted.userSvtStorage -> remove matching servants AND bag instances (R03)
+    let has_authoritative_bag = !merged.bag_instances.is_empty()
+        || (merged.ce_holdings.is_empty()
+            && merged.exp_cards.is_empty()
+            && merged.fou_cards.is_empty());
+
     if let Some(del_sec) = deleted {
         let mut deleted_uids: HashSet<String> = HashSet::new();
         for table_name in ["userSvt", "userSvtStorage"] {
@@ -1021,20 +1160,24 @@ pub fn merge_ac_incremental(
             merged
                 .owned_servants
                 .retain(|s| !deleted_uids.contains(&s.user_svt_id));
+            for uid in &deleted_uids {
+                merged.bag_instances.remove(uid);
+            }
         }
     }
 
-    // 9. updated / replaced userSvt & userSvtStorage (servants & CEs)
-    let mut owned_ce_set: HashSet<u32> = merged.owned_ce_ids.into_iter().collect();
-    let mut ce_holdings_map: HashMap<u32, CeHolding> = merged
+    // 9. updated / replaced userSvt & userSvtStorage (servants, CEs, EXP cards, Fou cards) (R03)
+    let mut legacy_owned_ce_set: HashSet<u32> = merged.owned_ce_ids.into_iter().collect();
+    let mut legacy_ce_holdings_map: HashMap<u32, CeHolding> = merged
         .ce_holdings
         .into_iter()
         .map(|c| (c.ce_id, c))
         .collect();
-    let mut exp_map: HashMap<u32, IdCountLocations> =
+    let legacy_exp_map: HashMap<u32, IdCountLocations> =
         merged.exp_cards.into_iter().map(|x| (x.id, x)).collect();
-    let mut fou_map: HashMap<u32, IdCountLocations> =
+    let legacy_fou_map: HashMap<u32, IdCountLocations> =
         merged.fou_cards.into_iter().map(|x| (x.id, x)).collect();
+    let mut anon_inc_seq: usize = 0;
 
     for section in [replaced, updated].into_iter().flatten() {
         for (table_name, in_storage) in [("userSvt", false), ("userSvtStorage", true)] {
@@ -1046,7 +1189,8 @@ pub fn merge_ac_incremental(
                         continue;
                     }
 
-                    match classify_svt_id(svt_id) {
+                    let kind = classify_svt_id(svt_id);
+                    match kind {
                         "servant" => {
                             let existing_idx = if !uid.is_empty() {
                                 merged
@@ -1107,56 +1251,113 @@ pub fn merge_ac_incremental(
                                 });
                             }
                         }
-                        "ce" => {
-                            owned_ce_set.insert(svt_id);
-                            let lv = val_to_u32(item.get("lv")).max(1);
-                            let limit_count = val_to_u32(item.get("limitCount"));
-                            let atk = val_to_u32(item.get("atk"));
-                            let hp = val_to_u32(item.get("hp"));
-                            let is_lock = val_to_u32(item.get("isLock")) != 0;
-                            let is_mlb = limit_count >= 4;
-
-                            if let Some(entry) = ce_holdings_map.get_mut(&svt_id) {
-                                update_ce_best_stats(entry, lv, limit_count, atk, hp);
-                            } else {
-                                let mut entry = CeHolding {
-                                    ce_id: svt_id,
-                                    best_lv: lv,
-                                    best_limit_count: limit_count,
-                                    best_atk: atk,
-                                    best_hp: hp,
-                                    ..Default::default()
+                        "ce" | "exp" | "fou" | _ => {
+                            if has_authoritative_bag {
+                                let inst_key = if !uid.is_empty() && uid != "0" {
+                                    uid
+                                } else {
+                                    anon_inc_seq += 1;
+                                    format!("anon_inc:{}:{}:{}", table_name, svt_id, anon_inc_seq)
                                 };
-                                if in_storage {
-                                    entry.storage_total = 1;
-                                    if is_mlb {
-                                        entry.storage_mlb = 1;
-                                    } else {
-                                        entry.storage_loose = 1;
+                                if let Some(existing_inst) = merged.bag_instances.get_mut(&inst_key)
+                                {
+                                    existing_inst.svt_id = svt_id;
+                                    existing_inst.kind = kind.to_string();
+                                    existing_inst.in_storage = in_storage;
+                                    if let Some(v) = item.get("lv").filter(|v| !v.is_null()) {
+                                        existing_inst.lv = val_to_u32(Some(v)).max(1);
                                     }
-                                    if is_lock {
-                                        entry.storage_locked = 1;
+                                    if let Some(v) =
+                                        item.get("limitCount").filter(|v| !v.is_null())
+                                    {
+                                        existing_inst.limit_count = val_to_u32(Some(v));
+                                    }
+                                    if let Some(v) = item.get("atk").filter(|v| !v.is_null()) {
+                                        existing_inst.atk = val_to_u32(Some(v));
+                                    }
+                                    if let Some(v) = item.get("hp").filter(|v| !v.is_null()) {
+                                        existing_inst.hp = val_to_u32(Some(v));
+                                    }
+                                    if let Some(v) = item.get("isLock").filter(|v| !v.is_null()) {
+                                        existing_inst.is_lock = val_to_u32(Some(v)) != 0;
                                     }
                                 } else {
-                                    entry.warehouse_total = 1;
-                                    if is_mlb {
-                                        entry.warehouse_mlb = 1;
-                                    } else {
-                                        entry.warehouse_loose = 1;
-                                    }
-                                    if is_lock {
-                                        entry.warehouse_locked = 1;
-                                    }
+                                    merged.bag_instances.insert(
+                                        inst_key,
+                                        BagItemInstance {
+                                            svt_id,
+                                            kind: kind.to_string(),
+                                            in_storage,
+                                            lv: val_to_u32(item.get("lv")).max(1),
+                                            limit_count: val_to_u32(item.get("limitCount")),
+                                            atk: val_to_u32(item.get("atk")),
+                                            hp: val_to_u32(item.get("hp")),
+                                            is_lock: val_to_u32(item.get("isLock")) != 0,
+                                        },
+                                    );
                                 }
-                                ce_holdings_map.insert(svt_id, entry);
+                            } else if kind == "ce" {
+                                // Legacy snapshot without bag_instances: preserve best-effort update
+                                legacy_owned_ce_set.insert(svt_id);
+                                let lv = val_to_u32(item.get("lv")).max(1);
+                                let limit_count = val_to_u32(item.get("limitCount"));
+                                let atk = val_to_u32(item.get("atk"));
+                                let hp = val_to_u32(item.get("hp"));
+                                let is_lock = val_to_u32(item.get("isLock")) != 0;
+                                let is_mlb = limit_count >= 4;
+
+                                if let Some(entry) = legacy_ce_holdings_map.get_mut(&svt_id) {
+                                    update_ce_best_stats(entry, lv, limit_count, atk, hp);
+                                } else {
+                                    let mut entry = CeHolding {
+                                        ce_id: svt_id,
+                                        best_lv: lv,
+                                        best_limit_count: limit_count,
+                                        best_atk: atk,
+                                        best_hp: hp,
+                                        ..Default::default()
+                                    };
+                                    if in_storage {
+                                        entry.storage_total = 1;
+                                        if is_mlb {
+                                            entry.storage_mlb = 1;
+                                        } else {
+                                            entry.storage_loose = 1;
+                                        }
+                                        if is_lock {
+                                            entry.storage_locked = 1;
+                                        }
+                                    } else {
+                                        entry.warehouse_total = 1;
+                                        if is_mlb {
+                                            entry.warehouse_mlb = 1;
+                                        } else {
+                                            entry.warehouse_loose = 1;
+                                        }
+                                        if is_lock {
+                                            entry.warehouse_locked = 1;
+                                        }
+                                    }
+                                    legacy_ce_holdings_map.insert(svt_id, entry);
+                                }
                             }
                         }
-                        _ => {}
                     }
                 }
             }
         }
     }
+
+    let (owned_ce_set, mut ce_holdings_map, mut exp_map, mut fou_map) = if has_authoritative_bag {
+        rebuild_bag_summaries(&merged.bag_instances)
+    } else {
+        (
+            legacy_owned_ce_set,
+            legacy_ce_holdings_map,
+            legacy_exp_map,
+            legacy_fou_map,
+        )
+    };
 
     // 10. Apply userSvtAppendPassiveSkillLv & userSvtAppendPassiveSkill updates to matching servants
     if !append_by_svt.is_empty() || !append_by_uid.is_empty() {
@@ -1176,14 +1377,16 @@ pub fn merge_ac_incremental(
         .and_then(|r| r.get("userCommandCode"))
         .and_then(|v| v.as_array())
     {
-        let mut cc_map: HashMap<u32, u32> = HashMap::new();
-        for cc in arr {
-            let ccid = val_to_u32(cc.get("commandCodeId"));
-            if ccid > 0 {
-                *cc_map.entry(ccid).or_insert(0) += 1;
+        if !arr.is_empty() {
+            let mut cc_map: HashMap<u32, u32> = HashMap::new();
+            for cc in arr {
+                let ccid = val_to_u32(cc.get("commandCodeId"));
+                if ccid > 0 {
+                    *cc_map.entry(ccid).or_insert(0) += 1;
+                }
             }
+            merged.command_codes = cc_map;
         }
-        merged.command_codes = cc_map;
     } else if let Some(arr) = updated
         .and_then(|u| u.get("userCommandCode"))
         .and_then(|v| v.as_array())
@@ -1196,11 +1399,59 @@ pub fn merge_ac_incremental(
         }
     }
 
-    // 12. userPresentBox
+    // 12. userPresentBox — idempotent by present ID, handles deleted.userPresentBox and empty replaced.userPresentBox: [] (R05)
+    let had_legacy_untracked_pb = merged.present_box_entries.is_empty()
+        && (!merged.present_box_servants.is_empty()
+            || ce_holdings_map.values().any(|c| c.present_box > 0)
+            || exp_map.values().any(|x| x.present_box > 0)
+            || fou_map.values().any(|x| x.present_box > 0)
+            || item_map.values().any(|x| x.present_box > 0));
+
+    let mut pb_rebuilt_from_entries = true;
     if let Some(arr) = replaced
         .and_then(|r| r.get("userPresentBox"))
         .and_then(|v| v.as_array())
     {
+        merged.present_box_entries.clear();
+        upsert_present_box_entries(arr, &mut merged.present_box_entries);
+    } else {
+        if let Some(arr) = deleted
+            .and_then(|d| d.get("userPresentBox"))
+            .and_then(|v| v.as_array())
+        {
+            for row in arr {
+                let pid = extract_present_row_id(row);
+                if !pid.is_empty() {
+                    merged.present_box_entries.remove(&pid);
+                }
+            }
+        }
+        if let Some(arr) = updated
+            .and_then(|u| u.get("userPresentBox"))
+            .and_then(|v| v.as_array())
+        {
+            if had_legacy_untracked_pb {
+                // Legacy snapshot before present_box_entries existed: avoid wiping untracked old counts
+                let mut temp_entries = HashMap::new();
+                upsert_present_box_entries(arr, &mut temp_entries);
+                apply_present_box_entries(
+                    &temp_entries,
+                    &mut merged.present_box_servants,
+                    &mut exp_map,
+                    &mut fou_map,
+                    &mut ce_holdings_map,
+                    &mut item_map,
+                );
+                pb_rebuilt_from_entries = false;
+            } else {
+                upsert_present_box_entries(arr, &mut merged.present_box_entries);
+            }
+        } else if had_legacy_untracked_pb {
+            pb_rebuilt_from_entries = false;
+        }
+    }
+
+    if pb_rebuilt_from_entries {
         merged.present_box_servants.clear();
         for entry in exp_map.values_mut() {
             entry.present_box = 0;
@@ -1214,26 +1465,17 @@ pub fn merge_ac_incremental(
         for entry in item_map.values_mut() {
             entry.present_box = 0;
         }
-        apply_present_box_rows(
-            arr,
+        apply_present_box_entries(
+            &merged.present_box_entries,
             &mut merged.present_box_servants,
             &mut exp_map,
             &mut fou_map,
             &mut ce_holdings_map,
             &mut item_map,
         );
-    } else if let Some(arr) = updated
-        .and_then(|u| u.get("userPresentBox"))
-        .and_then(|v| v.as_array())
-    {
-        apply_present_box_rows(
-            arr,
-            &mut merged.present_box_servants,
-            &mut exp_map,
-            &mut fou_map,
-            &mut ce_holdings_map,
-            &mut item_map,
-        );
+        ce_holdings_map.retain(|_, c| c.warehouse_total + c.storage_total + c.present_box > 0);
+        exp_map.retain(|_, x| x.warehouse + x.storage + x.present_box > 0);
+        fou_map.retain(|_, x| x.warehouse + x.storage + x.present_box > 0);
     }
 
     let mut owned_ce_ids: Vec<u32> = owned_ce_set.into_iter().collect();
@@ -1342,8 +1584,12 @@ fn raw_table_row_key(table: &str, row: &Value) -> Option<String> {
         "userSvtGrand" => pick("grandGraphId").or_else(|| pick("svtId")),
         "userSvtAppendPassiveSkillLv" => {
             let owner = pick("userSvtId").or_else(|| pick("svtId"))?;
-            let num = pick("num")?;
-            Some(format!("{}:{}", owner, num))
+            if let Some(num) = pick("num") {
+                Some(format!("single:{}:{}", owner, num))
+            } else {
+                // Parallel-array format (`appendPassiveSkillNums` + `appendPassiveSkillLvs`) keyed by owner (R06)
+                Some(format!("arr:{}", owner))
+            }
         }
         "userSvtAppendPassiveSkill" | "userSvtAppendPassive" | "userSvtAppend"
         | "userSvtPassiveSkill" => {
@@ -1383,6 +1629,122 @@ fn raw_table_row_key(table: &str, row: &Value) -> Option<String> {
     }
 }
 
+/// Merge two `userSvtAppendPassiveSkillLv` parallel-array rows in place so repeated upgrades
+/// update existing skill slots without duplicating rows or losing previously unlocked slots (R06).
+fn merge_append_parallel_arrays(dst: &mut serde_json::Map<String, Value>, src: &serde_json::Map<String, Value>) {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    if let (Some(nums), Some(lvs)) = (
+        dst.get("appendPassiveSkillNums").and_then(|v| v.as_array()),
+        dst.get("appendPassiveSkillLvs").and_then(|v| v.as_array()),
+    ) {
+        for (i, n) in nums.iter().enumerate() {
+            let num = val_to_u32(Some(n));
+            let lv = lvs.get(i).map(|v| val_to_u32(Some(v))).unwrap_or(0);
+            if num > 0 {
+                pairs.push((num, lv));
+            }
+        }
+    }
+
+    let src_has_arrays = src.get("appendPassiveSkillNums").and_then(|v| v.as_array()).is_some()
+        && src.get("appendPassiveSkillLvs").and_then(|v| v.as_array()).is_some();
+
+    if src_has_arrays {
+        if let (Some(nums), Some(lvs)) = (
+            src.get("appendPassiveSkillNums").and_then(|v| v.as_array()),
+            src.get("appendPassiveSkillLvs").and_then(|v| v.as_array()),
+        ) {
+            for (i, n) in nums.iter().enumerate() {
+                let num = val_to_u32(Some(n));
+                let lv = lvs.get(i).map(|v| val_to_u32(Some(v))).unwrap_or(0);
+                if num == 0 {
+                    continue;
+                }
+                if let Some(slot) = pairs.iter_mut().find(|(pn, _)| *pn == num) {
+                    slot.1 = lv;
+                } else {
+                    pairs.push((num, lv));
+                }
+            }
+        }
+    }
+
+    for (fk, fv) in src {
+        if src_has_arrays && (fk == "appendPassiveSkillNums" || fk == "appendPassiveSkillLvs") {
+            continue;
+        }
+        dst.insert(fk.clone(), fv.clone());
+    }
+
+    if src_has_arrays {
+        let merged_nums: Vec<Value> = pairs.iter().map(|(n, _)| Value::from(*n)).collect();
+        let merged_lvs: Vec<Value> = pairs.iter().map(|(_, l)| Value::from(*l)).collect();
+        dst.insert("appendPassiveSkillNums".to_string(), Value::Array(merged_nums));
+        dst.insert("appendPassiveSkillLvs".to_string(), Value::Array(merged_lvs));
+    }
+}
+
+fn upsert_raw_table_rows(
+    base_replaced: &mut serde_json::Map<String, Value>,
+    table: &str,
+    incoming_arr: &[Value],
+) {
+    if incoming_arr.is_empty() {
+        return;
+    }
+    let target_entry = base_replaced
+        .entry(table.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let existing_arr = match target_entry.as_array_mut() {
+        Some(a) => a,
+        None => return,
+    };
+
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, row) in existing_arr.iter().enumerate() {
+        if let Some(k) = raw_table_row_key(table, row) {
+            key_to_idx.insert(k, idx);
+        }
+    }
+
+    for new_row in incoming_arr {
+        if table == "userGame" && !existing_arr.is_empty() {
+            if let (Some(dst), Some(src)) =
+                (existing_arr[0].as_object_mut(), new_row.as_object())
+            {
+                for (fk, fv) in src {
+                    dst.insert(fk.clone(), fv.clone());
+                }
+            } else {
+                existing_arr[0] = new_row.clone();
+            }
+            continue;
+        }
+        if let Some(k) = raw_table_row_key(table, new_row) {
+            if let Some(&idx) = key_to_idx.get(&k) {
+                if let (Some(dst), Some(src)) =
+                    (existing_arr[idx].as_object_mut(), new_row.as_object())
+                {
+                    if table == "userSvtAppendPassiveSkillLv" && k.starts_with("arr:") {
+                        merge_append_parallel_arrays(dst, src);
+                    } else {
+                        for (fk, fv) in src {
+                            dst.insert(fk.clone(), fv.clone());
+                        }
+                    }
+                } else {
+                    existing_arr[idx] = new_row.clone();
+                }
+            } else {
+                key_to_idx.insert(k, existing_arr.len());
+                existing_arr.push(new_row.clone());
+            }
+        } else {
+            existing_arr.push(new_row.clone());
+        }
+    }
+}
+
 /// Merge an incremental `ac.php` response (`cache.replaced`, `cache.updated`, `cache.deleted`)
 /// into the latest sanitized full `ac.php` JSON so exported raw packets always reflect the
 /// latest post-battle / upgrade / gacha state without needing a full re-login.
@@ -1399,17 +1761,24 @@ pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Opti
     let inc_updated = inc_cache.get("updated").and_then(|v| v.as_object());
     let inc_deleted = inc_cache.get("deleted").and_then(|v| v.as_object());
 
-    let has_relevant = [inc_replaced, inc_updated, inc_deleted]
-        .iter()
-        .flatten()
-        .any(|sec| {
-            TRACKED_INCREMENTAL_TABLES.iter().any(|t| {
-                sec.get(*t)
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-            })
-        });
+    // Explicit empty `cache.replaced.userPresentBox: []` IS a valid delta meaning Present Box became empty (R05)
+    let has_explicit_present_box_replace = inc_replaced
+        .and_then(|r| r.get("userPresentBox"))
+        .and_then(|v| v.as_array())
+        .is_some();
+
+    let has_relevant = has_explicit_present_box_replace
+        || [inc_replaced, inc_updated, inc_deleted]
+            .iter()
+            .flatten()
+            .any(|sec| {
+                TRACKED_INCREMENTAL_TABLES.iter().any(|t| {
+                    sec.get(*t)
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                })
+            });
     if !has_relevant {
         return Ok(None);
     }
@@ -1431,17 +1800,27 @@ pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Opti
         .as_object_mut()
         .ok_or_else(|| anyhow!("基础抓包 cache.replaced 不是对象"))?;
 
-    // 1. Apply full-table replacements from `cache.replaced`
+    // Tables where `cache.replaced` represents a full-table snapshot rather than a partial row delta (R04).
+    const FULL_SNAPSHOT_REPLACE_TABLES: &[&str] = &[
+        "userPresentBox",
+        "userDeck",
+        "userCommandCode",
+        "userSvtGrand",
+    ];
+
+    // 1. Apply full-snapshot table replacements from `cache.replaced`
     if let Some(rep_map) = inc_replaced {
         for (table, val) in rep_map {
-            // Skip empty array replacements on tables that aren't meant to be wiped by empty deltas
-            // (matches merge_ac_incremental behavior where empty `userItem: []` in unrelated responses is ignored)
-            if let Some(arr) = val.as_array() {
-                if arr.is_empty() && !matches!(table.as_str(), "userPresentBox") {
-                    continue;
+            if FULL_SNAPSHOT_REPLACE_TABLES.contains(&table.as_str()) {
+                if let Some(arr) = val.as_array() {
+                    if arr.is_empty() && table != "userPresentBox" {
+                        continue;
+                    }
                 }
+                base_replaced.insert(table.clone(), val.clone());
+            } else if !val.is_array() {
+                base_replaced.insert(table.clone(), val.clone());
             }
-            base_replaced.insert(table.clone(), val.clone());
         }
     }
 
@@ -1470,59 +1849,23 @@ pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Opti
         }
     }
 
-    // 3. Apply row-level upserts from `cache.updated`
+    // 3. Apply row-level upserts from partial `cache.replaced` entity tables (R04)
+    if let Some(rep_map) = inc_replaced {
+        for (table, val) in rep_map {
+            if FULL_SNAPSHOT_REPLACE_TABLES.contains(&table.as_str()) {
+                continue;
+            }
+            if let Some(arr) = val.as_array() {
+                upsert_raw_table_rows(base_replaced, table, arr);
+            }
+        }
+    }
+
+    // 4. Apply row-level upserts from `cache.updated`
     if let Some(upd_map) = inc_updated {
         for (table, val) in upd_map {
-            let upd_arr = match val.as_array() {
-                Some(a) if !a.is_empty() => a,
-                _ => continue,
-            };
-            let target_entry = base_replaced
-                .entry(table.clone())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            let existing_arr = match target_entry.as_array_mut() {
-                Some(a) => a,
-                None => continue,
-            };
-
-            let mut key_to_idx: HashMap<String, usize> = HashMap::new();
-            for (idx, row) in existing_arr.iter().enumerate() {
-                if let Some(k) = raw_table_row_key(table, row) {
-                    key_to_idx.insert(k, idx);
-                }
-            }
-
-            for new_row in upd_arr {
-                if table == "userGame" && !existing_arr.is_empty() {
-                    if let (Some(dst), Some(src)) =
-                        (existing_arr[0].as_object_mut(), new_row.as_object())
-                    {
-                        for (fk, fv) in src {
-                            dst.insert(fk.clone(), fv.clone());
-                        }
-                    } else {
-                        existing_arr[0] = new_row.clone();
-                    }
-                    continue;
-                }
-                if let Some(k) = raw_table_row_key(table, new_row) {
-                    if let Some(&idx) = key_to_idx.get(&k) {
-                        if let (Some(dst), Some(src)) =
-                            (existing_arr[idx].as_object_mut(), new_row.as_object())
-                        {
-                            for (fk, fv) in src {
-                                dst.insert(fk.clone(), fv.clone());
-                            }
-                        } else {
-                            existing_arr[idx] = new_row.clone();
-                        }
-                    } else {
-                        key_to_idx.insert(k, existing_arr.len());
-                        existing_arr.push(new_row.clone());
-                    }
-                } else {
-                    existing_arr.push(new_row.clone());
-                }
+            if let Some(arr) = val.as_array() {
+                upsert_raw_table_rows(base_replaced, table, arr);
             }
         }
     }
@@ -2095,5 +2438,289 @@ mod tests {
             reparsed.items.iter().find(|i| i.id == 6502).unwrap().warehouse,
             2
         );
+    }
+
+    #[test]
+    fn test_r03_incremental_ce_exp_fou_instance_add_move_and_delete() {
+        let full_pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主A", "lv": 150, "friendCode": "100100100100" }],
+                    "userSvt": [
+                        { "id": "1001", "svtId": 100100, "lv": 90 },
+                        { "id": "ce1", "svtId": 9400001, "lv": 80, "limitCount": 4, "atk": 1500, "hp": 1500, "isLock": 1 },
+                        { "id": "exp1", "svtId": 9701500, "lv": 1 },
+                        { "id": "fou1", "svtId": 9500100, "lv": 1 }
+                    ],
+                    "userSvtCollection": [{ "svtId": 100100, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": []
+                }
+            }
+        }"#;
+        let base = parse_ac_response(full_pkt, "proxy", "full").unwrap();
+        assert_eq!(base.ce_holdings.len(), 1);
+        assert_eq!(base.ce_holdings[0].warehouse_total, 1);
+        assert_eq!(base.ce_holdings[0].warehouse_mlb, 1);
+        assert_eq!(base.ce_holdings[0].best_lv, 80);
+        assert_eq!(base.exp_cards[0].warehouse, 1);
+        assert_eq!(base.fou_cards[0].warehouse, 1);
+
+        // Step 1: Add 2nd loose CE copy in warehouse + add EXP in storage + add Fou in warehouse
+        let inc_add = r#"{
+            "cache": {
+                "updated": {
+                    "userSvt": [
+                        { "id": "ce2", "svtId": 9400001, "lv": 20, "limitCount": 0, "atk": 500, "hp": 500, "isLock": 0 },
+                        { "id": "fou2", "svtId": 9500100, "lv": 1 }
+                    ],
+                    "userSvtStorage": [
+                        { "id": "exp2", "svtId": 9701500, "lv": 1 }
+                    ]
+                }
+            }
+        }"#;
+        let after_add = merge_ac_incremental(&base, inc_add, "inc1")
+            .unwrap()
+            .unwrap();
+        let ce = after_add.ce_holdings.iter().find(|c| c.ce_id == 9400001).unwrap();
+        assert_eq!(ce.warehouse_total, 2);
+        assert_eq!(ce.warehouse_mlb, 1);
+        assert_eq!(ce.warehouse_loose, 1);
+        assert_eq!(ce.warehouse_locked, 1);
+        assert_eq!(ce.best_lv, 80);
+        assert_eq!(after_add.exp_cards[0].warehouse, 1);
+        assert_eq!(after_add.exp_cards[0].storage, 1);
+        assert_eq!(after_add.fou_cards[0].warehouse, 2);
+
+        // Step 2: Delete highest-level CE copy (ce1), move ce2 to storage, consume exp1 & fou1
+        let inc_del_move = r#"{
+            "cache": {
+                "deleted": {
+                    "userSvt": [{ "id": "ce1" }, { "id": "ce2" }, { "id": "exp1" }, { "id": "fou1" }]
+                },
+                "updated": {
+                    "userSvtStorage": [
+                        { "id": "ce2", "svtId": 9400001, "lv": 20, "limitCount": 0, "atk": 500, "hp": 500, "isLock": 0 }
+                    ]
+                }
+            }
+        }"#;
+        let after_del = merge_ac_incremental(&after_add, inc_del_move, "inc2")
+            .unwrap()
+            .unwrap();
+        let ce2 = after_del.ce_holdings.iter().find(|c| c.ce_id == 9400001).unwrap();
+        assert_eq!(ce2.warehouse_total, 0);
+        assert_eq!(ce2.storage_total, 1);
+        assert_eq!(ce2.storage_loose, 1);
+        assert_eq!(ce2.best_lv, 20, "best_lv must recompute after deleting higher-level copy");
+        assert_eq!(after_del.exp_cards[0].warehouse, 0);
+        assert_eq!(after_del.exp_cards[0].storage, 1);
+        assert_eq!(after_del.fou_cards[0].warehouse, 1);
+    }
+
+    #[test]
+    fn test_r04_partial_cache_replaced_preserves_unchanged_items_in_raw_export() {
+        let full_pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主A", "lv": 150 }],
+                    "userSvt": [{ "id": "1001", "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 100100, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": [
+                        { "itemId": 6501, "num": 10 },
+                        { "itemId": 6502, "num": 50 }
+                    ]
+                }
+            }
+        }"#;
+        let base_acc = parse_ac_response(full_pkt, "proxy", "full").unwrap();
+        let base_raw = sanitize_raw_ac_packet(full_pkt).unwrap();
+
+        // Partial cache.replaced.userItem only mentions item 6501
+        let partial_rep = r#"{
+            "cache": {
+                "replaced": {
+                    "userItem": [{ "itemId": 6501, "num": 15 }]
+                }
+            }
+        }"#;
+        let merged_acc = merge_ac_incremental(&base_acc, partial_rep, "inc")
+            .unwrap()
+            .unwrap();
+        let merged_raw = merge_raw_ac_incremental(&base_raw, partial_rep)
+            .unwrap()
+            .unwrap();
+        let reparsed = parse_ac_response(
+            &serde_json::to_string(&merged_raw).unwrap(),
+            "manual",
+            "exp",
+        )
+        .unwrap();
+
+        for acc in [&merged_acc, &reparsed] {
+            assert_eq!(acc.items.iter().find(|i| i.id == 6501).unwrap().warehouse, 15);
+            assert_eq!(
+                acc.items.iter().find(|i| i.id == 6502).unwrap().warehouse,
+                50,
+                "Unchanged item 6502 must survive partial cache.replaced.userItem"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r05_present_box_dedup_delete_and_explicit_empty_replace() {
+        let full_pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主A", "lv": 150 }],
+                    "userSvt": [{ "id": "1001", "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 100100, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": [{ "itemId": 6501, "num": 10 }],
+                    "userPresentBox": [
+                        { "id": "pb1", "giftType": 2, "objectId": 6501, "num": 3 },
+                        { "id": "pb2", "giftType": 1, "objectId": 9400001, "num": 1 }
+                    ]
+                }
+            }
+        }"#;
+        let base_acc = parse_ac_response(full_pkt, "proxy", "full").unwrap();
+        let base_raw = sanitize_raw_ac_packet(full_pkt).unwrap();
+        assert_eq!(base_acc.items.iter().find(|i| i.id == 6501).unwrap().present_box, 3);
+        assert_eq!(base_acc.ce_holdings.iter().find(|c| c.ce_id == 9400001).unwrap().present_box, 1);
+
+        // 1. Re-sending pb1 in updated.userPresentBox MUST NOT double-count (3 stays 3, not 6!)
+        let dup_upd = r#"{
+            "cache": {
+                "updated": {
+                    "userPresentBox": [
+                        { "id": "pb1", "giftType": 2, "objectId": 6501, "num": 3 }
+                    ]
+                }
+            }
+        }"#;
+        let after_dup = merge_ac_incremental(&base_acc, dup_upd, "dup").unwrap().unwrap();
+        assert_eq!(after_dup.items.iter().find(|i| i.id == 6501).unwrap().present_box, 3);
+        assert_eq!(after_dup.items.iter().find(|i| i.id == 6501).unwrap().warehouse, 10);
+
+        // 2. deleted.userPresentBox removes pb2 while keeping pb1
+        let del_pb = r#"{
+            "cache": {
+                "deleted": {
+                    "userPresentBox": [{ "id": "pb2" }]
+                }
+            }
+        }"#;
+        let after_del = merge_ac_incremental(&after_dup, del_pb, "del").unwrap().unwrap();
+        assert!(after_del.ce_holdings.iter().find(|c| c.ce_id == 9400001).is_none());
+        assert_eq!(after_del.items.iter().find(|i| i.id == 6501).unwrap().present_box, 3);
+
+        // 3. Explicit empty cache.replaced.userPresentBox: [] MUST clear both parsed account AND raw export!
+        let empty_pb = r#"{
+            "cache": {
+                "replaced": {
+                    "userPresentBox": []
+                }
+            }
+        }"#;
+        let cleared_acc = merge_ac_incremental(&after_del, empty_pb, "empty")
+            .unwrap()
+            .expect("empty replaced.userPresentBox must not be skipped");
+        assert_eq!(cleared_acc.items.iter().find(|i| i.id == 6501).unwrap().present_box, 0);
+        assert_eq!(cleared_acc.items.iter().find(|i| i.id == 6501).unwrap().warehouse, 10);
+        assert!(cleared_acc.present_box_entries.is_empty());
+
+        let cleared_raw = merge_raw_ac_incremental(&base_raw, empty_pb)
+            .unwrap()
+            .expect("empty replaced.userPresentBox must update raw packet too");
+        assert_eq!(
+            cleared_raw["cache"]["replaced"]["userPresentBox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_r06_append_skill_parallel_array_updates_in_place_without_duplicates() {
+        let full_pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主A", "lv": 150 }],
+                    "userSvt": [{ "id": "1001", "svtId": 704000, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 704000, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": [],
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "1001", "appendPassiveSkillNums": [100, 101], "appendPassiveSkillLvs": [1, 10] }
+                    ]
+                }
+            }
+        }"#;
+        let base_raw = sanitize_raw_ac_packet(full_pkt).unwrap();
+
+        // Incremental upgrade of A1 (100 -> Lv.10) and unlock A5 (104 -> Lv.6)
+        let inc1 = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "1001", "appendPassiveSkillNums": [100, 104], "appendPassiveSkillLvs": [10, 6] }
+                    ]
+                }
+            }
+        }"#;
+        let merged1 = merge_raw_ac_incremental(&base_raw, inc1).unwrap().unwrap();
+        let rows1 = merged1["cache"]["replaced"]["userSvtAppendPassiveSkillLv"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows1.len(), 1, "Must NOT push duplicate parallel-array rows");
+
+        // Second incremental upgrade of A5 (104 -> Lv.10)
+        let inc2 = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtAppendPassiveSkillLv": [
+                        { "userSvtId": "1001", "appendPassiveSkillNums": [104], "appendPassiveSkillLvs": [10] }
+                    ]
+                }
+            }
+        }"#;
+        let merged2 = merge_raw_ac_incremental(&merged1, inc2).unwrap().unwrap();
+        let rows2 = merged2["cache"]["replaced"]["userSvtAppendPassiveSkillLv"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows2.len(), 1, "Repeated upgrades must keep row count at 1");
+
+        // Re-parse exported raw JSON -> verify A1=10, A2=10, A5=10 all intact!
+        let reparsed = parse_ac_response(
+            &serde_json::to_string(&merged2).unwrap(),
+            "manual",
+            "exp",
+        )
+        .unwrap();
+        assert_eq!(reparsed.owned_servants[0].append_skill_lvs, vec![10, 10, 0, 0, 10]);
+    }
+
+    #[test]
+    fn test_cross_account_incremental_packet_is_rejected() {
+        let full_pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "大号", "lv": 170, "friendCode": "100100100100" }],
+                    "userSvt": [{ "id": "1", "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 100100, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": []
+                }
+            }
+        }"#;
+        let base_acc = parse_ac_response(full_pkt, "proxy", "full").unwrap();
+        let other_acc_inc = r#"{
+            "cache": {
+                "updated": {
+                    "userGame": [{ "userId": 2002, "friendCode": "200200200200", "qp": 123 }]
+                }
+            }
+        }"#;
+        let res = merge_ac_incremental(&base_acc, other_acc_inc, "inc").unwrap();
+        assert!(res.is_none(), "Incremental packet from another account must be rejected");
     }
 }

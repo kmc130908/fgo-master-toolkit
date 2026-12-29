@@ -421,7 +421,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     "-";
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div className="flex flex-col h-full overflow-clip">
       {/* Top Action Bar */}
       <div
         className="px-4 py-2.5 border-b chaldea-divider flex items-center justify-between gap-2 shrink-0"
@@ -576,7 +576,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
       </div>
 
       {/* Main Scrollable Detail Body */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4 anim-soft-fade">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4 anim-soft-fade">
         {/* Form / Costume / Transformation Switcher Bar (Mash, Ptolemaios, Jekyll/Hyde, Aoko, Melusine, etc.) */}
         {forms.length > 1 && (
           <div
