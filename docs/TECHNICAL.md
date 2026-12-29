@@ -215,4 +215,5 @@ npm run tauri build -- --no-bundle
 ### 发布流程备忘
 1. 完成前后端单测与 `npm run tauri build` 编译，将产物复制为 `E:\FGO御主工具箱\FGO御主工具箱.exe`；
 2. 提交代码并打版本标签（如 `git tag -a v0.8.3 -m "v0.8.3"`），执行 `git push origin main && git push origin v0.8.3`；
-3. 本机未安装 `gh` CLI 时，可直接通过内置浏览器打开 `https://github.com/kmc130908/fgo-master-toolkit/releases/new?tag=v0.8.3` 填写更新日志、上传 `FGO-Master-Toolkit_v0.8.3.exe` 并发布正式 Release。
+3. 本机未安装 `gh` CLI 时，可直接通过内置浏览器打开 `https://github.com/kmc130908/fgo-master-toolkit/releases/new?tag=v0.8.3` 填写更新日志、上传 `FGO-Master-Toolkit_v0.8.3.exe` 并发布正式 Release；
+4. 通过内置浏览器打开百度网盘目录 `全部文件 / Vibe / FGO御主工具箱-新`，上传中文命名版本包 `FGO御主工具箱_v<version>.exe`（如 `FGO御主工具箱_v0.8.3.exe`）完成同步。
