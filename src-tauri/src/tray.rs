@@ -1,19 +1,29 @@
 use crate::db::Database;
 use crate::AppState;
+#[cfg(desktop)]
 use std::sync::atomic::Ordering;
+#[cfg(desktop)]
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
+#[cfg(desktop)]
+use tauri::{Emitter, Manager};
 
+#[cfg(desktop)]
 pub const TRAY_ID: &str = "main-tray";
 pub const KV_WINDOW_CLOSE_BEHAVIOR: &str = "window_close_behavior";
 pub const CLOSE_BEHAVIOR_EXIT: &str = "exit";
 pub const CLOSE_BEHAVIOR_TRAY: &str = "tray";
 pub const CLOSE_BEHAVIOR_LIGHTWEIGHT: &str = "lightweight";
 
+#[cfg(desktop)]
 const MENU_SHOW: &str = "show";
+#[cfg(desktop)]
 const MENU_LIGHTWEIGHT: &str = "lightweight";
+#[cfg(desktop)]
 const MENU_STOP_PROXY: &str = "stop_proxy";
+#[cfg(desktop)]
 const MENU_QUIT: &str = "quit";
 
 pub fn normalize_close_behavior(raw: &str) -> Result<&'static str, String> {
@@ -46,6 +56,7 @@ pub fn save_close_behavior(db: &Database, raw: &str) -> Result<String, String> {
 
 /// Atomically persist only window geometry fields so concurrent quest/theme saves are never overwritten (R10).
 /// Skips minimized or already-hidden windows so bogus/zero dimensions never overwrite valid saved geometry.
+#[cfg(desktop)]
 pub fn save_main_window_geometry(window: &tauri::WebviewWindow, db: &Database) {
     if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
         return;
@@ -76,6 +87,7 @@ pub fn save_main_window_geometry(window: &tauri::WebviewWindow, db: &Database) {
     });
 }
 
+#[cfg(desktop)]
 pub fn build_tray_tooltip(proxy_running: bool, in_lightweight: bool) -> &'static str {
     match (proxy_running, in_lightweight) {
         (false, false) => "FGO 御主工具箱",
@@ -85,6 +97,7 @@ pub fn build_tray_tooltip(proxy_running: bool, in_lightweight: bool) -> &'static
     }
 }
 
+#[cfg(desktop)]
 pub fn refresh_tray_tooltip(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let state = app.state::<AppState>();
@@ -93,6 +106,9 @@ pub fn refresh_tray_tooltip(app: &AppHandle) {
         let _ = tray.set_tooltip(Some(build_tray_tooltip(proxy_running, in_lightweight)));
     }
 }
+
+#[cfg(not(desktop))]
+pub fn refresh_tray_tooltip(_app: &AppHandle) {}
 
 /// Release process Working Set pages back to the OS on Windows after large JSON parses or WebView2 teardown.
 #[cfg(windows)]
@@ -128,6 +144,7 @@ pub fn release_background_memory(state: &AppState) {
 
 /// Schedule a follow-up memory trim ~600ms after WebView2 window destruction so pages freed
 /// asynchronously during COM/WebView2 teardown are also returned to the OS.
+#[cfg(desktop)]
 pub fn schedule_post_destroy_memory_trim(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -140,6 +157,7 @@ pub fn schedule_post_destroy_memory_trim(app: AppHandle) {
 
 /// Enter true Lightweight Mode: persist window geometry, destroy the WebView2 `"main"` window to release
 /// UI memory, and keep the Rust background process (proxy + folder watcher + SQLite) alive in the tray.
+#[cfg(desktop)]
 pub fn enter_lightweight_mode_inner(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let has_main = if let Some(win) = app.get_webview_window("main") {
@@ -186,6 +204,7 @@ pub fn enter_lightweight_mode_inner(app: &AppHandle) -> Result<(), String> {
 
 /// Show existing `"main"` window (unminimizing if needed) or recreate it cleanly from config when waking
 /// from true Lightweight Mode, applying saved window size/maximize state without startup flash.
+#[cfg(desktop)]
 pub fn show_or_recreate_main_window(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
 
@@ -250,6 +269,7 @@ pub fn show_or_recreate_main_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(desktop)]
 pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, MENU_SHOW, "打开主界面", true, None::<&str>)?;
     let lightweight_item = MenuItem::with_id(
@@ -342,7 +362,17 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(not(desktop))]
+pub fn enter_lightweight_mode_inner(_app: &AppHandle) -> Result<(), String> {
+    Err("移动端不支持轻量托盘模式".to_string())
+}
+
+#[cfg(not(desktop))]
+pub fn setup_tray(_app: &tauri::App) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { hasJapaneseKana, translateFgoJpEffect } from "./fgoJpTranslate.ts";
 import {
   OFFICIAL_CLASS_ORDER,
   applyCeSelectionToSlots,
@@ -1725,4 +1726,43 @@ test("v0.8.4 R08/R09/R10: custom team preserves costOverride, quick toggle clear
   };
   assert.equal(countOwnedUniqueServants(mockAccount), 3);
   assert.equal(countOwnedUniqueServants(null), 0);
+});
+
+test("Offline FGO JP -> CN effect translator handles skills, NPs, and CEs while leaving CN untouched", () => {
+  // CN text untouched
+  const cnText = "自身的Arts指令卡性能提升10% & 以NP已达50%的状态开始战斗[最大解放]";
+  assert.equal(hasJapaneseKana(cnText), false);
+  assert.equal(translateFgoJpEffect(cnText), cnText);
+
+  // JP CE effect
+  const jpCe =
+    "自身のArtsカード性能を10%アップ＆NPを50%チャージした状態でバトルを開始する[最大解放]";
+  assert.equal(hasJapaneseKana(jpCe), true);
+  const translatedCe = translateFgoJpEffect(jpCe);
+  assert.ok(translatedCe.includes("蓝卡性能提升10%"), translatedCe);
+  assert.ok(translatedCe.includes("以NP已达50%的状态开始战斗"), translatedCe);
+
+  // JP Bond CE & Drop CE effects (must reorder value + verb cleanly with ZERO leftover kana!)
+  const jpBondCe =
+    "クエストクリア時に得られる絆ポイントを20%増やす＆〔人類の脅威〕特攻状態を付与";
+  const translatedBond = translateFgoJpEffect(jpBondCe);
+  assert.ok(translatedBond.includes("关卡通关时获得的羁绊点数增加20%"), translatedBond);
+  assert.ok(translatedBond.includes("〔人类威胁〕"), translatedBond);
+  assert.equal(hasJapaneseKana(translatedBond), false, `Leftover kana: ${translatedBond}`);
+
+  const jpDropCe = "イベントアイテムのドロップ獲得数を2個増やす＆〔シャドウサーヴァント〕特攻";
+  const translatedDrop = translateFgoJpEffect(jpDropCe);
+  assert.ok(translatedDrop.includes("掉落获得数增加2个"), translatedDrop);
+  assert.ok(translatedDrop.includes("〔影从者〕"), translatedDrop);
+  assert.equal(hasJapaneseKana(translatedDrop), false, `Leftover kana: ${translatedDrop}`);
+
+  // JP NP description
+  const jpNp =
+    "敵全体に強力な〔神性〕特攻攻撃＜オーバーチャージで特攻威力アップ＞＆味方全体の攻撃力をアップ(3ターン)";
+  const translatedNp = translateFgoJpEffect(jpNp);
+  assert.ok(translatedNp.includes("敌方全体"), translatedNp);
+  assert.ok(translatedNp.includes("特攻攻击"), translatedNp);
+  assert.ok(translatedNp.includes("<OC时特攻威力提升>"), translatedNp);
+  assert.ok(translatedNp.includes("3回合"), translatedNp);
+  assert.equal(hasJapaneseKana(translatedNp), false, `Leftover kana: ${translatedNp}`);
 });

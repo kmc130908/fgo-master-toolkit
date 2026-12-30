@@ -73,6 +73,12 @@ export interface IdCountLocations {
   presentBox: number;
 }
 
+export interface CommandCodeEngraving {
+  svtId: number;
+  /** 0-based card index in servant's 5-card deck (0..4) */
+  cardIndex: number;
+}
+
 export interface ParsedAccount {
   accountKey?: string;
   userInfo: MasterUserInfo;
@@ -89,6 +95,7 @@ export interface ParsedAccount {
   items?: IdCountLocations[];
   servantCoins?: Record<string, number>;
   commandCodes?: Record<string, number>;
+  commandCodeEngravings?: Record<string, CommandCodeEngraving[]>;
   hasFullInventory?: boolean;
   importedAt: string;
   sourceType: string;
@@ -401,6 +408,8 @@ export interface MasterItem {
     | string;
   icon: string;
   background: string;
+  /** Optional expiration unix timestamp (seconds) for timed batches like Starlight Teapots */
+  endedAt?: number;
 }
 
 export interface MasterCommandCode {
@@ -409,6 +418,10 @@ export interface MasterCommandCode {
   name: string;
   rarity: number;
   face: string;
+  charaGraph?: string;
+  detail?: string;
+  comment?: string;
+  illustrator?: string;
 }
 
 export interface EventServantBonus {

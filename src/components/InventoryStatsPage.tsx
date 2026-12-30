@@ -1,17 +1,23 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
   Box,
   Coins,
+  Copy,
+  Download,
   Gem,
   Gift,
   Layers,
   Search,
+  Shield,
   Sparkles,
   Swords,
+  X,
 } from "lucide-react";
 import {
+  CommandCodeEngraving,
   EnrichedServant,
   MasterCommandCode,
   MasterEquip,
@@ -23,10 +29,17 @@ import {
   OFFICIAL_CLASS_ORDER,
   getClassFilterKey,
 } from "../utils/bondCalc";
+import { translateFgoJpEffect } from "../utils/fgoJpTranslate";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
 import { AppCheckbox } from "./AppCheckbox";
 import { LoadMoreBar } from "./LoadMoreBar";
+import {
+  copyImageUrlToClipboard,
+  isGlobalContextMenuOpen,
+  saveImageUrlToDisk,
+  useContextMenu,
+} from "./GlobalContextMenu";
 
 interface InventoryStatsPageProps {
   account: ParsedAccount | null;
@@ -35,9 +48,21 @@ interface InventoryStatsPageProps {
   items: MasterItem[];
   commandCodes: MasterCommandCode[];
   onOpenImport: () => void;
+  onResetScroll?: () => void;
 }
 
-type StatsSubTab = "warehouse" | "materials" | "coins_cc";
+type StatsSubTab = "warehouse" | "materials" | "coins" | "cc";
+
+const PERMANENT_ITEM_TS = 2_000_000_000;
+
+function formatItemExpiry(endedAt?: number): string | null {
+  if (!endedAt || endedAt <= 0 || endedAt >= PERMANENT_ITEM_TS) return null;
+  const d = new Date(endedAt * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
 
 const CLASS_ORDER: readonly string[] = OFFICIAL_CLASS_ORDER;
 
@@ -93,8 +118,15 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   items,
   commandCodes,
   onOpenImport,
+  onResetScroll,
 }) => {
   const [subTab, setSubTab] = useState<StatsSubTab>("warehouse");
+
+  const handleSelectSubTab = (next: StatsSubTab) => {
+    if (next === subTab) return;
+    setSubTab(next);
+    onResetScroll?.();
+  };
 
   // Material tab controls
   const [itemCat, setItemCat] = useState<string>("all");
@@ -107,8 +139,11 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   // Coin & CC controls
   const [coinSearch, setCoinSearch] = useState("");
   const [ccSearch, setCcSearch] = useState("");
+  const [ccOnlyEngraved, setCcOnlyEngraved] = useState(false);
+  const [detailCc, setDetailCc] = useState<MasterCommandCode | null>(null);
   const [coinLimit, setCoinLimit] = useState(120);
   const [ccLimit, setCcLimit] = useState(120);
+  const { openContextMenu, showMenuToast } = useContextMenu();
 
   useEffect(() => {
     setCoinLimit(120);
@@ -116,7 +151,29 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
 
   useEffect(() => {
     setCcLimit(120);
-  }, [ccSearch]);
+  }, [ccSearch, ccOnlyEngraved]);
+
+  useEffect(() => {
+    if (!detailCc) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (isGlobalContextMenuOpen()) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setDetailCc(null);
+      }
+    };
+    const onAndroidBack = (e: Event) => {
+      e.preventDefault();
+      setDetailCc(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("fgo-android-back", onAndroidBack);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("fgo-android-back", onAndroidBack);
+    };
+  }, [detailCc]);
 
   const equipMap = useMemo(() => {
     const m = new Map<number, MasterEquip>();
@@ -451,6 +508,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   const filteredItems = useMemo(() => {
     const q = itemSearch.trim().toLowerCase();
     const ug = account?.userInfo;
+    const nowSec = Math.floor(Date.now() / 1000);
     const list = effectiveItems
       .map((it) => {
         const c = itemCountMap.get(it.id) ?? { warehouse: 0, presentBox: 0 };
@@ -462,16 +520,27 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           else if (it.id === 3) warehouse = ug.mana ?? 0;
           else if (it.id === 18) warehouse = ug.rarePri ?? 0;
         }
+        const endedAt = it.endedAt ?? 0;
+        const isExpired =
+          (it.itemType === "friendshipUpItem" || it.itemType === "itemSelect") &&
+          endedAt > 0 &&
+          endedAt < nowSec;
         return {
           item: it,
           warehouse,
           presentBox: c.presentBox,
           total: warehouse + c.presentBox,
+          isExpired,
+          expiryLabel:
+            it.itemType === "friendshipUpItem" || it.itemType === "itemSelect"
+              ? formatItemExpiry(endedAt)
+              : null,
         };
       })
       .filter((r) => {
-        // Filter out internal split-stone entries (id 6/7) and zero-count legacy raid/event RP riceballs or duplicate fragment slots
+        // Filter out internal split-stone entries (id 6/7), expired timed teapot/ticket batches, and zero-count legacy entries
         if (r.item.id === 6 || r.item.id === 7) return false;
+        if (r.isExpired) return false;
         if (r.item.itemType === "rpAdd" && r.total === 0) return false;
         if (
           r.item.itemType === "stoneFragments" &&
@@ -535,9 +604,11 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
 
   const ccStats = useMemo(() => {
     const heldMap = account?.commandCodes ?? {};
+    const engMap = account?.commandCodeEngravings ?? {};
     const byRarity: Record<number, { ownedKinds: number; totalCopies: number; masterTotal: number }> = {};
     let totalOwnedKinds = 0;
     let totalCopies = 0;
+    let totalEngravedCount = 0;
     for (const cc of commandCodes) {
       if (!byRarity[cc.rarity]) {
         byRarity[cc.rarity] = { ownedKinds: 0, totalCopies: 0, masterTotal: 0 };
@@ -550,15 +621,39 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         totalOwnedKinds++;
         totalCopies += c;
       }
+      const engs = engMap[String(cc.id)] ?? [];
+      totalEngravedCount += engs.length;
     }
     const q = ccSearch.trim().toLowerCase();
     const list = commandCodes
-      .map((cc) => ({ cc, count: heldMap[String(cc.id)] ?? 0 }))
-      .filter((r) => !q || r.cc.name.toLowerCase().includes(q))
-      .sort((a, b) => (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0) || b.cc.rarity - a.cc.rarity || b.cc.collectionNo - a.cc.collectionNo);
+      .map((cc) => {
+        const count = heldMap[String(cc.id)] ?? 0;
+        const engravings: CommandCodeEngraving[] = engMap[String(cc.id)] ?? [];
+        return { cc, count, engravings };
+      })
+      .filter((r) => {
+        if (ccOnlyEngraved && r.engravings.length === 0) return false;
+        if (!q) return true;
+        const effectText = translateFgoJpEffect(r.cc.detail ?? "").toLowerCase();
+        const engNames = r.engravings
+          .map((e) => servantMap.get(e.svtId)?.master.name ?? "")
+          .join(" ")
+          .toLowerCase();
+        return (
+          r.cc.name.toLowerCase().includes(q) ||
+          effectText.includes(q) ||
+          engNames.includes(q)
+        );
+      })
+      .sort(
+        (a, b) =>
+          (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0) ||
+          b.cc.rarity - a.cc.rarity ||
+          b.cc.collectionNo - a.cc.collectionNo
+      );
 
-    return { byRarity, totalOwnedKinds, totalCopies, list };
-  }, [account, commandCodes, ccSearch]);
+    return { byRarity, totalOwnedKinds, totalCopies, totalEngravedCount, list };
+  }, [account, commandCodes, ccSearch, ccOnlyEngraved, servantMap]);
 
   if (!account) {
     return (
@@ -672,7 +767,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           style={{ background: "var(--bg-control)" }}
         >
           <button
-            onClick={() => setSubTab("warehouse")}
+            onClick={() => handleSelectSubTab("warehouse")}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
               subTab === "warehouse"
@@ -688,7 +783,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             仓库 / 保管室 / 礼物箱总览
           </button>
           <button
-            onClick={() => setSubTab("materials")}
+            onClick={() => handleSelectSubTab("materials")}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
               subTab === "materials"
@@ -704,10 +799,26 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             材料与道具库存 ({items.length})
           </button>
           <button
-            onClick={() => setSubTab("coins_cc")}
+            onClick={() => handleSelectSubTab("coins")}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
             style={
-              subTab === "coins_cc"
+              subTab === "coins"
+                ? {
+                    background: "var(--accent-gold-bg)",
+                    color: "var(--accent-gold)",
+                    fontWeight: 600,
+                  }
+                : { color: "var(--text-secondary)" }
+            }
+          >
+            <Coins className="w-4 h-4" />
+            从者硬币 ({coinRows.length})
+          </button>
+          <button
+            onClick={() => handleSelectSubTab("cc")}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
+            style={
+              subTab === "cc"
                 ? {
                     background: "var(--status-bond-bg)",
                     color: "var(--status-bond)",
@@ -716,8 +827,8 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 : { color: "var(--text-secondary)" }
             }
           >
-            <Coins className="w-4 h-4" />
-            从者硬币 & 指令纹章
+            <Shield className="w-4 h-4" />
+            指令纹章 ({ccStats.totalOwnedKinds}/{commandCodes.length})
           </button>
         </div>
 
@@ -1154,7 +1265,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
           </section>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
-            {filteredItems.map(({ item, warehouse, presentBox, total }) => {
+            {filteredItems.map(({ item, warehouse, presentBox, total, expiryLabel }) => {
               const borderVar =
                 item.background === "gold"
                   ? "var(--rarity-5)"
@@ -1171,9 +1282,9 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     total === 0 ? "opacity-50" : ""
                   }`}
                   style={{ borderColor: borderVar }}
-                  title={`${item.name}\n持有：${warehouse.toLocaleString()}${
+                  title={`${item.name} (#${item.id})\n持有：${warehouse.toLocaleString()}${
                     presentBox > 0 ? `\n礼物箱：${presentBox.toLocaleString()}` : ""
-                  }`}
+                  }${expiryLabel ? `\n批次有效期至：${expiryLabel}` : ""}`}
                 >
                   {item.icon && (
                     <img
@@ -1206,6 +1317,22 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     >
                       {item.id === 1 ? formatQp(warehouse) : warehouse.toLocaleString()}
                     </div>
+                    {expiryLabel && (
+                      <div
+                        className="text-[10px] tabular-nums truncate mt-0.5"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        至 {expiryLabel}
+                      </div>
+                    )}
+                    {!expiryLabel && item.itemType === "friendshipUpItem" && (
+                      <div
+                        className="text-[10px] tabular-nums truncate mt-0.5"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        批次 #{item.id}
+                      </div>
+                    )}
                     {presentBox > 0 && (
                       <div
                         className="text-[11px] font-semibold tabular-nums"
@@ -1222,117 +1349,185 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Servant Coins & Command Codes */}
-      {subTab === "coins_cc" && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Servant Coins */}
-          <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-[15px] font-bold" style={{ color: "var(--accent-gold)" }}>
-                  从者硬币库存 ({coinRows.length} 位从者 · 共 {totalCoins.toLocaleString()} 枚)
-                </h3>
-              </div>
-              <div className="relative w-52">
-                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--text-muted)" }} />
-                <input
-                  type="text"
-                  value={coinSearch}
-                  onChange={(e) => setCoinSearch(e.target.value)}
-                  placeholder="搜从者名..."
-                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1.5 text-xs"
-                />
-              </div>
+      {/* TAB 3: Servant Coins (Dedicated full-width tab so outer page scroll & FloatingBackToTop work seamlessly) */}
+      {subTab === "coins" && (
+        <section className="rounded-2xl chaldea-panel p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-bold flex items-center gap-2" style={{ color: "var(--accent-gold)" }}>
+                <Coins className="w-4.5 h-4.5" />
+                从者硬币库存 ({coinRows.length} 位从者 · 共 {totalCoins.toLocaleString()} 枚)
+              </h3>
             </div>
-
-            <div className="max-h-[540px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
-              {coinRows.slice(0, coinLimit).map(({ sid, num, svt }) => (
-                <div
-                  key={sid}
-                  className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm"
-                  style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
+            <div className="relative w-64">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} />
+              <input
+                type="text"
+                value={coinSearch}
+                onChange={(e) => setCoinSearch(e.target.value)}
+                placeholder="搜从者名或编号..."
+                className="w-full rounded-lg chaldea-input pl-8 pr-7 py-1.5 text-xs"
+              />
+              {coinSearch && (
+                <button
+                  type="button"
+                  onClick={() => setCoinSearch("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  style={{ color: "var(--text-muted)" }}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {svt?.master.face && (
-                      <img
-                        src={resolveFgoImageUrl(svt.master.face)}
-                        alt={svt.master.name}
-                        loading="lazy"
-                        className="w-9 h-9 rounded-lg object-cover shrink-0"
-                      />
-                    )}
-                    <div className="min-w-0">
-                      <div className="font-semibold truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
-                        {svt?.master.name ?? `#${sid}`}
-                      </div>
-                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        ★{svt?.master.rarity ?? "?"}
-                      </div>
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+            {coinRows.slice(0, coinLimit).map(({ sid, num, svt }) => (
+              <div
+                key={sid}
+                className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm"
+                style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {svt?.master.face && (
+                    <img
+                      src={resolveFgoImageUrl(svt.master.face)}
+                      alt={svt.master.name}
+                      loading="lazy"
+                      className="w-10 h-10 rounded-lg object-cover shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
+                      {svt?.master.name ?? `#${sid}`}
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      ★{svt?.master.rarity ?? "?"}
                     </div>
                   </div>
-                  <span
-                    className="font-bold tabular-nums shrink-0 text-sm"
-                    style={{ color: num >= 120 ? "var(--accent-gold)" : "var(--text-primary)" }}
-                  >
-                    {num.toLocaleString()} 枚
-                  </span>
                 </div>
-              ))}
-              <LoadMoreBar
-                shown={Math.min(coinLimit, coinRows.length)}
-                total={coinRows.length}
-                step={150}
-                onShowMore={setCoinLimit}
-                unit="位从者"
-              />
-            </div>
-          </section>
-
-          {/* Command Codes */}
-          <section className="rounded-2xl chaldea-panel p-5 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-[15px] font-bold" style={{ color: "var(--accent-cyan)" }}>
-                  指令纹章统计 ({ccStats.totalOwnedKinds}/{commandCodes.length} 种 · 共 {ccStats.totalCopies} 枚)
-                </h3>
+                <span
+                  className="font-bold tabular-nums shrink-0 text-sm"
+                  style={{ color: num >= 120 ? "var(--accent-gold)" : "var(--text-primary)" }}
+                >
+                  {num.toLocaleString()} 枚
+                </span>
               </div>
-              <div className="relative w-52">
-                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--text-muted)" }} />
+            ))}
+          </div>
+          <LoadMoreBar
+            shown={Math.min(coinLimit, coinRows.length)}
+            total={coinRows.length}
+            step={150}
+            onShowMore={setCoinLimit}
+            unit="位从者"
+          />
+        </section>
+      )}
+
+      {/* TAB 4: Command Codes (Dedicated full-width tab so outer page scroll & FloatingBackToTop work seamlessly) */}
+      {subTab === "cc" && (
+        <section className="rounded-2xl chaldea-panel p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-bold flex items-center gap-2" style={{ color: "var(--accent-cyan)" }}>
+                <Shield className="w-4.5 h-4.5" />
+                指令纹章统计 ({ccStats.totalOwnedKinds}/{commandCodes.length} 种 · 共 {ccStats.totalCopies} 枚
+                {ccStats.totalEngravedCount > 0 && ` · 已刻印 ${ccStats.totalEngravedCount} 枚`})
+              </h3>
+              <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                点击任意纹章可查看高清卡面、刻印效果与当前刻印从者
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <AppCheckbox
+                checked={ccOnlyEngraved}
+                onChange={setCcOnlyEngraved}
+                tone="cyan"
+                size="sm"
+                className="h-8 px-2.5"
+                label={`仅看已刻印 (${ccStats.totalEngravedCount})`}
+              />
+              <div className="relative w-64">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} />
                 <input
                   type="text"
                   value={ccSearch}
                   onChange={(e) => setCcSearch(e.target.value)}
-                  placeholder="搜纹章名..."
-                  className="w-full rounded-lg chaldea-input pl-8 pr-2.5 py-1.5 text-xs"
+                  placeholder="搜纹章名 / 效果 / 已刻印从者..."
+                  className="w-full rounded-lg chaldea-input pl-8 pr-7 py-1.5 text-xs"
                 />
+                {ccSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setCcSearch("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
+          </div>
 
-            <div className="flex flex-wrap gap-2 text-xs tabular-nums">
-              {[5, 4, 3, 2, 1].map((r) => {
-                const b = ccStats.byRarity[r];
-                if (!b) return null;
-                return (
-                  <span
-                    key={r}
-                    className="px-3 py-1.5 rounded-lg border"
-                    style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
-                  >
-                    <strong style={{ color: "var(--accent-gold)" }}>★{r}</strong>{" "}
-                    {b.ownedKinds}/{b.masterTotal} 种（{b.totalCopies} 枚）
-                  </span>
-                );
-              })}
-            </div>
+          <div className="flex flex-wrap gap-2 text-xs tabular-nums">
+            {[5, 4, 3, 2, 1].map((r) => {
+              const b = ccStats.byRarity[r];
+              if (!b) return null;
+              return (
+                <span
+                  key={r}
+                  className="px-3 py-1.5 rounded-lg border"
+                  style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
+                >
+                  <strong style={{ color: "var(--accent-gold)" }}>★{r}</strong>{" "}
+                  {b.ownedKinds}/{b.masterTotal} 种（{b.totalCopies} 枚）
+                </span>
+              );
+            })}
+          </div>
 
-            <div className="max-h-[480px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
-              {ccStats.list.slice(0, ccLimit).map(({ cc, count }) => (
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+            {ccStats.list.slice(0, ccLimit).map(({ cc, count, engravings }) => {
+              const firstEngSvt =
+                engravings.length > 0 ? servantMap.get(engravings[0].svtId) : null;
+              return (
                 <div
                   key={cc.id}
-                  className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm ${
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setDetailCc(cc)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setDetailCc(cc);
+                    }
+                  }}
+                  title={`${cc.name}${
+                    cc.detail ? `\n${translateFgoJpEffect(cc.detail)}` : ""
+                  }${
+                    engravings.length > 0
+                      ? `\n已刻印：${engravings
+                          .map(
+                            (e) =>
+                              `${
+                                servantMap.get(e.svtId)?.master.name ?? `#${e.svtId}`
+                              }(第${e.cardIndex + 1}卡)`
+                          )
+                          .join("、")}`
+                      : ""
+                  }`}
+                  className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm cursor-pointer transition-colors hover:border-[var(--accent-cyan-border)] hover:bg-[var(--bg-control-hover)] ${
                     count === 0 ? "opacity-45" : ""
                   }`}
-                  style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor:
+                      engravings.length > 0
+                        ? "var(--accent-cyan-border)"
+                        : "var(--border-subtle)",
+                  }}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     {cc.face && (
@@ -1340,15 +1535,38 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                         src={resolveFgoImageUrl(cc.face)}
                         alt={cc.name}
                         loading="lazy"
-                        className="w-9 h-9 rounded-lg object-cover shrink-0"
+                        className="w-10 h-10 rounded-lg object-cover shrink-0"
                       />
                     )}
                     <div className="min-w-0">
                       <div className="font-semibold truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
                         {cc.name}
                       </div>
-                      <div className="text-[11px]" style={{ color: "var(--accent-gold)" }}>
-                        {"★".repeat(cc.rarity)}
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="text-[11px]" style={{ color: "var(--accent-gold)" }}>
+                          {"★".repeat(cc.rarity)}
+                        </span>
+                        {engravings.length > 0 && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0 rounded text-[10px] font-semibold truncate max-w-[110px]"
+                            style={{
+                              background: "var(--accent-cyan-bg)",
+                              color: "var(--accent-cyan)",
+                            }}
+                          >
+                            {firstEngSvt?.master.face && (
+                              <img
+                                src={resolveFgoImageUrl(firstEngSvt.master.face)}
+                                alt=""
+                                className="w-3.5 h-3.5 rounded-full object-cover shrink-0"
+                              />
+                            )}
+                            <span className="truncate">
+                              {firstEngSvt?.master.name ?? `#${engravings[0].svtId}`}
+                              {engravings.length > 1 ? ` +${engravings.length - 1}` : ""}
+                            </span>
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1359,18 +1577,311 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                     {count > 0 ? `×${count}` : "未持有"}
                   </span>
                 </div>
-              ))}
-              <LoadMoreBar
-                shown={Math.min(ccLimit, ccStats.list.length)}
-                total={ccStats.list.length}
-                step={150}
-                onShowMore={setCcLimit}
-                unit="种纹章"
-              />
-            </div>
-          </section>
-        </div>
+              );
+            })}
+          </div>
+          <LoadMoreBar
+            shown={Math.min(ccLimit, ccStats.list.length)}
+            total={ccStats.list.length}
+            step={150}
+            onShowMore={setCcLimit}
+            unit="种纹章"
+          />
+        </section>
       )}
+
+      {/* Command Code Detail Modal */}
+      {detailCc &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const heldCount = account.commandCodes?.[String(detailCc.id)] ?? 0;
+            const engravings =
+              account.commandCodeEngravings?.[String(detailCc.id)] ?? [];
+            const hasEngravingTable =
+              account.commandCodeEngravings !== undefined &&
+              Object.keys(account.commandCodeEngravings).length > 0;
+            const artUrl = resolveFgoImageUrl(
+              detailCc.charaGraph || detailCc.face
+            );
+            const effectText = detailCc.detail
+              ? translateFgoJpEffect(detailCc.detail)
+              : "";
+            const rarityBorder =
+              detailCc.rarity >= 5
+                ? "var(--rarity-5)"
+                : detailCc.rarity === 4
+                ? "var(--rarity-4)"
+                : detailCc.rarity === 3
+                ? "var(--rarity-3)"
+                : "var(--rarity-low)";
+
+            const cardMeta = (card?: string) => {
+              if (card === "buster")
+                return { label: "红卡 Buster", bg: "rgba(239,68,68,0.16)", color: "#ef4444" };
+              if (card === "arts")
+                return { label: "蓝卡 Arts", bg: "rgba(59,130,246,0.16)", color: "#3b82f6" };
+              if (card === "quick")
+                return { label: "绿卡 Quick", bg: "rgba(16,185,129,0.16)", color: "#10b981" };
+              return { label: "指令卡", bg: "var(--bg-subtle)", color: "var(--text-secondary)" };
+            };
+
+            return (
+              <div
+                className="fixed inset-0 z-[105] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 anim-backdrop"
+                onClick={() => setDetailCc(null)}
+              >
+                <div
+                  className="w-full max-w-2xl max-h-[88vh] rounded-2xl chaldea-panel border shadow-2xl flex flex-col overflow-hidden anim-modal-pop"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Header */}
+                  <div
+                    className="px-4 py-3 border-b chaldea-divider flex items-center justify-between gap-2 shrink-0"
+                    style={{ background: "var(--bg-header)" }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="text-xs font-mono shrink-0"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        No.{detailCc.collectionNo}
+                      </span>
+                      <h3
+                        className="text-base font-bold truncate"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {detailCc.name}
+                      </h3>
+                      <span
+                        className="text-xs shrink-0"
+                        style={{ color: "var(--accent-gold)" }}
+                      >
+                        {"★".repeat(detailCc.rarity)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDetailCc(null)}
+                      className="p-1 rounded-lg hover:bg-[var(--bg-subtle)] cursor-pointer"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Body */}
+                  <div className="p-4 overflow-y-auto grid grid-cols-1 sm:grid-cols-[190px_1fr] gap-4">
+                    {/* Left Artwork */}
+                    <div className="space-y-2">
+                      <div
+                        onContextMenu={(e) => {
+                          openContextMenu(
+                            e,
+                            [
+                              {
+                                id: "copy-cc-img",
+                                label: "复制纹章图片",
+                                icon: <Copy className="w-3.5 h-3.5" />,
+                                onSelect: async () => {
+                                  try {
+                                    await copyImageUrlToClipboard(artUrl);
+                                    showMenuToast("已复制指令纹章图片到剪贴板");
+                                  } catch (err) {
+                                    showMenuToast(`复制图片失败：${String(err)}`);
+                                  }
+                                },
+                              },
+                              {
+                                id: "save-cc-img",
+                                label: "保存纹章到本地...",
+                                icon: <Download className="w-3.5 h-3.5" />,
+                                tone: "cyan",
+                                onSelect: async () => {
+                                  try {
+                                    const saved = await saveImageUrlToDisk(
+                                      artUrl,
+                                      detailCc.name
+                                    );
+                                    if (saved)
+                                      showMenuToast(`已保存纹章：${detailCc.name}.png`);
+                                  } catch (err) {
+                                    showMenuToast(`保存图片失败：${String(err)}`);
+                                  }
+                                },
+                              },
+                            ],
+                            detailCc.name
+                          );
+                        }}
+                        title="右键可复制或保存指令纹章图片"
+                        className="w-full aspect-[512/724] max-h-[280px] rounded-xl overflow-hidden border flex items-center justify-center select-none"
+                        style={{
+                          borderColor: rarityBorder,
+                          background: "var(--bg-control)",
+                        }}
+                      >
+                        <img
+                          src={artUrl}
+                          alt={detailCc.name}
+                          draggable={false}
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs px-0.5">
+                        <span
+                          className="font-semibold"
+                          style={{
+                            color:
+                              heldCount > 0
+                                ? "var(--accent-cyan)"
+                                : "var(--text-muted)",
+                          }}
+                        >
+                          {heldCount > 0 ? `已持有 ×${heldCount}` : "未持有"}
+                        </span>
+                        {detailCc.illustrator && (
+                          <span
+                            className="truncate max-w-[120px]"
+                            style={{ color: "var(--text-muted)" }}
+                            title={`画师：${detailCc.illustrator}`}
+                          >
+                            画师：{detailCc.illustrator}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right Effect & Engravings */}
+                    <div className="space-y-3.5 text-[0.8125rem]">
+                      <div className="space-y-1">
+                        <div
+                          className="font-semibold text-xs"
+                          style={{ color: "var(--accent-gold)" }}
+                        >
+                          刻印效果
+                        </div>
+                        <p
+                          className="leading-relaxed whitespace-pre-line rounded-xl p-3 border"
+                          style={{
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: effectText
+                              ? "var(--text-primary)"
+                              : "var(--text-muted)",
+                          }}
+                        >
+                          {effectText ||
+                            "暂无效果文案，请在右上角「资源/离线」刷新一次主数据以加载完整指令纹章效果。"}
+                        </p>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span
+                            className="font-semibold text-xs"
+                            style={{ color: "var(--accent-cyan)" }}
+                          >
+                            当前刻印状态（{engravings.length} 处）
+                          </span>
+                        </div>
+                        {engravings.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {engravings.map((eng, idx) => {
+                              const svt = servantMap.get(eng.svtId);
+                              const cardType = svt?.master.cards?.[eng.cardIndex];
+                              const cm = cardMeta(cardType);
+                              return (
+                                <div
+                                  key={`${eng.svtId}-${eng.cardIndex}-${idx}`}
+                                  className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2"
+                                  style={{
+                                    background: "var(--bg-control)",
+                                    borderColor: "var(--accent-cyan-border)",
+                                  }}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {svt?.master.face && (
+                                      <img
+                                        src={resolveFgoImageUrl(svt.master.face)}
+                                        alt={svt.master.name}
+                                        className="w-9 h-9 rounded-lg object-cover shrink-0"
+                                      />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div
+                                        className="font-semibold truncate text-[13px]"
+                                        style={{ color: "var(--text-primary)" }}
+                                      >
+                                        {svt?.master.name ?? `从者 #${eng.svtId}`}
+                                      </div>
+                                      <div
+                                        className="text-[11px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        第 {eng.cardIndex + 1} 张指令卡
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className="px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0"
+                                    style={{
+                                      background: cm.bg,
+                                      color: cm.color,
+                                    }}
+                                  >
+                                    {cm.label}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div
+                            className="rounded-xl border px-3 py-2.5 text-xs"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {heldCount === 0
+                              ? "尚未持有该指令纹章"
+                              : hasEngravingTable
+                              ? "当前未刻印在任何从者身上"
+                              : "当前未检测到刻印记录（若游戏内已刻印，重新导入一次抓包即可同步刻印归属）"}
+                          </div>
+                        )}
+                      </div>
+
+                      {detailCc.comment && (
+                        <div className="space-y-1">
+                          <div
+                            className="font-semibold text-xs"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            纹章简介
+                          </div>
+                          <p
+                            className="text-xs leading-relaxed whitespace-pre-line rounded-xl p-3 border italic"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {detailCc.comment}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
     </div>
   );
 };

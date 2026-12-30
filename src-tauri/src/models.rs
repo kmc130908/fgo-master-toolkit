@@ -134,6 +134,14 @@ pub struct PresentBoxEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CommandCodeEngraving {
+    pub svt_id: u32,
+    /// 0-based card index in servant's 5-card deck (0..4)
+    pub card_index: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParsedAccount {
     #[serde(default)]
     pub account_key: String,
@@ -160,6 +168,11 @@ pub struct ParsedAccount {
     pub servant_coins: HashMap<u32, u32>,
     #[serde(default)]
     pub command_codes: HashMap<u32, u32>,
+    #[serde(default)]
+    pub command_code_engravings: HashMap<u32, Vec<CommandCodeEngraving>>,
+    /// Internal `userCommandCode.id -> commandCodeId` table persisted for incremental `userSvtCommandCode` merges.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub user_cc_id_map: HashMap<String, u32>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bag_instances: HashMap<String, BagItemInstance>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -524,6 +537,9 @@ pub struct MasterItem {
     pub category: String, // "currency" | "apple" | "rare" | "mat_gold" | "mat_silver" | "mat_bronze" | "gem" | "piece" | "class_score" | "other"
     pub icon: String,
     pub background: String,
+    /// Optional expiration unix timestamp (seconds) for timed batches such as Starlight Teapots (friendshipUpItem).
+    #[serde(default)]
+    pub ended_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,6 +550,14 @@ pub struct MasterCommandCode {
     pub name: String,
     pub rarity: u32,
     pub face: String,
+    #[serde(default)]
+    pub chara_graph: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub illustrator: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

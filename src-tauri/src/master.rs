@@ -9,7 +9,8 @@ use anyhow::Result;
 use chrono::Local;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 const TRAIT_NAMES_JSON: &str = include_str!("../data/trait_names.json");
 const SVT_TRUE_NAMES_JSON: &str = include_str!("../data/svt_true_names.json");
@@ -25,15 +26,54 @@ const ATLAS_CN_WARS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_war.
 const ATLAS_CN_SHOPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_shop.json";
 const ATLAS_JP_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_servant.json";
 const ATLAS_JP_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_equip.json";
+/// Cloud hot-reload JP -> CN proper-name dictionary (falls back silently to embedded `jp_names.json`).
+const REMOTE_JP_NAMES_URL: &str =
+    "https://raw.githubusercontent.com/kmc130908/fgo-master-toolkit/main/src-tauri/data/jp_names.json";
 /// FGO uses 2145888000 (2037-12-31) as a placeholder/disabled timestamp for inactive entries.
 const PLACEHOLDER_FUTURE_TS: i64 = 2_100_000_000;
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct JpNamesCatalog {
     #[serde(default)]
     servants: HashMap<String, String>,
     #[serde(default)]
     equips: HashMap<String, String>,
+    #[serde(default)]
+    skills: HashMap<String, String>,
+    #[serde(default)]
+    nps: HashMap<String, String>,
+    #[serde(default)]
+    costumes: HashMap<String, String>,
+}
+
+impl JpNamesCatalog {
+    fn merge_from(&mut self, other: JpNamesCatalog) {
+        for (k, v) in other.servants {
+            if !v.trim().is_empty() {
+                self.servants.insert(k, v);
+            }
+        }
+        for (k, v) in other.equips {
+            if !v.trim().is_empty() {
+                self.equips.insert(k, v);
+            }
+        }
+        for (k, v) in other.skills {
+            if !v.trim().is_empty() {
+                self.skills.insert(k, v);
+            }
+        }
+        for (k, v) in other.nps {
+            if !v.trim().is_empty() {
+                self.nps.insert(k, v);
+            }
+        }
+        for (k, v) in other.costumes {
+            if !v.trim().is_empty() {
+                self.costumes.insert(k, v);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -278,6 +318,30 @@ fn load_true_names() -> HashMap<String, String> {
 
 fn load_jp_names() -> JpNamesCatalog {
     serde_json::from_str(JP_NAMES_JSON).unwrap_or_default()
+}
+
+fn load_jp_names_with_overlay(
+    app_data_dir: &Path,
+    remote_opt: Option<JpNamesCatalog>,
+) -> JpNamesCatalog {
+    let mut catalog = load_jp_names();
+    let cache_path = app_data_dir.join("jp_names_cache.json");
+
+    if let Ok(cached_str) = fs::read_to_string(&cache_path) {
+        if let Ok(cached_cat) = serde_json::from_str::<JpNamesCatalog>(&cached_str) {
+            catalog.merge_from(cached_cat);
+        }
+    }
+
+    if let Some(remote_cat) = remote_opt {
+        if let Ok(serialized) = serde_json::to_string_pretty(&remote_cat) {
+            let _ = fs::create_dir_all(app_data_dir);
+            let _ = fs::write(&cache_path, serialized);
+        }
+        catalog.merge_from(remote_cat);
+    }
+
+    catalog
 }
 
 fn extract_bracket_costume_label(shop_name: &str) -> Option<String> {
@@ -2784,10 +2848,19 @@ fn build_single_servant(
                             .get(cid)
                             .cloned()
                             .unwrap_or_else(|| (default_avail.to_string(), None));
-                        let lbl = costume_labels
+                        let mut lbl = costume_labels
                             .get(cid)
                             .cloned()
                             .unwrap_or_else(|| "灵衣".to_string());
+                        if av == "jp_only" {
+                            if let Some(zh) = ctx.jp_names.costumes.get(cid) {
+                                lbl = if zh.starts_with("灵衣") {
+                                    zh.clone()
+                                } else {
+                                    format!("灵衣·{}", zh)
+                                };
+                            }
+                        }
                         chara_graphs.push(CharaGraphEntry {
                             stage: format!("costume:{}", cid),
                             label: lbl,
@@ -2820,13 +2893,26 @@ fn build_single_servant(
                     }
                     if let Some(url) = jp_costumes.get(cid).and_then(|x| x.as_str()) {
                         if !url.is_empty() {
-                            let lbl = jp_cmeta
-                                .and_then(|m| m.get(cid))
-                                .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
-                                .and_then(|n| n.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| format!("灵衣·{}", s))
-                                .unwrap_or_else(|| "灵衣".to_string());
+                            let lbl = ctx
+                                .jp_names
+                                .costumes
+                                .get(cid)
+                                .map(|zh| {
+                                    if zh.starts_with("灵衣") {
+                                        zh.clone()
+                                    } else {
+                                        format!("灵衣·{}", zh)
+                                    }
+                                })
+                                .unwrap_or_else(|| {
+                                    jp_cmeta
+                                        .and_then(|m| m.get(cid))
+                                        .and_then(|c| c.get("shortName").or_else(|| c.get("name")))
+                                        .and_then(|n| n.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format!("灵衣·{}", s))
+                                        .unwrap_or_else(|| "灵衣".to_string())
+                                });
                             costume_labels.entry(cid.clone()).or_insert_with(|| lbl.clone());
                             chara_graphs.push(CharaGraphEntry {
                                 stage: format!("costume:{}", cid),
@@ -3086,12 +3172,22 @@ fn build_single_servant(
             .and_then(|v| v.as_array())
             .map(|fns| extract_skill_scalings(fns, ctx.trait_names))
             .unwrap_or_default();
+        let sk_id = val_u32(sk.get("id"));
+        let sk_name = if availability == "jp_only" {
+            ctx.jp_names
+                .skills
+                .get(&sk_id.to_string())
+                .cloned()
+                .unwrap_or_else(|| val_str(sk.get("name")))
+        } else {
+            val_str(sk.get("name"))
+        };
         out.push(ServantSkillDetail {
-            id: val_u32(sk.get("id")),
+            id: sk_id,
             num,
             priority: prio,
             is_strengthened,
-            name: val_str(sk.get("name")),
+            name: sk_name,
             icon: val_str(sk.get("icon")),
             detail: detail_str,
             cool_down,
@@ -3146,6 +3242,20 @@ fn build_single_servant(
     if np_has_upcoming {
         has_upcoming_cn_content = true;
     }
+    for np in &mut np_details {
+        if np.availability == "jp_only" {
+            if let Some(zh_name) = ctx.jp_names.nps.get(&np.id.to_string()) {
+                np.name = zh_name.clone();
+            }
+        }
+    }
+    for nf in &mut np_forms {
+        if is_jp_only_servant {
+            if let Some(zh_name) = ctx.jp_names.nps.get(&nf.id.to_string()) {
+                nf.name = zh_name.clone();
+            }
+        }
+    }
 
     // Collect battlefield traits that this servant can grant themselves (via active skills or active NPs)
     let mut cn_self_fields = SelfFieldSources::default();
@@ -3191,14 +3301,18 @@ fn build_single_servant(
                     let np_id = val_u32(np.get("id"));
                     if np_id > 0 && !cn_np_ids.contains(&np_id) {
                         let cond_quest_id = val_u32(np.get("condQuestId"));
-                        np_details.push(parse_single_np_detail(
+                        let mut np_det = parse_single_np_detail(
                             np,
                             ctx.trait_id_map,
                             ctx.trait_names,
                             "jp_only".to_string(),
                             cond_quest_id,
                             None,
-                        ));
+                        );
+                        if let Some(zh_name) = ctx.jp_names.nps.get(&np_det.id.to_string()) {
+                            np_det.name = zh_name.clone();
+                        }
+                        np_details.push(np_det);
                         jp_extra_raw_nps.push(np);
                         has_jp_upgrade = true;
                     }
@@ -3838,6 +3952,7 @@ fn build_single_servant(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_master_from_raw(
     now_ts: i64,
     svt_resp: &[Value],
@@ -3850,8 +3965,37 @@ fn build_master_from_raw(
     jp_svt_opt: Option<&[Value]>,
     jp_equip_opt: Option<&[Value]>,
 ) -> (MasterData, Vec<ServantDetail>) {
-    let true_names = load_true_names();
     let jp_names = load_jp_names();
+    build_master_from_raw_with_jp_names(
+        now_ts,
+        svt_resp,
+        equip_resp,
+        item_resp,
+        cc_resp,
+        enums_opt,
+        quest_open_map,
+        costume_open_map,
+        jp_svt_opt,
+        jp_equip_opt,
+        &jp_names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_master_from_raw_with_jp_names(
+    now_ts: i64,
+    svt_resp: &[Value],
+    equip_resp: &[Value],
+    item_resp: &[Value],
+    cc_resp: &[Value],
+    enums_opt: Option<&Value>,
+    quest_open_map: &HashMap<u32, i64>,
+    costume_open_map: &HashMap<(u32, u32), CostumeOpenInfo>,
+    jp_svt_opt: Option<&[Value]>,
+    jp_equip_opt: Option<&[Value]>,
+    jp_names: &JpNamesCatalog,
+) -> (MasterData, Vec<ServantDetail>) {
+    let true_names = load_true_names();
     let trait_names = load_trait_names();
 
     let mut trait_id_map: HashMap<u32, String> = HashMap::new();
@@ -3927,6 +4071,14 @@ fn build_master_from_raw(
         let item_type = val_str(it.get("type"));
         let bg = val_str(it.get("background"));
         if let Some(cat) = classify_item_category(id, &item_type, &bg) {
+            let started_at = it.get("startedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ended_at = it.get("endedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            // Skip official disabled placeholder timed items (e.g., Starlight Teapot #94075008 with startedAt=2145888000)
+            if (item_type == "friendshipUpItem" || item_type == "itemSelect")
+                && started_at >= PLACEHOLDER_FUTURE_TS
+            {
+                continue;
+            }
             items.push(MasterItem {
                 id,
                 name: val_str(it.get("name")),
@@ -3934,6 +4086,7 @@ fn build_master_from_raw(
                 category: cat.to_string(),
                 icon: val_str(it.get("icon")),
                 background: bg,
+                ended_at,
             });
         }
     }
@@ -3955,12 +4108,36 @@ fn build_master_from_raw(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let chara_graph = cc
+            .get("extraAssets")
+            .and_then(|ea| ea.get("charaGraph"))
+            .and_then(|f| f.get("cc"))
+            .and_then(|m| m.as_object())
+            .and_then(|obj| obj.values().next())
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let detail = cc
+            .get("skills")
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|sk| val_str(sk.get("detail")))
+                    .filter(|d| !d.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         command_codes.push(MasterCommandCode {
             id,
             collection_no: val_u32(cc.get("collectionNo")),
             name: val_str(cc.get("name")),
             rarity: val_u32(cc.get("rarity")),
             face,
+            chara_graph,
+            detail,
+            comment: val_str(cc.get("comment")),
+            illustrator: val_str(cc.get("illustrator")),
         });
     }
     command_codes.sort_by_key(|c| c.collection_no);
@@ -3998,7 +4175,7 @@ fn build_master_from_raw(
     let ctx = BuildContext {
         now_ts,
         true_names: &true_names,
-        jp_names: &jp_names,
+        jp_names,
         trait_names: &trait_names,
         trait_id_map: &trait_id_map,
         quest_open_map,
@@ -4246,7 +4423,7 @@ async fn fetch_optional_json_with_retry<T: serde::de::DeserializeOwned>(
 }
 
 pub async fn fetch_and_build_cn_master(
-    _app_data_dir: &PathBuf,
+    app_data_dir: &PathBuf,
 ) -> Result<(MasterData, Vec<ServantDetail>)> {
     let client = reqwest::Client::builder()
         .user_agent("FGOBondTool/0.8")
@@ -4255,70 +4432,165 @@ pub async fn fetch_and_build_cn_master(
         .timeout(std::time::Duration::from_secs(150))
         .build()?;
 
-    // Wave 1: CN core endpoints + enums (reduces simultaneous connection contention on api.atlasacademy.io)
-    let svt_fut = fetch_required_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_CN_SERVANTS_URL,
-        "CN/nice_servant",
-        "拉取或解析国服从者数据失败",
-    );
-    let equip_fut = fetch_required_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_CN_EQUIPS_URL,
-        "CN/nice_equip",
-        "拉取或解析国服礼装数据失败",
-    );
-    let item_fut = fetch_required_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_CN_ITEMS_URL,
-        "CN/nice_item",
-        "拉取或解析国服道具数据失败",
-    );
-    let cc_fut = fetch_required_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_CN_COMMAND_CODES_URL,
-        "CN/nice_command_code",
-        "拉取或解析国服指令纹章数据失败",
-    );
-    let enums_fut = fetch_optional_json_with_retry::<Value>(
-        &client,
-        ATLAS_CN_ENUMS_URL,
-        "CN/nice_enums",
-        2,
-    );
+    // Wave 1: CN core endpoints + enums
+    // On Android, fetch sequentially to keep peak serde_json::Value heap memory well below mobile OOM limits.
+    #[cfg(target_os = "android")]
+    let (svt_resp, equip_resp, item_resp, cc_resp, enums_opt) = {
+        let svt_resp = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_SERVANTS_URL,
+            "CN/nice_servant",
+            "拉取或解析国服从者数据失败",
+        )
+        .await?;
+        let equip_resp = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_EQUIPS_URL,
+            "CN/nice_equip",
+            "拉取或解析国服礼装数据失败",
+        )
+        .await?;
+        let item_resp = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_ITEMS_URL,
+            "CN/nice_item",
+            "拉取或解析国服道具数据失败",
+        )
+        .await?;
+        let cc_resp = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_COMMAND_CODES_URL,
+            "CN/nice_command_code",
+            "拉取或解析国服指令纹章数据失败",
+        )
+        .await?;
+        let enums_opt = fetch_optional_json_with_retry::<Value>(
+            &client,
+            ATLAS_CN_ENUMS_URL,
+            "CN/nice_enums",
+            2,
+        )
+        .await;
+        (svt_resp, equip_resp, item_resp, cc_resp, enums_opt)
+    };
 
-    let (svt_res, equip_res, item_res, cc_res, enums_opt) =
-        tokio::join!(svt_fut, equip_fut, item_fut, cc_fut, enums_fut);
-    let (svt_resp, equip_resp, item_resp, cc_resp) = (svt_res?, equip_res?, item_res?, cc_res?);
+    #[cfg(not(target_os = "android"))]
+    let (svt_resp, equip_resp, item_resp, cc_resp, enums_opt) = {
+        let svt_fut = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_SERVANTS_URL,
+            "CN/nice_servant",
+            "拉取或解析国服从者数据失败",
+        );
+        let equip_fut = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_EQUIPS_URL,
+            "CN/nice_equip",
+            "拉取或解析国服礼装数据失败",
+        );
+        let item_fut = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_ITEMS_URL,
+            "CN/nice_item",
+            "拉取或解析国服道具数据失败",
+        );
+        let cc_fut = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_COMMAND_CODES_URL,
+            "CN/nice_command_code",
+            "拉取或解析国服指令纹章数据失败",
+        );
+        let enums_fut = fetch_optional_json_with_retry::<Value>(
+            &client,
+            ATLAS_CN_ENUMS_URL,
+            "CN/nice_enums",
+            2,
+        );
+
+        let (svt_res, equip_res, item_res, cc_res, enums_opt) =
+            tokio::join!(svt_fut, equip_fut, item_fut, cc_fut, enums_fut);
+        (svt_res?, equip_res?, item_res?, cc_res?, enums_opt)
+    };
 
     // Wave 2: Auxiliary CN release timestamps + JP future-sight (graceful degradation with retries)
-    let wars_fut = fetch_optional_json_with_retry::<Vec<RawWar>>(
-        &client,
-        ATLAS_CN_WARS_URL,
-        "CN/nice_war",
-        2,
-    );
-    let shops_fut = fetch_optional_json_with_retry::<Vec<RawShop>>(
-        &client,
-        ATLAS_CN_SHOPS_URL,
-        "CN/nice_shop",
-        2,
-    );
-    let jp_svt_fut = fetch_optional_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_JP_SERVANTS_URL,
-        "JP/nice_servant",
-        3,
-    );
-    let jp_equip_fut = fetch_optional_json_with_retry::<Vec<Value>>(
-        &client,
-        ATLAS_JP_EQUIPS_URL,
-        "JP/nice_equip",
-        3,
-    );
+    // On Android, skip concurrent JP full-dataset fetch during initial CN build to prevent rust_oom
+    // (holding both CN & JP raw serde_json::Value trees simultaneously exceeds Android heap limits).
+    #[cfg(target_os = "android")]
+    let (wars_opt, shops_opt, jp_svt_opt, jp_equip_opt, remote_jp_names_opt): (
+        Option<Vec<RawWar>>,
+        Option<Vec<RawShop>>,
+        Option<Vec<Value>>,
+        Option<Vec<Value>>,
+        Option<JpNamesCatalog>,
+    ) = {
+        let wars_opt = fetch_optional_json_with_retry::<Vec<RawWar>>(
+            &client,
+            ATLAS_CN_WARS_URL,
+            "CN/nice_war",
+            2,
+        )
+        .await;
+        let shops_opt = fetch_optional_json_with_retry::<Vec<RawShop>>(
+            &client,
+            ATLAS_CN_SHOPS_URL,
+            "CN/nice_shop",
+            2,
+        )
+        .await;
+        (wars_opt, shops_opt, None, None, None)
+    };
 
-    let (wars_opt, shops_opt, jp_svt_opt, jp_equip_opt) =
-        tokio::join!(wars_fut, shops_fut, jp_svt_fut, jp_equip_fut);
+    #[cfg(not(target_os = "android"))]
+    let (wars_opt, shops_opt, jp_svt_opt, jp_equip_opt, remote_jp_names_opt) = {
+        let wars_fut = fetch_optional_json_with_retry::<Vec<RawWar>>(
+            &client,
+            ATLAS_CN_WARS_URL,
+            "CN/nice_war",
+            2,
+        );
+        let shops_fut = fetch_optional_json_with_retry::<Vec<RawShop>>(
+            &client,
+            ATLAS_CN_SHOPS_URL,
+            "CN/nice_shop",
+            2,
+        );
+        let jp_svt_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_JP_SERVANTS_URL,
+            "JP/nice_servant",
+            3,
+        );
+        let jp_equip_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_JP_EQUIPS_URL,
+            "JP/nice_equip",
+            3,
+        );
+        // Cap remote GitHub dictionary fetch to 5s so blocked domestic networks never stall Wave 2
+        let remote_jp_names_fut = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fetch_optional_json_with_retry::<JpNamesCatalog>(
+                    &client,
+                    REMOTE_JP_NAMES_URL,
+                    "Cloud/jp_names",
+                    1,
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+
+        tokio::join!(
+            wars_fut,
+            shops_fut,
+            jp_svt_fut,
+            jp_equip_fut,
+            remote_jp_names_fut
+        )
+    };
+    let jp_names = load_jp_names_with_overlay(app_data_dir, remote_jp_names_opt);
     let effective_jp_equips = if jp_svt_opt.is_some() {
         jp_equip_opt.as_deref()
     } else {
@@ -4327,7 +4599,7 @@ pub async fn fetch_and_build_cn_master(
     let (quest_open_map, costume_open_map) = build_open_timestamp_maps(wars_opt, shops_opt);
     let now_ts = chrono::Utc::now().timestamp();
 
-    let (data, servant_details) = build_master_from_raw(
+    let (data, servant_details) = build_master_from_raw_with_jp_names(
         now_ts,
         &svt_resp,
         &equip_resp,
@@ -4338,6 +4610,7 @@ pub async fn fetch_and_build_cn_master(
         &costume_open_map,
         jp_svt_opt.as_deref(),
         effective_jp_equips,
+        &jp_names,
     );
 
     // Note: Caller writes SQLite servant_details with `data.revision` FIRST, then calls `save_master_json`
@@ -5358,6 +5631,97 @@ mod tests {
         assert_eq!(scalings.len(), 2);
         assert_eq!(scalings[0].label, "自身·NP增加");
         assert_eq!(scalings[1].label, "全队·NP增加");
+    }
+
+    #[test]
+    fn test_jp_names_cloud_overlay_persists_and_merges() {
+        let dir = std::env::temp_dir().join(format!(
+            "fgo_jp_names_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut remote = JpNamesCatalog::default();
+        remote
+            .servants
+            .insert("9999999".to_string(), "云端新从者".to_string());
+        remote
+            .equips
+            .insert("9999998".to_string(), "云端新礼装".to_string());
+
+        let merged = load_jp_names_with_overlay(&dir, Some(remote));
+        // Preserves embedded entry AND applies remote entry
+        assert_eq!(
+            merged.servants.get("106500").map(String::as_str),
+            Some("洛格雷斯之主")
+        );
+        assert_eq!(
+            merged.servants.get("9999999").map(String::as_str),
+            Some("云端新从者")
+        );
+        assert_eq!(
+            merged.equips.get("9999998").map(String::as_str),
+            Some("云端新礼装")
+        );
+
+        // Subsequent offline load (remote=None) still picks up cached remote entries
+        let offline = load_jp_names_with_overlay(&dir, None);
+        assert_eq!(
+            offline.servants.get("9999999").map(String::as_str),
+            Some("云端新从者")
+        );
+
+        // Verify skills / nps / costumes hot-overlay actually apply during JP servant build
+        let mut ext_names = offline.clone();
+        ext_names
+            .skills
+            .insert("77001".to_string(), "云端中文技能".to_string());
+        ext_names
+            .nps
+            .insert("88001".to_string(), "云端中文宝具".to_string());
+        ext_names
+            .costumes
+            .insert("106501".to_string(), "星夜礼服".to_string());
+        let jp_svt = json!({
+            "id": 106500,
+            "collectionNo": 461,
+            "type": "normal",
+            "name": "ロード・ログレス",
+            "className": "saber",
+            "rarity": 5,
+            "cost": 16,
+            "extraAssets": {
+                "faces": { "ascension": { "1": "https://static.atlasacademy.io/JP/Faces/f_1065000.png" } },
+                "charaGraph": {
+                    "ascension": { "1": "https://static.atlasacademy.io/JP/CharaGraph/106500a.png" },
+                    "costume": { "106501": "https://static.atlasacademy.io/JP/CharaGraph/106501a.png" }
+                }
+            },
+            "skills": [{ "id": 77001, "num": 1, "priority": 1, "name": "原日文技能", "detail": "自身のNPを増やす", "coolDown": [7], "functions": [] }],
+            "noblePhantasms": [{ "id": 88001, "num": 1, "priority": 1, "name": "原日文宝具", "card": "arts", "detail": "敵全体に強力な攻撃", "functions": [] }],
+            "traits": []
+        });
+        let (md, dets) = build_master_from_raw_with_jp_names(
+            1_798_310_000,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&[jp_svt]),
+            Some(&[]),
+            &ext_names,
+        );
+        assert_eq!(md.servants[0].np_forms[0].name, "云端中文宝具");
+        assert_eq!(dets[0].skills[0].name, "云端中文技能");
+        assert_eq!(dets[0].noble_phantasms[0].name, "云端中文宝具");
+        assert!(dets[0]
+            .chara_graphs
+            .iter()
+            .any(|g| g.stage == "costume:106501" && g.label == "灵衣·星夜礼服"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

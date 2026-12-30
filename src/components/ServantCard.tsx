@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Archive,
+  BookOpen,
+  Copy,
   Crown,
   Zap,
   Crosshair,
@@ -31,6 +33,7 @@ import {
 import { FgoClassIcon } from "./FgoIcons";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { useAppDrag } from "../utils/dragContext";
+import { useContextMenu } from "./GlobalContextMenu";
 
 export interface Matched20CeItem {
   equip: MasterEquip;
@@ -223,6 +226,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   onOpenDetail,
 }) => {
   const { beginPointerDrag } = useAppDrag();
+  const { openContextMenu, showMenuToast } = useContextMenu();
   const bondSourceTag =
     bondSource === "team_slot"
       ? "槽位实算"
@@ -232,6 +236,59 @@ export const ServantCard: React.FC<ServantCardProps> = ({
       ? "手动值"
       : "";
   const { master } = servant;
+  const handleServantContextMenu = (e: React.MouseEvent) => {
+    openContextMenu(
+      e,
+      [
+        {
+          id: "detail",
+          label: "查看从者详情",
+          icon: <BookOpen className="w-3.5 h-3.5" />,
+          tone: "gold",
+          onSelect: () => onOpenDetail(master.id),
+        },
+        {
+          id: "team",
+          label: inTeam ? "移出当前配队" : "加入当前配队",
+          icon: inTeam ? (
+            <CheckCircle2 className="w-3.5 h-3.5" />
+          ) : (
+            <Plus className="w-3.5 h-3.5" />
+          ),
+          tone: inTeam ? "warn" : "cyan",
+          onSelect: () => onAddToTeam(master.id),
+        },
+        {
+          id: "copy-name",
+          label: "复制从者名",
+          icon: <Copy className="w-3.5 h-3.5" />,
+          dividerBefore: true,
+          onSelect: async () => {
+            try {
+              await navigator.clipboard.writeText(master.name);
+              showMenuToast(`已复制：${master.name}`);
+            } catch {}
+          },
+        },
+        ...(onToggleHide
+          ? [
+              {
+                id: "toggle-hide",
+                label: isHidden ? "取消屏蔽此从者" : "临时屏蔽此从者",
+                icon: isHidden ? (
+                  <Eye className="w-3.5 h-3.5" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ),
+                tone: (isHidden ? "cyan" : "warn") as "cyan" | "warn",
+                onSelect: () => onToggleHide(master.id),
+              },
+            ]
+          : []),
+      ],
+      master.name
+    );
+  };
   const handleServantPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("button")) return;
     beginPointerDrag(
@@ -577,6 +634,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         role="button"
         tabIndex={0}
         onClick={() => onOpenDetail(master.id)}
+        onContextMenu={handleServantContextMenu}
         onPointerDown={handleServantPointerDown}
         onDragStart={(e) => e.preventDefault()}
         onKeyDown={(e) => {
@@ -675,7 +733,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           {npLv > 0 && (
             <span
               style={npLvBadgeStyle(npLv)}
-              className="absolute bottom-5 left-0.5 px-1 py-0.2 rounded border text-[0.625rem] font-bold leading-tight tabular-nums"
+              className="absolute bottom-6 left-1 px-1.5 py-0.2 rounded border text-[0.6875rem] font-bold leading-tight tabular-nums"
             >
               {npLv}宝
             </span>
@@ -688,7 +746,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   ? `可选 ${total20Count} 种 20% 特性礼装，同一形态最多同时触发 ${active20Count} 张`
                   : `同一形态可同时触发 ${active20Count} 张 20% 特性礼装`
               }
-              className="absolute bottom-5 right-0.5 px-1 py-0.2 rounded bg-emerald-950/90 border border-emerald-400/60 text-[0.625rem] font-semibold text-emerald-200 leading-tight tabular-nums"
+              className="absolute bottom-6 right-1 px-1.5 py-0.2 rounded bg-emerald-950/90 border border-emerald-400/60 text-[0.6875rem] font-semibold text-emerald-200 leading-tight tabular-nums"
             >
               20%×{active20Count}
               {total20Count && total20Count > active20Count
@@ -697,14 +755,14 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </span>
           )}
 
-          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-1 pt-3 pb-1 flex items-center justify-between text-[0.6875rem]">
+          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-1.5 pt-3.5 pb-1 flex items-center justify-between text-[0.75rem]">
             <span className="font-semibold text-white">
               绊{servant.bondRank}
               <span className="text-slate-300/80 font-normal">
                 /{servant.bondCap}
               </span>
             </span>
-            <span className="flex items-center gap-0.5 text-[0.625rem] text-[#f5d07a]">
+            <span className="flex items-center gap-0.5 text-[0.6875rem] text-[#f5d07a]">
               {nearHarvest ? (
                 <Sparkles className="w-3 h-3 text-[#f5d07a]" />
               ) : willOverflow ? (
@@ -821,13 +879,14 @@ export const ServantCard: React.FC<ServantCardProps> = ({
     return (
       <tr
         onClick={() => onOpenDetail(master.id)}
+        onContextMenu={handleServantContextMenu}
         onPointerDown={handleServantPointerDown}
         onDragStart={(e) => e.preventDefault()}
         className="border-b chaldea-divider transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer select-none"
         style={{ background: inTeam ? "var(--accent-gold-bg)" : undefined }}
       >
-        <td className="py-2 px-3">
-          <div className="flex items-center gap-2.5">
+        <td className="py-2 pl-2.5 pr-2 w-[215px] xl:w-[260px]">
+          <div className="flex items-center gap-2 min-w-0 max-w-[205px] xl:max-w-[250px]">
             <img
               src={resolveFgoImageUrl(master.face)}
               alt={master.name}
@@ -836,8 +895,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               style={{ borderColor: rarityBorderVar(effectiveRarity) }}
               className="w-9 h-9 rounded-md border object-cover shrink-0"
             />
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 min-w-0">
                 <FgoClassIcon
                   classNameName={master.className}
                   size="w-4 h-4"
@@ -846,12 +905,17 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 <span
                   className="font-medium text-[13px] truncate"
                   style={{ color: "var(--text-primary)" }}
+                  title={
+                    hasCensoredDiff
+                      ? `${master.name} (${master.cnName})`
+                      : master.name
+                  }
                 >
                   {master.name}
                 </span>
                 {hasCensoredDiff && (
                   <span
-                    className="text-[11px]"
+                    className="text-[11px] truncate hidden xl:inline"
                     style={{ color: "var(--text-muted)" }}
                   >
                     ({master.cnName})
@@ -859,7 +923,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 )}
                 {servant.isInGameGrand && (
                   <Crown
-                    className="w-3.5 h-3.5"
+                    className="w-3.5 h-3.5 shrink-0"
                     style={{ color: "var(--accent-gold)" }}
                   />
                 )}
@@ -891,7 +955,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 )}
               </div>
               <div
-                className="text-[11px] flex items-center gap-1.5 mt-0.5"
+                className="text-[11px] flex items-center gap-1.5 mt-0.5 whitespace-nowrap"
                 style={{ color: "var(--text-secondary)" }}
               >
                 <span title={mashDualHint}>{rarityDisplay}</span>
@@ -931,7 +995,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   </span>
                 )}
                 {servant.bestOwned && (
-                  <span style={{ color: "var(--text-muted)" }}>
+                  <span className="truncate" style={{ color: "var(--text-muted)" }}>
                     Lv.{servant.bestOwned.lv} · {servant.bestOwned.skillLv1}/
                     {servant.bestOwned.skillLv2}/{servant.bestOwned.skillLv3}
                   </span>
@@ -940,8 +1004,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </div>
           </div>
         </td>
-        <td className="py-2 px-2 max-w-[200px]">{renderNpPills(true)}</td>
-        <td className="py-2 px-2 text-xs whitespace-nowrap">
+        <td className="py-2 px-1.5 min-w-[92px] max-w-[148px]">{renderNpPills(true)}</td>
+        <td className="py-2 px-1.5 text-xs whitespace-nowrap w-[82px]">
           <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
             绊 {servant.bondRank}{" "}
             <span
@@ -952,7 +1016,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </span>
           </div>
           <div
-            className="w-24 h-1.5 rounded-full mt-1 overflow-hidden"
+            className="w-16 h-1.5 rounded-full mt-1 overflow-hidden"
             style={{ background: "var(--bg-control)" }}
           >
             <div
@@ -964,12 +1028,12 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             />
           </div>
         </td>
-        <td className="py-2 px-2 text-xs whitespace-nowrap">
+        <td className="py-2 px-1.5 text-xs whitespace-nowrap">
           {servant.bondCategory === "max15" ? (
-            <span style={{ color: "var(--accent-gold)" }}>15绊终极满绊</span>
+            <span style={{ color: "var(--accent-gold)" }}>15绊满绊</span>
           ) : servant.bondCategory === "capped" ? (
             <span style={{ color: "var(--status-danger)" }}>
-              已满当前上限(可喂梦火)
+              满上限·可梦火
             </span>
           ) : (
             <div>
@@ -981,7 +1045,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   className="text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  距下级 {servant.needNextLv.toLocaleString()}
+                  下级 {servant.needNextLv.toLocaleString()}
                   {servant.nextLevelSqReward > 0 && (
                     <span
                       className="ml-1 font-medium"
@@ -995,41 +1059,48 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </div>
           )}
         </td>
-        <td className="py-2 px-2 text-xs whitespace-nowrap">
+        <td className="py-2 px-1.5 text-xs whitespace-nowrap">
           {servant.bondCategory === "max15" ? (
-            <span style={{ color: "var(--accent-gold)" }}>全队+25%羁绊</span>
+            <span style={{ color: "var(--accent-gold)" }}>全队+25%</span>
           ) : servant.bondCategory === "capped" ? (
             <span style={{ color: "var(--status-danger)" }}>会溢出</span>
           ) : willOverflow ? (
-            <span
-              className="font-medium"
-              style={{ color: "var(--status-warn)" }}
+            <div
+              className="leading-tight"
               title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${plannedRuns} 次估算`}
             >
-              溢出 {wastedPoints.toLocaleString()} 点
+              <div className="font-medium" style={{ color: "var(--status-warn)" }}>
+                溢出 {wastedPoints.toLocaleString()} 点
+              </div>
               {bondSourceTag && (
-                <span className="ml-1 text-[10px] opacity-75">[{bondSourceTag}]</span>
+                <div className="text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
+                  {bondSourceTag}
+                </div>
               )}
-            </span>
+            </div>
           ) : perRunBond > 0 ? (
-            <span
-              style={{ color: "var(--status-safe)" }}
+            <div
+              className="leading-tight"
               title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）估算`}
             >
-              安全 · {safeRuns} 次
+              <div style={{ color: "var(--status-safe)" }}>
+                安全 · {safeRuns} 次
+              </div>
               {bondSourceTag && (
-                <span className="ml-1 text-[10px] opacity-75">[{bondSourceTag}]</span>
+                <div className="text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
+                  {bondSourceTag}
+                </div>
               )}
-            </span>
+            </div>
           ) : (
             <span style={{ color: "var(--text-muted)" }}>-</span>
           )}
         </td>
-        <td className="py-2 px-2">{renderCeIcons("w-6 h-6")}</td>
+        <td className="py-2 px-1.5 min-w-[122px]">{renderCeIcons("w-[22px] h-[22px]")}</td>
         {showBuffTags && (
-          <td className="py-2 px-2 max-w-xs">{renderBuffBadges(4)}</td>
+          <td className="py-2 px-1.5 max-w-[220px]">{renderBuffBadges(4)}</td>
         )}
-        <td className="py-2 px-2 text-right whitespace-nowrap">
+        <td className="py-2 pl-1.5 pr-2.5 text-right whitespace-nowrap">
           <div className="inline-flex items-center gap-1">
             {onToggleHide && (
               <button
@@ -1059,7 +1130,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 e.stopPropagation();
                 onAddToTeam(master.id);
               }}
-              className="px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
+              className="px-2 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-0.5 transition-colors duration-150 cursor-pointer"
               style={
                 inTeam
                   ? {
@@ -1079,7 +1150,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               ) : (
                 <Plus className="w-3.5 h-3.5" />
               )}
-              {inTeam ? "已在队" : "入队"}
+              {inTeam ? "在队" : "入队"}
             </button>
           </div>
         </td>
@@ -1091,6 +1162,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   return (
     <div
       onClick={() => onOpenDetail(master.id)}
+      onContextMenu={handleServantContextMenu}
       onPointerDown={handleServantPointerDown}
       onDragStart={(e) => e.preventDefault()}
       role="button"

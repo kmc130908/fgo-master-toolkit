@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.4）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.5）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -14,9 +14,10 @@ flowchart TB
         App["App.tsx (主状态/多账号草稿隔离/国日服开关/缩放/路由/增量提示)"]
         AS["AccountSwitcher.tsx (顶栏多账号切换/备注/删除面板)"]
         SFS["ServantFilterSidebar.tsx (可折叠左侧筛选栏)"]
-        SC["ServantCard.tsx (极简/详细/表格 + 从者拖拽)"]
-        SCP["ServantCodexPage.tsx + ServantDetailPanel.tsx (网格/分栏图鉴/8维排序/国日服对比)"]
-        CC["CeCodexPage.tsx (礼装图鉴/9维排序/当前白值/盘点)"]
+        SC["ServantCard.tsx (极简/详细/表格 + 从者拖拽 + 自绘右键)"]
+        SDP["ServantDetailPanel.tsx (无限循环立绘灯箱/国日服对比/离线日译)"]
+        GCM["GlobalContextMenu.tsx + FloatingBackToTop.tsx (自绘右键/原生保存图片/悬浮回顶)"]
+        CC["CeCodexPage.tsx (礼装图鉴/高清灯箱/9维排序/当前白值/盘点)"]
         TD["TeamDrawer.tsx (冻结配队/三层拖拽/冠位双礼装并排/草稿持久化)"]
         IS["InventoryStatsPage.tsx (纯国服仓库/保管室/礼物箱/材料统计)"]
         RC["ResourceCenterModal.tsx + LightweightButton.tsx (离线资源/关闭行为/轻量入口)"]
@@ -96,9 +97,11 @@ flowchart TB
 | `src/utils/useSmoothScroll.ts` | 轻量平滑滚轮滚动钩子 |
 | `src/components/AppCheckbox.tsx` | 统一无方框对号的语义色切换胶囊按钮（带加粗内描边开启态）与圆角滑动开关，替代全项目浏览器原生复选框 |
 | `src/components/ServantFilterSidebar.tsx` | 可折叠左侧筛选栏：两行填满对齐的羁绊状态胶囊、20% 特性礼装/挂件技能固定高度零弹跳槽位、官方 5×3 职阶网格、3×4 技能网格与单行对象筛选、宝具/特攻/自定义特性筛选 |
-| `src/components/ServantCard.tsx` | 从者展示组件（极简/详细/表格）：统一 `1宝~5宝` 文案、玛修卡片直接一键切换 `常规 0C ↔ 帕拉丁 16C`、支持拖拽入队与隐藏管理 |
-| `src/components/ServantCodexPage.tsx` | 全量从者图鉴页：网格/分栏双视图、宽栏官方中文职阶全名筛选、官方职阶顺序排序、日服/新强化快捷筛 |
-| `src/components/ServantDetailPanel.tsx` | 从者全量详情面板：无和谐立绘/灵衣切换、精准区分强化本（`强化后/强化前`）与灵基切换技能（`1~2再临/3再临`、`帕拉丁/奥尔特瑙斯/常规`）、多条 NP 增加目标标注、主动与附加技能 A1–A5 真实等级表 |
+| `src/utils/fgoJpTranslate.ts` | 离线 FGO 日服技能/宝具/被动/礼装效果自动中文化管线（纯中文原样跳过），搭配详情页 `中文译文 / 日文原文` 切换 |
+| `src/components/GlobalContextMenu.tsx` | 全局迦勒底风格自绘右键菜单系统（屏蔽浏览器默认菜单、输入框剪切/复制/粘贴/全选/清空、选区复制、立绘/卡面复制与真实 PNG 保存，配合后端 `save_image_file` 校验） |
+| `src/components/FloatingBackToTop.tsx` | 支持 Pointer 锁定拖动与位置记忆的长列表悬浮「返回顶部」按钮 |
+| `src/components/ServantCard.tsx` | 从者展示组件（极简/详细/表格）：统一 `1宝~5宝` 文案、玛修卡片直接一键切换 `常规 0C ↔ 帕拉丁 16C`、支持拖拽入队、自绘右键与隐藏管理 |
+| `src/components/ServantDetailPanel.tsx` | 从者全量详情面板：脱离抽屉 `Portal` 全窗居中高清立绘灯箱（点击四周留白退出 + 无回卷循环切图）、无和谐立绘/灵衣切换、日服效果自动离线中文化与原文切换、精准区分强化本与灵基切换技能、主动与附加技能 A1–A5 真实等级表 |
 | `src/components/CeCodexPage.tsx` | 统一「礼装图鉴」页：2×3 六大视图模式（效果筛选与配队 / 活动礼装整理 / 从者10绊礼装 / 纪念赠送礼装 / 经验礼装收集 / 情人节礼装）、隐藏偏好自动记忆、固定高度零弹跳效果筛选槽、左侧盘点筛选与统一升降序排序、个人当前最高练度白值对比 |
 | `src/components/CeInventoryPage.tsx` | 礼装五大盘点与收集子视图（活动礼装整理表、从者10绊礼装、纪念赠送礼装、经验礼装、情人节礼装），均支持统一正序/倒序排序与详情联动 |
 | `src/components/TeamDrawer.tsx` | 冻结配队栏：`@container` 响应式排版、左键单击从者位弹出快速搜索、满上限从者单槽/全队一键「拟梦火」临时突破预览、方案面板直接收起按钮与强化分段 Tab（自定义方案展示队内从者名）、冠位双礼装并排、助战冠位双礼装同槽互换 |
@@ -107,7 +110,7 @@ flowchart TB
 | `src/components/QuestPickerModal.tsx` | 固定高度关卡选择器：冠位战及特殊敌人精确职阶图标映射、默认隐藏一次性与已结束追忆战（`isEnded`），选戴冠战自动联动职阶筛选 |
 | `src/components/CePickerModal.tsx` | 固定高度配队槽位礼装选择器：默认单列「常驻羁绊礼装」并独立拆分「常用礼装」、「全部礼装」剔除常驻羁绊并支持 9 维升降序与直接图钉加入常用、三大纪念占位礼装支持自动优先已持有与就地「换卡面」持久化 |
 | `src/components/ResourceCenterModal.tsx` | 离线资源与设置中心：刷新图鉴、自定义图片缓存目录与跨盘符无损迁移进度条、批量离线下载、GitHub 更新下载、无闪烁关闭行为三选一 |
-| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（纯国服数据）：放大视觉尺度、顶部 12 张带 FGO 官方道具图标的核心资源卡（含金方块原图与 `userGame` 特殊货币库存实时同步）、完整列对齐无缩写的从者/礼装/种火/芙芙分布统计 |
+| `src/components/InventoryStatsPage.tsx` | 全量资产统计页（纯国服数据）：独立「从者硬币」与「指令纹章」分页签、纹章高清卡面/效果弹窗与 `userSvtCommandCode` 刻印从者卡槽追踪、自动过滤过期/禁用占位占星茶壶批次、顶部 12 张官方道具图标核心资源卡 |
 | `src/components/FilterStepper.tsx` | 紧凑固定高度 `h-7`「备选至少 − K/N +」步进器组件 |
 | `src/components/ImportModal.tsx` | 三合一数据导入与导出中心（一键抓包 / 目录监控 / 手动导入 + **导出最新脱敏抓包 JSON / 一键复制**，已自动合入局后实时增量，兼容 Chaldea 等第三方软件） |
 | `src/components/FgoIcons.tsx` | 游戏内官方职阶图标（支持 `grand*` 冠位前缀与 `aquaFragment` 解析及未知职阶 `?` 徽章）与 Buff 图标组件（资源位于 `public/fgo-icons/`） |

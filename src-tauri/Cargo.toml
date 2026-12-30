@@ -1,6 +1,6 @@
 [package]
 name = "fgo-bond-tool"
-version = "0.8.4"
+version = "0.8.5"
 description = "FGO 御主工具箱 — 羁绊筛选、冻结配队、礼装盘点与全量仓库统计"
 authors = ["user"]
 edition = "2021"
@@ -13,9 +13,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -35,3 +34,7 @@ anyhow = "1"
 local-ip-address = "0.6"
 md-5 = "0.10"
 x509-parser = "0.16"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"

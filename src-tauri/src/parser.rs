@@ -91,6 +91,7 @@ const TRACKED_INCREMENTAL_TABLES: &[&str] = &[
     "userSvtCoin",
     "userSvtGrand",
     "userCommandCode",
+    "userSvtCommandCode",
     "userPresentBox",
 ];
 
@@ -111,6 +112,75 @@ fn append_slot_index(num: u32) -> Option<usize> {
         Some((num - 1) as usize)
     } else {
         None
+    }
+}
+
+/// Apply `userSvtCommandCode` rows into `engravings` (per-servant upsert):
+/// removes prior engraving entries for any `svtId` present in `rows`, then inserts their new slots.
+/// Supports `userCommandCodeIds` (primary FGO key) as well as fallback array keys (`commandCodeIds` / `collectData`),
+/// ignoring locked (`-1`) or empty (`0`) card slots.
+fn apply_svt_command_code_rows(
+    rows: &[Value],
+    user_cc_id_map: &HashMap<String, u32>,
+    engravings: &mut HashMap<u32, Vec<crate::models::CommandCodeEngraving>>,
+) {
+    let mut touched_svts: HashSet<u32> = HashSet::new();
+    for row in rows {
+        let svt_id = val_to_u32(row.get("svtId"));
+        if svt_id > 0 {
+            touched_svts.insert(svt_id);
+        }
+    }
+    if touched_svts.is_empty() {
+        return;
+    }
+
+    // Clear previous engravings belonging only to the servants in this update
+    engravings.retain(|_, list| {
+        list.retain(|e| !touched_svts.contains(&e.svt_id));
+        !list.is_empty()
+    });
+
+    for row in rows {
+        let svt_id = val_to_u32(row.get("svtId"));
+        if svt_id == 0 {
+            continue;
+        }
+        let ids_opt = row
+            .get("userCommandCodeIds")
+            .or_else(|| row.get("commandCodeIds"))
+            .or_else(|| row.get("collectData"))
+            .and_then(|v| v.as_array());
+        if let Some(ids) = ids_opt {
+            for (slot_idx, raw_ucc) in ids.iter().enumerate() {
+                if slot_idx >= 5 {
+                    break;
+                }
+                if raw_ucc.as_i64().map(|n| n <= 0).unwrap_or(false) {
+                    continue;
+                }
+                let uid = val_to_string(Some(raw_ucc));
+                if uid.is_empty() || uid == "0" || uid.starts_with('-') {
+                    continue;
+                }
+                let resolved_ccid = user_cc_id_map.get(&uid).copied().or_else(|| {
+                    // Fallback if a dump stores master commandCodeId directly (>= 8_000_000)
+                    uid.parse::<u32>().ok().filter(|&n| n >= 8_000_000)
+                });
+                if let Some(ccid) = resolved_ccid {
+                    let list = engravings.entry(ccid).or_default();
+                    if !list
+                        .iter()
+                        .any(|e| e.svt_id == svt_id && e.card_index == slot_idx as u8)
+                    {
+                        list.push(crate::models::CommandCodeEngraving {
+                            svt_id,
+                            card_index: slot_idx as u8,
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -705,13 +775,24 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     }
 
     let mut command_codes: HashMap<u32, u32> = HashMap::new();
+    let mut user_cc_id_map: HashMap<String, u32> = HashMap::new();
     if let Some(arr) = replaced.get("userCommandCode").and_then(|v| v.as_array()) {
         for cc in arr {
             let ccid = val_to_u32(cc.get("commandCodeId"));
             if ccid > 0 {
                 *command_codes.entry(ccid).or_insert(0) += 1;
+                let uid = val_to_string(cc.get("id"));
+                if !uid.is_empty() && uid != "0" {
+                    user_cc_id_map.insert(uid, ccid);
+                }
             }
         }
+    }
+
+    let mut command_code_engravings: HashMap<u32, Vec<crate::models::CommandCodeEngraving>> =
+        HashMap::new();
+    if let Some(arr) = replaced.get("userSvtCommandCode").and_then(|v| v.as_array()) {
+        apply_svt_command_code_rows(arr, &user_cc_id_map, &mut command_code_engravings);
     }
 
     // 7. In-game decks from userDeck (kept strictly separate from custom teams)
@@ -832,6 +913,8 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         items,
         servant_coins,
         command_codes,
+        command_code_engravings,
+        user_cc_id_map,
         bag_instances,
         present_box_entries,
         has_full_inventory: true,
@@ -1372,20 +1455,26 @@ pub fn merge_ac_incremental(
         }
     }
 
-    // 11. userCommandCode
+    // 11. userCommandCode & userSvtCommandCode (supports incremental engraving/removal without wiping untouched servants)
     if let Some(arr) = replaced
         .and_then(|r| r.get("userCommandCode"))
         .and_then(|v| v.as_array())
     {
         if !arr.is_empty() {
             let mut cc_map: HashMap<u32, u32> = HashMap::new();
+            let mut uid_map: HashMap<String, u32> = HashMap::new();
             for cc in arr {
                 let ccid = val_to_u32(cc.get("commandCodeId"));
                 if ccid > 0 {
                     *cc_map.entry(ccid).or_insert(0) += 1;
+                    let uid = val_to_string(cc.get("id"));
+                    if !uid.is_empty() && uid != "0" {
+                        uid_map.insert(uid, ccid);
+                    }
                 }
             }
             merged.command_codes = cc_map;
+            merged.user_cc_id_map = uid_map;
         }
     } else if let Some(arr) = updated
         .and_then(|u| u.get("userCommandCode"))
@@ -1394,7 +1483,46 @@ pub fn merge_ac_incremental(
         for cc in arr {
             let ccid = val_to_u32(cc.get("commandCodeId"));
             if ccid > 0 {
-                merged.command_codes.entry(ccid).or_insert(1);
+                let uid = val_to_string(cc.get("id"));
+                if !uid.is_empty() && uid != "0" {
+                    let is_new = merged.user_cc_id_map.insert(uid, ccid).is_none();
+                    if is_new {
+                        *merged.command_codes.entry(ccid).or_insert(0) += 1;
+                    }
+                } else {
+                    merged.command_codes.entry(ccid).or_insert(1);
+                }
+            }
+        }
+    }
+    if let Some(arr) = deleted
+        .and_then(|d| d.get("userCommandCode"))
+        .and_then(|v| v.as_array())
+    {
+        for cc in arr {
+            let uid = val_to_string(cc.get("id"));
+            if let Some(ccid) = merged.user_cc_id_map.remove(&uid) {
+                if let Some(cnt) = merged.command_codes.get_mut(&ccid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        merged.command_codes.remove(&ccid);
+                    }
+                }
+            }
+        }
+    }
+
+    for section in [replaced, updated].into_iter().flatten() {
+        if let Some(arr) = section
+            .get("userSvtCommandCode")
+            .and_then(|v| v.as_array())
+        {
+            if !arr.is_empty() {
+                apply_svt_command_code_rows(
+                    arr,
+                    &merged.user_cc_id_map,
+                    &mut merged.command_code_engravings,
+                );
             }
         }
     }
@@ -1578,7 +1706,7 @@ fn raw_table_row_key(table: &str, row: &Value) -> Option<String> {
         "userGame" => Some(pick("userId").unwrap_or_else(|| "0".to_string())),
         "userSvt" | "userSvtStorage" | "userDeck" | "userCommandCode" | "userPresentBox"
         | "userPresentBoxHistory" => pick("id"),
-        "userSvtCollection" | "userSvtCoin" => pick("svtId"),
+        "userSvtCollection" | "userSvtCoin" | "userSvtCommandCode" => pick("svtId"),
         "userItem" => pick("itemId"),
         "userQuest" | "userQuestRoute" => pick("questId"),
         "userSvtGrand" => pick("grandGraphId").or_else(|| pick("svtId")),
@@ -1801,6 +1929,7 @@ pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Opti
         .ok_or_else(|| anyhow!("基础抓包 cache.replaced 不是对象"))?;
 
     // Tables where `cache.replaced` represents a full-table snapshot rather than a partial row delta (R04).
+    // Note: `userSvtCommandCode` is intentionally NOT in this list because engraving edits can send partial per-servant rows.
     const FULL_SNAPSHOT_REPLACE_TABLES: &[&str] = &[
         "userPresentBox",
         "userDeck",
@@ -2722,5 +2851,90 @@ mod tests {
         }"#;
         let res = merge_ac_incremental(&base_acc, other_acc_inc, "inc").unwrap();
         assert!(res.is_none(), "Incremental packet from another account must be rejected");
+    }
+
+    #[test]
+    fn test_parse_command_code_engravings_maps_servant_and_card_slot() {
+        let pkt = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 1001, "name": "御主", "lv": 170, "friendCode": "100100100100" }],
+                    "userSvt": [{ "id": "1", "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 100100, "friendship": 10000, "friendshipRank": 5 }],
+                    "userItem": [],
+                    "userCommandCode": [
+                        { "id": 5001, "commandCodeId": 8400010 },
+                        { "id": 5002, "commandCodeId": 8400010 },
+                        { "id": 5003, "commandCodeId": 8400500 }
+                    ],
+                    "userSvtCommandCode": [
+                        { "svtId": 100100, "userCommandCodeIds": [0, 5001, 0, 5003, 0] },
+                        { "svtId": 200100, "userCommandCodeIds": [5002, 0, 0, 0, 0] }
+                    ]
+                }
+            }
+        }"#;
+        let acc = parse_ac_response(pkt, "manual", "cc_test").unwrap();
+        assert_eq!(acc.command_codes.get(&8400010), Some(&2));
+        assert_eq!(acc.command_codes.get(&8400500), Some(&1));
+
+        let eng_1 = acc.command_code_engravings.get(&8400010).unwrap();
+        assert_eq!(eng_1.len(), 2);
+        assert_eq!(eng_1[0].svt_id, 100100);
+        assert_eq!(eng_1[0].card_index, 1);
+        assert_eq!(eng_1[1].svt_id, 200100);
+        assert_eq!(eng_1[1].card_index, 0);
+
+        let eng_2 = acc.command_code_engravings.get(&8400500).unwrap();
+        assert_eq!(eng_2.len(), 1);
+        assert_eq!(eng_2[0].svt_id, 100100);
+        assert_eq!(eng_2[0].card_index, 3);
+
+        // Incremental engraving change on servant 100100 (move 5003 off, add 5001 to slot 0)
+        // must update servant 100100 AND preserve servant 200100's engravings intact!
+        let inc = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtCommandCode": [
+                        { "svtId": 100100, "userCommandCodeIds": [5001, 0, -1, 0, 0] }
+                    ]
+                }
+            }
+        }"#;
+        let merged = merge_ac_incremental(&acc, inc, "cc_inc")
+            .unwrap()
+            .expect("incremental userSvtCommandCode should be recognized");
+        let m_eng_1 = merged.command_code_engravings.get(&8400010).unwrap();
+        assert_eq!(m_eng_1.len(), 2);
+        assert!(m_eng_1.iter().any(|e| e.svt_id == 100100 && e.card_index == 0));
+        assert!(m_eng_1.iter().any(|e| e.svt_id == 200100 && e.card_index == 0));
+        assert!(
+            merged.command_code_engravings.get(&8400500).is_none(),
+            "Removed engraving 5003 on servant 100100 should be cleared"
+        );
+
+        // Partial `cache.replaced.userSvtCommandCode` in raw packet merge must NOT wipe servant 200100!
+        let base_raw: Value = serde_json::from_str(pkt).unwrap();
+        let partial_rep = r#"{
+            "cache": {
+                "replaced": {
+                    "userSvtCommandCode": [
+                        { "svtId": 100100, "userCommandCodeIds": [0, 0, 0, 0, 0] }
+                    ]
+                }
+            }
+        }"#;
+        let merged_raw = merge_raw_ac_incremental(&base_raw, partial_rep)
+            .unwrap()
+            .expect("partial replaced userSvtCommandCode should merge");
+        let reparsed = parse_ac_response(
+            &serde_json::to_string(&merged_raw).unwrap(),
+            "manual",
+            "reparse",
+        )
+        .unwrap();
+        let kept = reparsed.command_code_engravings.get(&8400010).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].svt_id, 200100);
     }
 }

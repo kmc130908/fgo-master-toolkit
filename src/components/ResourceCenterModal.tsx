@@ -700,9 +700,9 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
               )}
             </div>
 
-            {/* Cache Directory Location & Migration Bar */}
+            {/* Cache Directory Location & Migration Bar (Desktop only — mobile uses app-private storage automatically) */}
             <div
-              className="rounded-lg border px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+              className="hidden md:flex rounded-lg border px-2.5 py-2 flex-wrap items-center justify-between gap-2 text-[11px]"
               style={{
                 background: "var(--bg-card)",
                 borderColor: "var(--border-subtle)",
@@ -975,9 +975,9 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
             )}
           </div>
 
-          {/* 3. Background Residency & Window Close Behavior */}
+          {/* 3. Background Residency & Window Close Behavior (Desktop only) */}
           <div
-            className="rounded-xl border p-3.5 space-y-3"
+            className="hidden md:block rounded-xl border p-3.5 space-y-3"
             style={{
               background: "var(--bg-control)",
               borderColor: "var(--border-subtle)",

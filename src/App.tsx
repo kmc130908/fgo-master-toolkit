@@ -48,6 +48,7 @@ import {
   CLASS_CN_FULL_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
+  OFFICIAL_CLASS_ORDER,
   computeMaxSingleStageCeCount,
   countOwnedUniqueServants,
   enrichServants,
@@ -77,21 +78,21 @@ import { CeCodexPage } from "./components/CeCodexPage";
 import { InventoryStatsPage } from "./components/InventoryStatsPage";
 import { ResourceCenterModal } from "./components/ResourceCenterModal";
 import {
+  OwnFilterMode,
   ServantFilterSidebar,
+  ServantPageMode,
   SpecialTargetOption,
 } from "./components/ServantFilterSidebar";
 import {
   ServantDetailPanel,
   clearServantDetailCache,
 } from "./components/ServantDetailPanel";
-import {
-  CodexInitialFilter,
-  ServantCodexPage,
-} from "./components/ServantCodexPage";
+import { FloatingBackToTop } from "./components/FloatingBackToTop";
+import { GlobalContextMenuProvider } from "./components/GlobalContextMenu";
 import { AppDragProvider } from "./utils/dragContext";
 import { useUiScale } from "./utils/uiScale";
 
-type ActivePage = "servants" | "codex" | "equips" | "stats";
+type ActivePage = "servants" | "equips" | "stats";
 
 const TEAM_DRAFT_STORAGE_KEY = "fgo-team-draft-v1";
 const TEAM_DRAFT_LEGACY_MIGRATED_KEY = "fgo-team-draft-legacy-migrated";
@@ -100,6 +101,11 @@ const PROXY_POST_CAPTURE_MODE_KEY = "fgo-proxy-post-capture-mode";
 const HIDDEN_BOND_SVTS_KEY = "fgo-hidden-bond-svts";
 const HIDDEN_SVTS_LEGACY_MIGRATED_KEY = "fgo-hidden-svts-legacy-migrated";
 const BOND_SORT_STORAGE_KEY = "fgo-bond-sort-v1";
+const CODEX_SORT_STORAGE_KEY = "fgo-codex-sort-v1";
+
+const OFFICIAL_CLASS_ORDER_INDEX: Record<string, number> = Object.fromEntries(
+  OFFICIAL_CLASS_ORDER.map((cls, idx) => [cls, idx])
+);
 
 function draftStorageKeyFor(accountKey?: string | null): string {
   return accountKey ? `${TEAM_DRAFT_STORAGE_KEY}::${accountKey}` : TEAM_DRAFT_STORAGE_KEY;
@@ -113,10 +119,14 @@ type BondSortKey =
   | "cap"
   | "next"
   | "ce_hits"
+  | "lv"
   | "np_lv"
+  | "rarity"
   | "atk"
+  | "hp"
   | "cost"
   | "rank"
+  | "class_order"
   | "no";
 type SortDir = "asc" | "desc";
 
@@ -124,38 +134,140 @@ const BOND_SORT_DEFAULT_DIR: Record<BondSortKey, SortDir> = {
   cap: "asc",
   next: "asc",
   ce_hits: "desc",
+  lv: "desc",
   np_lv: "desc",
+  rarity: "desc",
   atk: "desc",
+  hp: "desc",
   cost: "asc",
   rank: "desc",
+  class_order: "asc",
   no: "asc",
 };
 
-function loadInitialBondSort(): { key: BondSortKey; dir: SortDir } {
+const VALID_SORT_KEYS: BondSortKey[] = [
+  "cap",
+  "next",
+  "ce_hits",
+  "lv",
+  "np_lv",
+  "rarity",
+  "atk",
+  "hp",
+  "cost",
+  "rank",
+  "class_order",
+  "no",
+];
+
+function loadInitialServantSort(
+  mode: ServantPageMode
+): { key: BondSortKey; dir: SortDir } {
+  const storageKey =
+    mode === "codex" ? CODEX_SORT_STORAGE_KEY : BOND_SORT_STORAGE_KEY;
+  const fallback: { key: BondSortKey; dir: SortDir } =
+    mode === "codex"
+      ? { key: "no", dir: "asc" }
+      : { key: "cap", dir: "asc" };
   try {
-    const raw = localStorage.getItem(BOND_SORT_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       const parsed = JSON.parse(raw) as { key?: string; dir?: string };
-      const validKeys: BondSortKey[] = [
-        "cap",
-        "next",
-        "ce_hits",
-        "np_lv",
-        "atk",
-        "cost",
-        "rank",
-        "no",
-      ];
       if (
         parsed.key &&
-        validKeys.includes(parsed.key as BondSortKey) &&
+        VALID_SORT_KEYS.includes(parsed.key as BondSortKey) &&
         (parsed.dir === "asc" || parsed.dir === "desc")
       ) {
         return { key: parsed.key as BondSortKey, dir: parsed.dir };
       }
     }
   } catch {}
-  return { key: "cap", dir: "asc" };
+  return fallback;
+}
+
+interface ServantModeSnapshot {
+  scrollTop: number;
+  searchText: string;
+  ownFilter: OwnFilterMode;
+  includeStorage: boolean;
+  showActive: boolean;
+  showCapped: boolean;
+  showMax15: boolean;
+  onlyJpDiff: boolean;
+  lockedCeIds: number[];
+  optionalCeIds: number[];
+  optionalCeMin: number;
+  ceCountOwnedOnly: boolean;
+  selectedClasses: string[];
+  selectedRarities: number[];
+  selectedNpCards: NpCardType[];
+  selectedNpTypes: NpTargetType[];
+  selectedNpLevels: number[];
+  minSelfCharge: number;
+  chargeIncludeAppend2: boolean;
+  chargeIncludeConditional: boolean;
+  specialAtkMode: "all" | "has" | "none";
+  includeSkillSpecial: boolean;
+  specialTargetMode: "AND" | "OR";
+  selectedSpecialKeys: string[];
+  lockedBuffCats: string[];
+  optionalBuffCats: string[];
+  optionalBuffMin: number;
+  allowedSources: BuffSource[];
+  allowedTargets: BuffTarget[];
+  includeConditionalBuffs: boolean;
+  excludeExternalFieldBuffs: boolean;
+  traitMode: "AND" | "OR";
+  includeTraits: string[];
+  excludeTraits: string[];
+  sort: { key: BondSortKey; dir: SortDir };
+  viewMode: "minimal" | "card" | "table";
+  showHiddenInList: boolean;
+}
+
+function createDefaultServantModeSnapshot(
+  mode: ServantPageMode
+): ServantModeSnapshot {
+  const isCodex = mode === "codex";
+  return {
+    scrollTop: 0,
+    searchText: "",
+    ownFilter: isCodex ? "all" : "owned",
+    includeStorage: true,
+    showActive: true,
+    showCapped: isCodex,
+    showMax15: isCodex,
+    onlyJpDiff: false,
+    lockedCeIds: [],
+    optionalCeIds: [],
+    optionalCeMin: 1,
+    ceCountOwnedOnly: false,
+    selectedClasses: [],
+    selectedRarities: [],
+    selectedNpCards: [],
+    selectedNpTypes: [],
+    selectedNpLevels: [],
+    minSelfCharge: 0,
+    chargeIncludeAppend2: false,
+    chargeIncludeConditional: true,
+    specialAtkMode: "all",
+    includeSkillSpecial: false,
+    specialTargetMode: "OR",
+    selectedSpecialKeys: [],
+    lockedBuffCats: [],
+    optionalBuffCats: [],
+    optionalBuffMin: 1,
+    allowedSources: ["skill", "passive", "np"],
+    allowedTargets: ["pt_all", "pt_one", "pt_other", "enemy_all", "enemy_one"],
+    includeConditionalBuffs: true,
+    excludeExternalFieldBuffs: false,
+    traitMode: "AND",
+    includeTraits: [],
+    excludeTraits: [],
+    sort: loadInitialServantSort(mode),
+    viewMode: "card",
+    showHiddenInList: isCodex,
+  };
 }
 
 function loadHiddenSvtsForAccount(accountKey?: string | null): number[] {
@@ -361,7 +473,9 @@ export default function App() {
     }
   });
   const [activePage, setActivePage] = useState<ActivePage>("servants");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
 
   const [master, setMaster] = useState<MasterData | null>(null);
   const [masterLoading, setMasterLoading] = useState(false);
@@ -395,9 +509,15 @@ export default function App() {
   const [detailOverlaySvtId, setDetailOverlaySvtId] = useState<number | null>(
     null
   );
-  // Codex transfer state (for opening a servant or filter set in Codex page)
-  const [codexTransfer, setCodexTransfer] =
-    useState<CodexInitialFilter | null>(null);
+
+  // Unified Servant Page dual-mode ("bond" | "codex") with full independent filter/sort/view/scroll memory
+  const [servantMode, setServantMode] = useState<ServantPageMode>("bond");
+  const servantModeSnapshotsRef = useRef<
+    Record<ServantPageMode, ServantModeSnapshot>
+  >({
+    bond: createDefaultServantModeSnapshot("bond"),
+    codex: createDefaultServantModeSnapshot("codex"),
+  });
 
   // Strict scroll position preservation across all pages
   const scrollTopByPageRef = useRef<Record<string, number>>({});
@@ -479,12 +599,13 @@ export default function App() {
   );
   const [selectedSpecialKeys, setSelectedSpecialKeys] = useState<string[]>([]);
 
-  // Bond status categories
+  // Ownership, Bond status & JP diff filter
   const [showActive, setShowActive] = useState(true);
   const [showCapped, setShowCapped] = useState(false);
   const [showMax15, setShowMax15] = useState(false);
-  const [onlyOwned, setOnlyOwned] = useState(true);
+  const [ownFilter, setOwnFilter] = useState<OwnFilterMode>("owned");
   const [includeStorage, setIncludeStorage] = useState(true);
+  const [onlyJpDiff, setOnlyJpDiff] = useState(false);
 
   const [perRunBond, setPerRunBond] = useState(3164);
   const [perRunBondManual, setPerRunBondManual] = useState(false);
@@ -503,7 +624,7 @@ export default function App() {
   const [plannedRuns] = useState(1);
   const autoGrandClassesRef = useRef<string[] | null>(null);
   const [bondSort, setBondSort] = useState<{ key: BondSortKey; dir: SortDir }>(
-    () => loadInitialBondSort()
+    () => loadInitialServantSort("bond")
   );
   const [viewMode, setViewMode] = useState<"minimal" | "card" | "table">(
     "card"
@@ -576,9 +697,106 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(BOND_SORT_STORAGE_KEY, JSON.stringify(bondSort));
+      const storageKey =
+        servantMode === "codex"
+          ? CODEX_SORT_STORAGE_KEY
+          : BOND_SORT_STORAGE_KEY;
+      localStorage.setItem(storageKey, JSON.stringify(bondSort));
     } catch {}
-  }, [bondSort]);
+  }, [bondSort, servantMode]);
+
+  const switchServantMode = (nextMode: ServantPageMode) => {
+    if (nextMode === servantMode) return;
+    // Save full current mode state (filters, sort, view, and exact scroll position)
+    const curScroll = servantsListRef.current?.scrollTop ?? 0;
+    servantModeSnapshotsRef.current[servantMode] = {
+      scrollTop: curScroll,
+      searchText,
+      ownFilter,
+      includeStorage,
+      showActive,
+      showCapped,
+      showMax15,
+      onlyJpDiff,
+      lockedCeIds,
+      optionalCeIds,
+      optionalCeMin,
+      ceCountOwnedOnly,
+      selectedClasses,
+      selectedRarities,
+      selectedNpCards,
+      selectedNpTypes,
+      selectedNpLevels,
+      minSelfCharge,
+      chargeIncludeAppend2,
+      chargeIncludeConditional,
+      specialAtkMode,
+      includeSkillSpecial,
+      specialTargetMode,
+      selectedSpecialKeys,
+      lockedBuffCats,
+      optionalBuffCats,
+      optionalBuffMin,
+      allowedSources,
+      allowedTargets,
+      includeConditionalBuffs,
+      excludeExternalFieldBuffs,
+      traitMode,
+      includeTraits,
+      excludeTraits,
+      sort: bondSort,
+      viewMode,
+      showHiddenInList,
+    };
+
+    const target = servantModeSnapshotsRef.current[nextMode];
+    setServantMode(nextMode);
+    setSearchText(target.searchText);
+    setOwnFilter(target.ownFilter);
+    setIncludeStorage(target.includeStorage);
+    setShowActive(target.showActive);
+    setShowCapped(target.showCapped);
+    setShowMax15(target.showMax15);
+    setOnlyJpDiff(target.onlyJpDiff);
+    setLockedCeIds(target.lockedCeIds);
+    setOptionalCeIds(target.optionalCeIds);
+    setOptionalCeMin(target.optionalCeMin);
+    setCeCountOwnedOnly(target.ceCountOwnedOnly);
+    setSelectedClasses(target.selectedClasses);
+    setSelectedRarities(target.selectedRarities);
+    setSelectedNpCards(target.selectedNpCards);
+    setSelectedNpTypes(target.selectedNpTypes);
+    setSelectedNpLevels(target.selectedNpLevels);
+    setMinSelfCharge(target.minSelfCharge);
+    setChargeIncludeAppend2(target.chargeIncludeAppend2);
+    setChargeIncludeConditional(target.chargeIncludeConditional);
+    setSpecialAtkMode(target.specialAtkMode);
+    setIncludeSkillSpecial(target.includeSkillSpecial);
+    setSpecialTargetMode(target.specialTargetMode);
+    setSelectedSpecialKeys(target.selectedSpecialKeys);
+    setLockedBuffCats(target.lockedBuffCats);
+    setOptionalBuffCats(target.optionalBuffCats);
+    setOptionalBuffMin(target.optionalBuffMin);
+    setAllowedSources(target.allowedSources);
+    setAllowedTargets(target.allowedTargets);
+    setIncludeConditionalBuffs(target.includeConditionalBuffs);
+    setExcludeExternalFieldBuffs(target.excludeExternalFieldBuffs);
+    setTraitMode(target.traitMode);
+    setIncludeTraits(target.includeTraits);
+    setExcludeTraits(target.excludeTraits);
+    setBondSort(target.sort);
+    setViewMode(target.viewMode);
+    setShowHiddenInList(target.showHiddenInList);
+    scrollTopByPageRef.current.servants = target.scrollTop;
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (servantsListRef.current) {
+          servantsListRef.current.scrollTop = target.scrollTop;
+        }
+      });
+    });
+  };
 
   useEffect(() => {
     if (accountHydratedRef.current) {
@@ -633,6 +851,58 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [detailOverlaySvtId]);
+
+  // Android full-screen back gesture / hardware back button handler (invoked from MainActivity.kt)
+  const androidBackHandlerRef = useRef<() => "handled" | "exit">(() => "exit");
+  androidBackHandlerRef.current = () => {
+    if (proxySuccessPrompt) {
+      setProxySuccessPrompt(null);
+      return "handled";
+    }
+    if (importOpen) {
+      setImportOpen(false);
+      return "handled";
+    }
+    if (resourceModalOpen) {
+      setResourceModalOpen(false);
+      return "handled";
+    }
+    // Let inner overlays (e.g. Servant portrait lightbox, CE lightbox/detail, CC detail) consume back FIRST
+    const evt = new CustomEvent("fgo-android-back", { cancelable: true });
+    window.dispatchEvent(evt);
+    if (evt.defaultPrevented) {
+      return "handled";
+    }
+    if (detailOverlaySvtId !== null) {
+      setDetailOverlaySvtId(null);
+      return "handled";
+    }
+    if (showHiddenPopover) {
+      setShowHiddenPopover(false);
+      return "handled";
+    }
+    if (teamDrawerOpen) {
+      setTeamDrawerOpen(false);
+      return "handled";
+    }
+    if (activePage === "servants" && sidebarOpen && window.innerWidth < 768) {
+      setSidebarOpen(false);
+      return "handled";
+    }
+    if (activePage !== "servants") {
+      switchPage("servants");
+      return "handled";
+    }
+    return "exit";
+  };
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__fgoHandleAndroidBack = () =>
+      androidBackHandlerRef.current();
+    return () => {
+      delete (window as unknown as Record<string, unknown>).__fgoHandleAndroidBack;
+    };
+  }, []);
 
   // Restore scroll position when returning to a page
   const switchPage = (nextPage: ActivePage) => {
@@ -1253,14 +1523,44 @@ export default function App() {
     [account]
   );
 
+  // Clear JP-only filter when leaving JP mode
+  useEffect(() => {
+    if (effectiveServerMode !== "jp") {
+      if (onlyJpDiff) setOnlyJpDiff(false);
+      servantModeSnapshotsRef.current.bond.onlyJpDiff = false;
+      servantModeSnapshotsRef.current.codex.onlyJpDiff = false;
+    }
+  }, [effectiveServerMode, onlyJpDiff]);
+
+  const jpDiffCount = useMemo(() => {
+    if (effectiveServerMode !== "jp") return 0;
+    return enrichedServants.filter(
+      (s) =>
+        s.master.serverStatus === "jp_only" || Boolean(s.master.hasJpUpgrade)
+    ).length;
+  }, [enrichedServants, effectiveServerMode]);
+
+  const handleToggleOnlyJpDiff = () => {
+    setOnlyJpDiff((prev) => {
+      const next = !prev;
+      if (next && ownFilter === "owned") {
+        setOwnFilter("all");
+      }
+      return next;
+    });
+  };
+
   const bondStats = useMemo(() => {
     let active = 0;
     let capped = 0;
     let max15 = 0;
     for (const s of enrichedServants) {
       if (!showHiddenInList && hiddenSvtIdSet.has(s.master.id)) continue;
-      if (onlyOwned && account && !s.owned) continue;
-      if (!includeStorage && s.inStorageOnly) continue;
+      if (account) {
+        if (ownFilter === "owned" && !s.owned) continue;
+        if (ownFilter === "unowned" && s.owned) continue;
+      }
+      if (ownFilter !== "unowned" && !includeStorage && s.inStorageOnly) continue;
       if (s.bondCategory === "active") active++;
       else if (s.bondCategory === "capped") capped++;
       else max15++;
@@ -1268,7 +1568,7 @@ export default function App() {
     return { active, capped, max15 };
   }, [
     enrichedServants,
-    onlyOwned,
+    ownFilter,
     account,
     includeStorage,
     showHiddenInList,
@@ -1313,12 +1613,21 @@ export default function App() {
 
     for (const s of enrichedServants) {
       if (!showHiddenInList && hiddenSvtIdSet.has(s.master.id)) continue;
-      if (onlyOwned && account && !s.owned) continue;
-      if (!includeStorage && s.inStorageOnly) continue;
-
-      if (s.bondCategory === "active" && !showActive) continue;
-      if (s.bondCategory === "capped" && !showCapped) continue;
-      if (s.bondCategory === "max15" && !showMax15) continue;
+      if (effectiveServerMode === "jp" && onlyJpDiff) {
+        if (s.master.serverStatus !== "jp_only" && !s.master.hasJpUpgrade) {
+          continue;
+        }
+      }
+      if (account) {
+        if (ownFilter === "owned" && !s.owned) continue;
+        if (ownFilter === "unowned" && s.owned) continue;
+      }
+      if (ownFilter !== "unowned") {
+        if (!includeStorage && s.inStorageOnly) continue;
+        if (s.bondCategory === "active" && !showActive) continue;
+        if (s.bondCategory === "capped" && !showCapped) continue;
+        if (s.bondCategory === "max15" && !showMax15) continue;
+      }
 
       if (q && !matchesServantSearch(s.master, q)) continue;
 
@@ -1473,6 +1782,20 @@ export default function App() {
       const sa = a.servant;
       const sb = b.servant;
       const sign = bondSort.dir === "asc" ? 1 : -1;
+
+      // Ownership-dependent stats always place unowned servants last
+      if (
+        bondSort.key === "lv" ||
+        bondSort.key === "np_lv" ||
+        bondSort.key === "rank"
+      ) {
+        if (!sa.owned && !sb.owned) {
+          return sa.master.collectionNo - sb.master.collectionNo;
+        }
+        if (!sa.owned) return 1;
+        if (!sb.owned) return -1;
+      }
+
       switch (bondSort.key) {
         case "ce_hits": {
           const primary =
@@ -1484,6 +1807,14 @@ export default function App() {
           if (primary !== 0) return primary * sign;
           return sa.needCurrentCap - sb.needCurrentCap;
         }
+        case "lv": {
+          const primary = (sa.bestOwned?.lv ?? 0) - (sb.bestOwned?.lv ?? 0);
+          if (primary !== 0) return primary * sign;
+          return (
+            (sb.master.rarity - sa.master.rarity) ||
+            sa.master.collectionNo - sb.master.collectionNo
+          );
+        }
         case "np_lv": {
           const primary =
             (sa.bestOwned?.npLv ?? 0) - (sb.bestOwned?.npLv ?? 0);
@@ -1493,10 +1824,20 @@ export default function App() {
             sa.master.collectionNo - sb.master.collectionNo
           );
         }
+        case "rarity": {
+          const primary = sa.master.rarity - sb.master.rarity;
+          if (primary !== 0) return primary * sign;
+          return sa.master.collectionNo - sb.master.collectionNo;
+        }
         case "atk": {
           const primary = (sa.master.atkMax ?? 0) - (sb.master.atkMax ?? 0);
           if (primary !== 0) return primary * sign;
           return (sb.bestOwned?.npLv ?? 0) - (sa.bestOwned?.npLv ?? 0);
+        }
+        case "hp": {
+          const primary = (sa.master.hpMax ?? 0) - (sb.master.hpMax ?? 0);
+          if (primary !== 0) return primary * sign;
+          return sa.master.collectionNo - sb.master.collectionNo;
         }
         case "cap": {
           if (bondSort.dir === "asc") {
@@ -1539,6 +1880,20 @@ export default function App() {
           if (primary !== 0) return primary * sign;
           return sa.master.collectionNo - sb.master.collectionNo;
         }
+        case "class_order": {
+          const idxA =
+            OFFICIAL_CLASS_ORDER_INDEX[getClassFilterKey(sa.master.className)] ??
+            99;
+          const idxB =
+            OFFICIAL_CLASS_ORDER_INDEX[getClassFilterKey(sb.master.className)] ??
+            99;
+          const primary = idxA - idxB;
+          if (primary !== 0) return primary * sign;
+          return (
+            (sb.master.rarity - sa.master.rarity) ||
+            sa.master.collectionNo - sb.master.collectionNo
+          );
+        }
         case "no":
         default:
           return (sa.master.collectionNo - sb.master.collectionNo) * sign;
@@ -1550,7 +1905,9 @@ export default function App() {
     enrichedServants,
     showHiddenInList,
     hiddenSvtIdSet,
-    onlyOwned,
+    effectiveServerMode,
+    onlyJpDiff,
+    ownFilter,
     account,
     includeStorage,
     showActive,
@@ -1705,6 +2062,7 @@ export default function App() {
 
   const handleResetAllFilters = () => {
     setSearchText("");
+    setOnlyJpDiff(false);
     setLockedCeIds([]);
     setOptionalCeIds([]);
     setOptionalCeMin(1);
@@ -1726,6 +2084,7 @@ export default function App() {
 
   const totalActiveFilters =
     (searchText.trim() ? 1 : 0) +
+    (onlyJpDiff ? 1 : 0) +
     lockedCes.length +
     optionalCes.length +
     selectedClasses.length +
@@ -1753,21 +2112,15 @@ export default function App() {
 
   const handleFilterBySpecialTargetFromDetail = (targetKey: string) => {
     setDetailOverlaySvtId(null);
+    if (specialAtkMode === "none") {
+      setSpecialAtkMode("all");
+    }
     if (!selectedSpecialKeys.includes(targetKey)) {
       setSelectedSpecialKeys([...selectedSpecialKeys, targetKey]);
     }
     setOpenSpecialSection(true);
     setSidebarOpen(true);
     switchPage("servants");
-  };
-
-  const handleOpenInCodex = (svtId: number) => {
-    setDetailOverlaySvtId(null);
-    setCodexTransfer({
-      selectedSvtId: svtId,
-      nonce: Date.now(),
-    });
-    switchPage("codex");
   };
 
   // Clear stale overlay ID when switching from JP -> CN hides a jp_only servant
@@ -1967,22 +2320,23 @@ export default function App() {
   );
 
   return (
-    <AppDragProvider>
+    <GlobalContextMenuProvider>
+      <AppDragProvider>
       <div className="h-full w-full overflow-clip flex flex-col">
         {/* GPU-composited FGO atmospheric backdrop */}
         <div className="fgo-backdrop" />
 
         {/* Top Header */}
-        <header className="relative z-30 shrink-0 h-[var(--app-header-h)] chaldea-header backdrop-blur-md px-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        <header className="relative z-30 shrink-0 min-h-[var(--app-header-h)] chaldea-header backdrop-blur-md px-2.5 md:px-3 py-1 md:py-0 flex items-center justify-between gap-1.5 md:gap-2">
+          <div className="flex items-center gap-1.5 md:gap-2 min-w-0">
             <img
               src="/app-icon.png"
               alt="FGO 御主工具箱"
-              className="w-8 h-8 rounded-lg shrink-0 shadow"
+              className="w-7 h-7 md:w-8 md:h-8 rounded-lg shrink-0 shadow"
             />
             <div className="min-w-0">
               <h1
-                className="text-[14px] font-bold tracking-tight leading-tight truncate flex items-center gap-1.5"
+                className="hidden md:flex text-[14px] font-bold tracking-tight leading-tight truncate items-center gap-1.5"
                 style={{ color: "var(--text-primary)" }}
               >
                 <span>FGO 御主工具箱</span>
@@ -1997,7 +2351,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.4</span>
+                  <span>v0.8.5</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
@@ -2027,15 +2381,14 @@ export default function App() {
               />
             </div>
 
-            {/* Page Navigation Tabs */}
+            {/* Page Navigation Tabs (Desktop header; mobile uses fixed Bottom Nav Bar) */}
             <nav
-              className="ml-1 inline-flex rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
+              className="hidden md:inline-flex ml-1 rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
               style={{ background: "var(--bg-control)" }}
             >
               {(
                 [
-                  ["servants", "从者羁绊", Sparkles],
-                  ["codex", "从者图鉴", BookOpen],
+                  ["servants", "从者", Sparkles],
                   ["equips", "礼装图鉴", Layers],
                   ["stats", "资产统计", BarChart3],
                 ] as const
@@ -2068,7 +2421,7 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
             <div
               role="group"
               aria-label="进度模式"
@@ -2153,7 +2506,7 @@ export default function App() {
                   onClick={cycleUiScale}
                   aria-label={`界面字号：${curOpt.label}，点击切换为${nextOpt.label}`}
                   title={`当前界面字号：${curOpt.label}（点击切换为 ${nextOpt.label}）`}
-                  className="w-8 h-[30px] inline-flex items-center justify-center rounded-lg border text-xs font-semibold transition-colors duration-150 cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]"
+                  className="hidden md:inline-flex w-8 h-[30px] items-center justify-center rounded-lg border text-xs font-semibold transition-colors duration-150 cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -2186,7 +2539,9 @@ export default function App() {
               )}
             </button>
 
-            <LightweightButton />
+            <div className="hidden md:inline-flex">
+              <LightweightButton />
+            </div>
 
             <button
               onClick={() => setResourceModalOpen(true)}
@@ -2195,7 +2550,7 @@ export default function App() {
                   ? `发现新版本 v${appUpdateInfo.latestVersion} · 点击打开资源与更新中心`
                   : "打开离线资源与更新中心（检查软件更新 / 更新国服库 / 离线立绘与图标）"
               }
-              className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+              className="relative flex items-center gap-1 md:gap-1.5 px-2 md:px-2.5 py-1.5 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
               style={{
                 background: "var(--bg-control)",
                 borderColor: appUpdateInfo?.hasUpdate
@@ -2218,16 +2573,19 @@ export default function App() {
               ) : (
                 <HardDrive className="w-3.5 h-3.5" style={{ color: "var(--accent-cyan)" }} />
               )}
-              {master
-                ? `资源/离线 (${effectiveServants.length})`
-                : masterLoading
-                ? "同步中..."
-                : "同步资源"}
+              <span className="hidden md:inline">
+                {master
+                  ? `资源/离线 (${effectiveServants.length})`
+                  : masterLoading
+                  ? "同步中..."
+                  : "同步资源"}
+              </span>
             </button>
 
             <button
               onClick={() => setImportOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors duration-150 cursor-pointer"
+              title="同步/导入账号数据"
+              className="flex items-center gap-1 md:gap-1.5 px-2 md:px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors duration-150 cursor-pointer"
               style={{
                 background: "var(--bg-control)",
                 borderColor: "var(--border-strong)",
@@ -2235,19 +2593,22 @@ export default function App() {
               }}
             >
               <Upload className="w-3.5 h-3.5" />
-              同步数据
+              <span className="hidden sm:inline">同步数据</span>
             </button>
 
             <button
               onClick={() => setTeamDrawerOpen(!teamDrawerOpen)}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+              className="flex items-center gap-1 md:gap-1.5 px-2.5 md:px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
               style={{
                 background: "var(--accent-gold)",
                 color: "var(--accent-gold-ink)",
               }}
             >
               <Users className="w-3.5 h-3.5" />
-              {teamDrawerOpen ? "收起配队" : "唤出配队"}
+              <span className="hidden sm:inline">
+                {teamDrawerOpen ? "收起配队" : "唤出配队"}
+              </span>
+              <span className="sm:hidden">配队</span>
               {teamFilledCount > 0 && (
                 <span className="px-1.5 rounded-full bg-black/15 text-[10px]">
                   {teamFilledCount}/6
@@ -2306,14 +2667,25 @@ export default function App() {
         {/* Main Page Content */}
         {activePage === "servants" ? (
           <div className="flex-1 min-h-0 flex overflow-clip anim-page-enter">
-            {/* Left Collapsible Filter Sidebar */}
+            {/* Left Collapsible Filter Sidebar (Overlay drawer on mobile, docked column on desktop) */}
             {sidebarOpen && (
-              <ServantFilterSidebar
+              <div className="fixed inset-x-0 top-[var(--app-header-h)] bottom-14 z-40 flex md:static md:inset-auto md:z-auto md:h-full">
+                <div
+                  className="w-[min(88vw,340px)] md:w-auto h-full shadow-2xl md:shadow-none"
+                  style={{ background: "var(--bg-panel-solid)" }}
+                >
+                  <ServantFilterSidebar
                 hasAccount={Boolean(account)}
                 masterLoading={masterLoading}
                 onCollapse={() => setSidebarOpen(false)}
                 onResetAll={handleResetAllFilters}
                 totalActiveFilters={totalActiveFilters}
+                servantMode={servantMode}
+                onSwitchServantMode={switchServantMode}
+                serverMode={effectiveServerMode}
+                onlyJpDiff={onlyJpDiff}
+                onToggleOnlyJpDiff={handleToggleOnlyJpDiff}
+                jpDiffCount={jpDiffCount}
                 searchText={searchText}
                 setSearchText={setSearchText}
                 bondStats={bondStats}
@@ -2323,8 +2695,8 @@ export default function App() {
                 setShowCapped={setShowCapped}
                 showMax15={showMax15}
                 setShowMax15={setShowMax15}
-                onlyOwned={onlyOwned}
-                setOnlyOwned={setOnlyOwned}
+                ownFilter={ownFilter}
+                setOwnFilter={setOwnFilter}
                 includeStorage={includeStorage}
                 setIncludeStorage={setIncludeStorage}
                 traitBondCes={traitBondCes}
@@ -2400,7 +2772,13 @@ export default function App() {
                 excludeTraits={excludeTraits}
                 setExcludeTraits={setExcludeTraits}
                 allTraitOptions={allTraitOptions}
-              />
+                  />
+                </div>
+                <div
+                  className="flex-1 bg-black/55 backdrop-blur-[1px] md:hidden"
+                  onClick={() => setSidebarOpen(false)}
+                />
+              </div>
             )}
 
             {/* Right Main Workspace: TeamDrawer (top) + Toolbar + Independent Scrollable Servant Grid */}
@@ -2429,6 +2807,50 @@ export default function App() {
                       {totalActiveFilters > 0 && ` (${totalActiveFilters})`}
                     </button>
                   )}
+
+                  {/* Quick mode toggle in toolbar whenever sidebar is collapsed or on mobile */}
+                  <div
+                    className={`${
+                      sidebarOpen ? "inline-flex md:hidden" : "inline-flex"
+                    } rounded-lg border chaldea-divider overflow-hidden text-xs shrink-0`}
+                    style={{ background: "var(--bg-control)" }}
+                    title="羁绊模式与图鉴模式独立记忆筛选、排序、视图与滚动位置"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => switchServantMode("bond")}
+                      className="px-2 py-1 font-medium cursor-pointer inline-flex items-center gap-1"
+                      style={
+                        servantMode === "bond"
+                          ? {
+                              background: "var(--accent-gold-bg)",
+                              color: "var(--accent-gold)",
+                              fontWeight: 600,
+                            }
+                          : { color: "var(--text-secondary)" }
+                      }
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      羁绊
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchServantMode("codex")}
+                      className="px-2 py-1 font-medium border-l chaldea-divider cursor-pointer inline-flex items-center gap-1"
+                      style={
+                        servantMode === "codex"
+                          ? {
+                              background: "var(--accent-cyan-bg)",
+                              color: "var(--accent-cyan)",
+                              fontWeight: 600,
+                            }
+                          : { color: "var(--text-secondary)" }
+                      }
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      图鉴
+                    </button>
+                  </div>
 
                   <span style={{ color: "var(--text-secondary)" }}>
                     共筛出{" "}
@@ -2600,7 +3022,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
                   <div className="inline-flex items-center rounded-lg border chaldea-divider overflow-hidden">
                     <select
                       value={bondSort.key}
@@ -2616,10 +3038,14 @@ export default function App() {
                       <option value="cap">距上限剩余</option>
                       <option value="next">距下级剩余</option>
                       <option value="ce_hits">命中 20% 礼装数</option>
+                      <option value="lv">当前等级</option>
                       <option value="np_lv">宝具等级</option>
+                      <option value="rarity">稀有度</option>
                       <option value="atk">满级 ATK</option>
+                      <option value="hp">满级 HP</option>
                       <option value="rank">羁绊等级</option>
                       <option value="cost">Cost 费用</option>
+                      <option value="class_order">职阶顺序</option>
                       <option value="no">图鉴编号</option>
                     </select>
                     <button
@@ -2716,7 +3142,9 @@ export default function App() {
                       <button
                         key={mode}
                         onClick={() => setViewMode(mode)}
-                        className="px-2 py-1 text-xs inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer"
+                        className={`${
+                          mode === "table" ? "hidden md:inline-flex" : "inline-flex"
+                        } px-2 py-1 text-xs items-center gap-1 transition-colors duration-150 cursor-pointer`}
                         style={
                           viewMode === mode
                             ? {
@@ -2774,13 +3202,7 @@ export default function App() {
                     </div>
                   </div>
                 ) : viewMode === "minimal" ? (
-                  <div
-                    className={`grid gap-2 ${
-                      sidebarOpen
-                        ? "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10"
-                        : "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12"
-                    }`}
-                  >
+                  <div className="grid gap-2.5 grid-cols-[repeat(auto-fill,minmax(112px,1fr))]">
                     {filteredResults.map(
                       ({
                         servant,
@@ -2817,7 +3239,8 @@ export default function App() {
                       )
                     )}
                   </div>
-                ) : viewMode === "card" ? (
+                ) : viewMode === "card" ||
+                  (typeof window !== "undefined" && window.innerWidth < 768) ? (
                   <div
                     className={`grid gap-2 ${
                       sidebarOpen
@@ -2872,16 +3295,16 @@ export default function App() {
                             color: "var(--text-secondary)",
                           }}
                         >
-                          <th className="py-2.5 px-3">从者 / 宝具等级</th>
-                          <th className="py-2.5 px-2">宝具 / 特攻</th>
-                          <th className="py-2.5 px-2">当前羁绊</th>
-                          <th className="py-2.5 px-2">精确剩余点数</th>
-                          <th className="py-2.5 px-2">防溢出状态</th>
-                          <th className="py-2.5 px-2">可吃 20% 礼装</th>
+                          <th className="py-2.5 pl-2.5 pr-2 w-[215px] xl:w-[260px] whitespace-nowrap">从者 / 宝具等级</th>
+                          <th className="py-2.5 px-1.5 whitespace-nowrap">宝具 / 特攻</th>
+                          <th className="py-2.5 px-1.5 w-[82px] whitespace-nowrap">当前羁绊</th>
+                          <th className="py-2.5 px-1.5 whitespace-nowrap">精确剩余点数</th>
+                          <th className="py-2.5 px-1.5 whitespace-nowrap">防溢出状态</th>
+                          <th className="py-2.5 px-1.5 min-w-[122px] whitespace-nowrap">可吃 20% 礼装</th>
                           {showBuffTagsOnCards && (
-                            <th className="py-2.5 px-2">技能 / Buff 标签</th>
+                            <th className="py-2.5 px-1.5 whitespace-nowrap">技能 / Buff 标签</th>
                           )}
-                          <th className="py-2.5 px-2 text-right">操作</th>
+                          <th className="py-2.5 pl-1.5 pr-2.5 text-right whitespace-nowrap">操作</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2925,29 +3348,9 @@ export default function App() {
                   </div>
                 )}
               </div>
+              <FloatingBackToTop scrollContainerRef={servantsListRef} />
             </div>
           </div>
-        ) : activePage === "codex" ? (
-          <ServantCodexPage
-            servants={enrichedServants}
-            hasAccount={Boolean(account)}
-            masterRevision={master?.revision || master?.updatedAt || ""}
-            traitBondCes={traitBondCes}
-            ownedCeIds={ownedCeIdSet}
-            formatTraitLabel={formatTraitLabel}
-            teamSvtIds={teamSvtIds}
-            onAddToTeam={handleAddToTeam}
-            onFilterByTrait={handleFilterByTraitFromDetail}
-            onFilterBySpecialTarget={handleFilterBySpecialTargetFromDetail}
-            initialFilter={codexTransfer}
-            teamDrawerSlot={teamDrawerNode(true)}
-            savedScrollTop={scrollTopByPageRef.current.codex ?? 0}
-            onSaveScrollTop={(top) => {
-              scrollTopByPageRef.current.codex = top;
-            }}
-            serverMode={effectiveServerMode}
-            clearedQuestIds={clearedQuestIdSet}
-          />
         ) : activePage === "equips" ? (
           <CeCodexPage
             equips={effectiveEquips}
@@ -2983,10 +3386,47 @@ export default function App() {
                 items={master?.items ?? []}
                 commandCodes={master?.commandCodes ?? []}
                 onOpenImport={() => setImportOpen(true)}
+                onResetScroll={() => {
+                  if (statsScrollRef.current) {
+                    statsScrollRef.current.scrollTop = 0;
+                    scrollTopByPageRef.current.stats = 0;
+                  }
+                }}
               />
             </main>
+            <FloatingBackToTop scrollContainerRef={statsScrollRef} />
           </div>
         )}
+
+        {/* Mobile Fixed Bottom Navigation Bar (3 core tabs; servant details open directly from bond list) */}
+        <nav
+          className="md:hidden shrink-0 h-14 border-t chaldea-divider grid grid-cols-3 px-1"
+          style={{ background: "var(--bg-header)" }}
+        >
+          {(
+            [
+              ["servants", "从者", Sparkles],
+              ["equips", "礼装图鉴", Layers],
+              ["stats", "资产统计", BarChart3],
+            ] as const
+          ).map(([key, label, Icon]) => {
+            const active = activePage === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => switchPage(key)}
+                className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+                style={{
+                  color: active ? "var(--accent-gold)" : "var(--text-secondary)",
+                }}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
         {/* Slide-Over Servant Detail Overlay (Underlying page never unmounts -> 100% scroll position preserved!) */}
         {overlayServant && (
@@ -3012,7 +3452,6 @@ export default function App() {
                 inTeam={teamSvtIds.has(overlayServant.master.id)}
                 onAddToTeam={handleAddToTeam}
                 onClose={() => setDetailOverlaySvtId(null)}
-                onOpenInCodex={(svtId) => handleOpenInCodex(svtId)}
                 onFilterByTrait={handleFilterByTraitFromDetail}
                 onFilterBySpecialTarget={handleFilterBySpecialTargetFromDetail}
                 mode="overlay"
@@ -3229,6 +3668,7 @@ export default function App() {
           </div>
         )}
       </div>
-    </AppDragProvider>
+      </AppDragProvider>
+    </GlobalContextMenuProvider>
   );
 }

@@ -110,6 +110,7 @@ pub(crate) fn shutdown_on_exit(state: &AppState) {
 /// Runs synchronously on the main UI thread so Tao 0.38's `set_maximized` + `set_visible(true)` + `set_focus()`
 /// execute in strict order without racing, always calls `show()` explicitly, and only marks `window_shown`
 /// once `is_visible()` confirms the window is visible!
+#[cfg(desktop)]
 pub(crate) fn reveal_main_window(window: &tauri::WebviewWindow) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
@@ -133,6 +134,9 @@ pub(crate) fn reveal_main_window(window: &tauri::WebviewWindow) {
         }
     });
 }
+
+#[cfg(not(desktop))]
+pub(crate) fn reveal_main_window(_window: &tauri::WebviewWindow) {}
 
 fn load_persisted_restore_warnings(db: &Database) -> Vec<String> {
     db.load_kv(KV_PROXY_RESTORE_WARNINGS)
@@ -278,6 +282,33 @@ fn get_latest_raw_packet_text(state: State<AppState>) -> Result<String, String> 
         .ok_or_else(|| {
             "暂无可复制的原始抓包数据：请先执行一次抓包同步或导入抓包文件。".to_string()
         })
+}
+
+#[tauri::command]
+fn save_image_file(target_path: String, data: Vec<u8>) -> Result<String, String> {
+    const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    if data.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err("图片体积超过 32 MB 限制".to_string());
+    }
+    let path = PathBuf::from(&target_path);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Err("仅允许保存 png / jpg / jpeg / webp 格式图片".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(&path, &data).map_err(|e| format!("保存图片失败: {}", e))?;
+    Ok(target_path)
 }
 
 #[tauri::command]
@@ -1105,10 +1136,16 @@ fn set_close_behavior(behavior: String, state: State<AppState>) -> Result<String
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = tray::show_or_recreate_main_window(app);
-        }))
+        }));
+    }
+
+    builder = builder
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("fgoimg", |ctx, request, responder| {
             let app_handle = ctx.app_handle().clone();
@@ -1170,8 +1207,10 @@ pub fn run() {
             let updater = Arc::new(UpdateDownloader::new(&app_data_dir));
 
             // Auto-start folder watcher & pre-apply remembered window size while still hidden (prevents startup size flash!)
+            #[allow(unused_mut)]
             let mut should_max = false;
             if let Some(settings) = initial_settings {
+                #[cfg(desktop)]
                 if settings.watch_enabled && !settings.watch_dir.trim().is_empty() {
                     let _ = watcher.start(
                         PathBuf::from(&settings.watch_dir),
@@ -1179,12 +1218,15 @@ pub fn run() {
                         app.handle().clone(),
                     );
                 }
-                should_max = settings.window_maximized;
-                if let Some(main_win) = app.get_webview_window("main") {
-                    if let (Some(w), Some(h)) = (settings.window_width, settings.window_height) {
-                        if w >= 860.0 && h >= 560.0 && w <= 3840.0 && h <= 2160.0 {
-                            let _ = main_win.set_size(tauri::LogicalSize::new(w, h));
-                            let _ = main_win.center();
+                #[cfg(desktop)]
+                {
+                    should_max = settings.window_maximized;
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        if let (Some(w), Some(h)) = (settings.window_width, settings.window_height) {
+                            if w >= 860.0 && h >= 560.0 && w <= 3840.0 && h <= 2160.0 {
+                                let _ = main_win.set_size(tauri::LogicalSize::new(w, h));
+                                let _ = main_win.center();
+                            }
                         }
                     }
                 }
@@ -1212,6 +1254,7 @@ pub fn run() {
             // orphans from an unclean shutdown or emulator-closed-first scenario. Auto-connect local
             // emulator ports first (in case an older adb daemon didn't auto-discover restarted MuMu),
             // then restore both exact serials and renamed-serial matches (e.g. emulator-5554 -> 127.0.0.1:16384).
+            #[cfg(desktop)]
             if has_orphan_proxies {
                 let cleanup_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -1265,19 +1308,28 @@ pub fn run() {
                 });
             }
 
+            #[cfg(not(desktop))]
+            let _ = has_orphan_proxies;
+
             tray::setup_tray(app)?;
 
             // Safety fallback: ensure window always becomes visible within 1.5s even if frontend fails to notify (R01)
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                if let Some(main_win) = app_handle.get_webview_window("main") {
-                    reveal_main_window(&main_win);
-                }
-            });
+            #[cfg(desktop)]
+            {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Some(main_win) = app_handle.get_webview_window("main") {
+                        reveal_main_window(&main_win);
+                    }
+                });
+            }
             Ok(())
-        })
-        .on_window_event(|window, event| {
+        });
+
+    #[cfg(desktop)]
+    {
+        builder = builder.on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() != "main" {
                     return;
@@ -1308,7 +1360,10 @@ pub fn run() {
                     }
                 }
             }
-        })
+        });
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_account,
             list_accounts,
@@ -1320,6 +1375,7 @@ pub fn run() {
             get_raw_packet_meta,
             export_latest_raw_packet,
             get_latest_raw_packet_text,
+            save_image_file,
             get_import_history,
             list_account_snapshots,
             restore_account_snapshot,
@@ -1370,6 +1426,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
+            #[cfg(desktop)]
             tauri::RunEvent::ExitRequested { api, .. } => {
                 let state = app_handle.state::<AppState>();
                 if !state.is_exiting.load(Ordering::SeqCst) {

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
   Award,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Crosshair,
@@ -24,6 +25,7 @@ import {
   MasterEquip,
   NpCardType,
   NpTargetType,
+  ServerProgressMode,
 } from "../types";
 import {
   BUFF_CATEGORY_LABELS,
@@ -131,6 +133,9 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
   </div>
 );
 
+export type ServantPageMode = "bond" | "codex";
+export type OwnFilterMode = "all" | "owned" | "unowned";
+
 export interface ServantFilterSidebarProps {
   hasAccount: boolean;
   masterLoading: boolean;
@@ -138,11 +143,21 @@ export interface ServantFilterSidebarProps {
   onResetAll: () => void;
   totalActiveFilters: number;
 
+  // Dual-mode preset switcher (independent filter/sort/view/scroll memory)
+  servantMode: ServantPageMode;
+  onSwitchServantMode: (mode: ServantPageMode) => void;
+
+  // Server mode & JP diff shortcut
+  serverMode: ServerProgressMode;
+  onlyJpDiff: boolean;
+  onToggleOnlyJpDiff: () => void;
+  jpDiffCount: number;
+
   // Search
   searchText: string;
   setSearchText: (v: string) => void;
 
-  // Bond status
+  // Ownership & Bond status
   bondStats: { active: number; capped: number; max15: number };
   showActive: boolean;
   setShowActive: (v: boolean) => void;
@@ -150,8 +165,8 @@ export interface ServantFilterSidebarProps {
   setShowCapped: (v: boolean) => void;
   showMax15: boolean;
   setShowMax15: (v: boolean) => void;
-  onlyOwned: boolean;
-  setOnlyOwned: (v: boolean) => void;
+  ownFilter: OwnFilterMode;
+  setOwnFilter: (v: OwnFilterMode) => void;
   includeStorage: boolean;
   setIncludeStorage: (v: boolean) => void;
 
@@ -238,6 +253,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
   const [openClass, setOpenClass] = useState(true);
   const [openNp, setOpenNp] = useState(true);
   const [specialQuery, setSpecialQuery] = useState("");
+  const [showAllSpecialTargets, setShowAllSpecialTargets] = useState(false);
   const [traitQuery, setTraitQuery] = useState("");
 
   const toggleItem = <T,>(arr: T[], item: T, setter: (v: T[]) => void) => {
@@ -246,14 +262,16 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
   const filteredSpecialOptions = useMemo(() => {
     const q = specialQuery.trim().toLowerCase();
-    if (!q) return props.allSpecialTargetOptions.slice(0, 16);
-    return props.allSpecialTargetOptions
-      .filter(
-        (o) =>
-          o.label.toLowerCase().includes(q) || o.key.toLowerCase().includes(q)
-      )
-      .slice(0, 24);
-  }, [props.allSpecialTargetOptions, specialQuery]);
+    if (!q) {
+      return showAllSpecialTargets
+        ? props.allSpecialTargetOptions
+        : props.allSpecialTargetOptions.slice(0, 15);
+    }
+    return props.allSpecialTargetOptions.filter(
+      (o) =>
+        o.label.toLowerCase().includes(q) || o.key.toLowerCase().includes(q)
+    );
+  }, [props.allSpecialTargetOptions, specialQuery, showAllSpecialTargets]);
 
   const filteredTraitOptions = useMemo(() => {
     const q = traitQuery.trim().toLowerCase();
@@ -282,7 +300,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
   return (
     <aside
-      className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
+      className="w-full md:w-[21.25rem] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
       style={{ background: "var(--bg-panel)" }}
     >
       {/* Top Sticky Search + Collapse Header */}
@@ -342,6 +360,50 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           </div>
         </div>
 
+        {/* Dual Mode Preset Switcher: Bond Farming vs Full Codex (each remembers filters, sort, view & scroll) */}
+        <div
+          className="grid grid-cols-2 gap-1 p-0.5 rounded-lg border chaldea-divider text-xs"
+          style={{ background: "var(--bg-control)" }}
+          title="羁绊模式与图鉴模式独立记忆各自的筛选条件、排序、视图与滚动位置，切换互不干扰"
+        >
+          <button
+            type="button"
+            onClick={() => props.onSwitchServantMode("bond")}
+            className="inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-colors cursor-pointer"
+            style={
+              props.servantMode === "bond"
+                ? {
+                    background: "var(--accent-gold-bg)",
+                    color: "var(--accent-gold)",
+                    boxShadow: "inset 0 0 0 1px var(--accent-gold-border)",
+                    fontWeight: 600,
+                  }
+                : { color: "var(--text-secondary)" }
+            }
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            羁绊模式
+          </button>
+          <button
+            type="button"
+            onClick={() => props.onSwitchServantMode("codex")}
+            className="inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-colors cursor-pointer"
+            style={
+              props.servantMode === "codex"
+                ? {
+                    background: "var(--accent-cyan-bg)",
+                    color: "var(--accent-cyan)",
+                    boxShadow: "inset 0 0 0 1px var(--accent-cyan-border)",
+                    fontWeight: 600,
+                  }
+                : { color: "var(--text-secondary)" }
+            }
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            图鉴模式
+          </button>
+        </div>
+
         <div className="relative">
           <Search
             className="w-3.5 h-3.5 absolute left-2.5 top-2"
@@ -369,9 +431,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
       {/* Independent Scrollable Accordion Body */}
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-        {/* 1. Bond Status */}
+        {/* 1. Ownership & Bond Status */}
         <AccordionSection
-          title="羁绊状态"
+          title="持有与羁绊状态"
           icon={
             <Sparkles
               className="w-3.5 h-3.5 shrink-0"
@@ -383,47 +445,109 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           onToggle={() => setOpenBond(!openBond)}
         >
           {props.hasAccount && (
-            <div className="grid grid-cols-2 gap-1.5">
-              <AppCheckbox
-                checked={props.onlyOwned}
-                onChange={props.setOnlyOwned}
-                tone="gold"
-                className="w-full py-1"
-                label="仅看已持有"
-              />
-              <AppCheckbox
-                checked={props.includeStorage}
-                onChange={props.setIncludeStorage}
-                tone="cyan"
-                className="w-full py-1"
-                label="含灵基保管室"
-              />
+            <div className="space-y-1.5">
+              <div
+                className="grid grid-cols-3 rounded-lg border chaldea-divider overflow-hidden text-xs"
+                style={{ background: "var(--bg-control)" }}
+              >
+                {(
+                  [
+                    ["all", "全部"],
+                    ["owned", "已持有"],
+                    ["unowned", "未持有"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => props.setOwnFilter(k)}
+                    className="py-1 font-medium cursor-pointer border-r chaldea-divider last:border-r-0 transition-colors"
+                    style={
+                      props.ownFilter === k
+                        ? {
+                            background: "var(--accent-gold-bg)",
+                            color: "var(--accent-gold)",
+                            fontWeight: 600,
+                          }
+                        : { color: "var(--text-secondary)" }
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
-          <div className="grid grid-cols-[1fr_1.18fr_0.92fr] gap-1.5">
-            <AppCheckbox
-              checked={props.showActive}
-              onChange={props.setShowActive}
-              tone="cyan"
-              className="w-full !px-1 py-1"
-              label={`未满绊 (${props.bondStats.active})`}
-            />
-            <AppCheckbox
-              checked={props.showCapped}
-              onChange={props.setShowCapped}
-              tone="danger"
-              className="w-full !px-1 py-1"
-              label={`可喂梦火 (${props.bondStats.capped})`}
-            />
-            <AppCheckbox
-              checked={props.showMax15}
-              onChange={props.setShowMax15}
-              tone="gold"
-              className="w-full !px-1 py-1"
-              label={`满15绊 (${props.bondStats.max15})`}
-            />
-          </div>
+          {props.ownFilter !== "unowned" ? (
+            <div className="grid grid-cols-2 gap-1.5">
+              <AppCheckbox
+                checked={props.showActive}
+                onChange={props.setShowActive}
+                tone="cyan"
+                className="w-full !px-1.5 py-1"
+                label={`未满绊 (${props.bondStats.active})`}
+              />
+              <AppCheckbox
+                checked={props.showCapped}
+                onChange={props.setShowCapped}
+                tone="danger"
+                className="w-full !px-1.5 py-1"
+                label={`可喂梦火 (${props.bondStats.capped})`}
+              />
+              <AppCheckbox
+                checked={props.showMax15}
+                onChange={props.setShowMax15}
+                tone="gold"
+                className="w-full !px-1.5 py-1"
+                label={`满15绊 (${props.bondStats.max15})`}
+              />
+              {props.hasAccount && (
+                <AppCheckbox
+                  checked={props.includeStorage}
+                  onChange={props.setIncludeStorage}
+                  tone="cyan"
+                  className="w-full !px-1.5 py-1"
+                  label="含灵基保管室"
+                />
+              )}
+            </div>
+          ) : (
+            <div
+              className="text-[11px] px-2 py-1 rounded-md text-center"
+              style={{
+                background: "var(--bg-control)",
+                color: "var(--text-muted)",
+              }}
+            >
+              当前仅看未持有从者（自动忽略羁绊上限筛选）
+            </div>
+          )}
+
+          {props.serverMode === "jp" && (
+            <button
+              type="button"
+              onClick={props.onToggleOnlyJpDiff}
+              title="仅显示日服未实装从者及含日服新强化/灵衣的国服从者"
+              className="w-full py-1 px-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
+              style={
+                props.onlyJpDiff
+                  ? {
+                      background: "var(--status-np-bg)",
+                      borderColor: "var(--status-np)",
+                      boxShadow: "inset 0 0 0 0.75px var(--status-np)",
+                      color: "var(--status-np)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }
+              }
+            >
+              仅看日服/新强化 ({props.jpDiffCount})
+            </button>
+          )}
         </AccordionSection>
 
         {/* 2. 20% Trait Bond CEs (2-Column Compact Grid) */}
@@ -1203,84 +1327,137 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             ) : null
           }
         >
-          <div className="grid grid-cols-3 gap-1 text-xs">
+          {/* Unified 3-way segmented control: 不限 / 有特攻 / 无特攻 */}
+          <div
+            className="grid grid-cols-3 rounded-lg border chaldea-divider overflow-hidden text-xs"
+            style={{ background: "var(--bg-control)" }}
+          >
             {(
               [
                 ["all", "不限"],
                 ["has", "有特攻"],
                 ["none", "无特攻"],
               ] as const
-            ).map(([m, lbl]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => props.setSpecialAtkMode(m)}
-                className="py-1 rounded-lg border cursor-pointer"
-                style={
-                  props.specialAtkMode === m
-                    ? {
-                        background: "var(--status-np-bg)",
-                        borderColor: "var(--status-np)",
-                        color: "var(--status-np)",
-                        fontWeight: 600,
-                      }
-                    : {
-                        background: "var(--bg-control)",
-                        borderColor: "var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }
-                }
-              >
-                {lbl}
-              </button>
-            ))}
+            ).map(([m, lbl]) => {
+              const active = props.specialAtkMode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => props.setSpecialAtkMode(m)}
+                  className="py-1.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-colors"
+                  style={
+                    active
+                      ? m === "has"
+                        ? {
+                            background: "var(--status-np-bg)",
+                            color: "var(--status-np)",
+                            fontWeight: 700,
+                          }
+                        : m === "none"
+                        ? {
+                            background: "var(--bg-control-hover)",
+                            color: "var(--text-primary)",
+                            fontWeight: 700,
+                          }
+                        : {
+                            background: "var(--bg-panel-solid)",
+                            color: "var(--text-primary)",
+                            fontWeight: 600,
+                          }
+                      : { color: "var(--text-secondary)" }
+                  }
+                >
+                  {lbl}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center justify-between text-xs">
+          {/* Balanced option row: Skill special toggle + Multi-target logic */}
+          <div className="flex items-center justify-between gap-2 text-xs">
             <AppCheckbox
               checked={props.includeSkillSpecial}
               onChange={props.setIncludeSkillSpecial}
               tone="np"
-              size="xs"
-              title="勾选后，技能付与的特攻状态（如狂周那、超人熊）也计入特攻筛选"
+              size="sm"
+              className="h-7 px-2.5"
+              title="开启后，技能付与的特攻状态（如狂周那、超人熊）也计入特攻筛选"
               label="含技能特攻"
             />
 
-            <div className="inline-flex rounded border chaldea-divider overflow-hidden text-[0.6875rem]">
-              {(["OR", "AND"] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => props.setSpecialTargetMode(m)}
-                  className="px-1.5 py-0.5 cursor-pointer"
-                  style={
-                    props.specialTargetMode === m
-                      ? {
-                          background: "var(--status-np-bg)",
-                          color: "var(--status-np)",
-                          fontWeight: 600,
-                        }
-                      : { color: "var(--text-secondary)" }
-                  }
-                >
-                  {m === "OR" ? "或" : "且"}
-                </button>
-              ))}
+            <div className="inline-flex items-center gap-1.5 shrink-0">
+              <span
+                className="text-[0.6875rem]"
+                style={{ color: "var(--text-muted)" }}
+              >
+                多选
+              </span>
+              <div
+                className="inline-flex h-7 rounded-lg border chaldea-divider overflow-hidden text-[0.6875rem]"
+                style={{ background: "var(--bg-control)" }}
+              >
+                {(
+                  [
+                    ["OR", "或", "满足任一所选特攻即可"],
+                    ["AND", "且", "需同时具备全部所选特攻"],
+                  ] as const
+                ).map(([m, lbl, tip]) => {
+                  const active = props.specialTargetMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      title={tip}
+                      onClick={() => props.setSpecialTargetMode(m)}
+                      className="px-2.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-colors"
+                      style={
+                        active
+                          ? {
+                              background: "var(--status-np-bg)",
+                              color: "var(--status-np)",
+                              fontWeight: 700,
+                            }
+                          : { color: "var(--text-secondary)" }
+                      }
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
-          {/* Search any special attack target */}
-          <input
-            type="text"
-            value={specialQuery}
-            onChange={(e) => setSpecialQuery(e.target.value)}
-            placeholder="搜特攻目标（人之力 / 神性 / 龙 / 魔性 / 毒...）"
-            className="w-full rounded-lg chaldea-input px-2.5 py-1 text-xs"
-          />
+          {/* Search special attack targets (unified with sidebar search box) */}
+          <div className="relative">
+            <Search
+              className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: "var(--text-muted)" }}
+            />
+            <input
+              type="text"
+              value={specialQuery}
+              onChange={(e) => setSpecialQuery(e.target.value)}
+              placeholder="搜特攻目标（人之力 / 神性 / 龙 / 魔性 / 毒...）"
+              className="w-full rounded-lg chaldea-input pl-8 pr-7 py-1.5 text-xs"
+            />
+            {specialQuery && (
+              <button
+                type="button"
+                onClick={() => setSpecialQuery("")}
+                title="清空搜索"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
-          {/* Selected special target tags */}
+          {/* Selected special target chips */}
           {props.selectedSpecialKeys.length > 0 && (
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap items-center gap-1 pt-0.5">
               {props.selectedSpecialKeys.map((k) => {
                 const opt = props.allSpecialTargetOptions.find(
                   (o) => o.key === k
@@ -1288,7 +1465,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 return (
                   <span
                     key={k}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[0.6875rem] font-medium"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[0.6875rem] font-semibold"
                     style={{
                       background: "var(--status-np-bg)",
                       borderColor: "var(--status-np)",
@@ -1303,9 +1480,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.selectedSpecialKeys.filter((x) => x !== k)
                         )
                       }
-                      className="cursor-pointer"
+                      className="cursor-pointer opacity-75 hover:opacity-100"
                     >
-                      <X className="w-2.5 h-2.5" />
+                      <X className="w-3 h-3" />
                     </button>
                   </span>
                 );
@@ -1313,43 +1490,88 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
             </div>
           )}
 
-          {/* Quick / Filtered Special Target Pills */}
-          <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto">
-            {filteredSpecialOptions.map((o) => {
-              const active = props.selectedSpecialKeys.includes(o.key);
-              return (
-                <button
-                  key={o.key}
-                  type="button"
-                  onClick={() =>
-                    toggleItem(
-                      props.selectedSpecialKeys,
-                      o.key,
-                      props.setSelectedSpecialKeys
-                    )
-                  }
-                  className="px-1.5 py-0.5 rounded border text-[0.6875rem] cursor-pointer transition-colors"
-                  style={
-                    active
-                      ? {
-                          background: "var(--status-np-bg)",
-                          borderColor: "var(--status-np)",
-                          color: "var(--status-np)",
-                          fontWeight: 600,
+          {/* Uniform 3-column Special Target Grid (5 full rows = 15 items by default, expandable) */}
+          {filteredSpecialOptions.length === 0 ? (
+            <div
+              className="py-3 text-center text-xs rounded-lg border border-dashed"
+              style={{
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-muted)",
+              }}
+            >
+              未找到匹配「{specialQuery.trim()}」的特攻目标
+            </div>
+          ) : (
+            <div
+              className={`space-y-1.5 transition-opacity ${
+                props.specialAtkMode === "none" ? "opacity-55" : ""
+              }`}
+            >
+              <div className="grid grid-cols-3 gap-1.5 max-h-56 overflow-y-auto overscroll-contain pr-0.5">
+                {filteredSpecialOptions.map((o) => {
+                  const active = props.selectedSpecialKeys.includes(o.key);
+                  return (
+                    <button
+                      key={o.key}
+                      type="button"
+                      title={`${o.label}（${o.count} 名从者）`}
+                      onClick={() => {
+                        if (props.specialAtkMode === "none") {
+                          props.setSpecialAtkMode("all");
                         }
-                      : {
-                          background: "var(--bg-control)",
-                          borderColor: "var(--border-subtle)",
-                          color: "var(--text-secondary)",
-                        }
-                  }
-                >
-                  {o.label}
-                  <span className="ml-0.5 opacity-65">({o.count})</span>
-                </button>
-              );
-            })}
-          </div>
+                        toggleItem(
+                          props.selectedSpecialKeys,
+                          o.key,
+                          props.setSelectedSpecialKeys
+                        );
+                      }}
+                      className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border text-[11px] cursor-pointer transition-colors min-w-0 hover:bg-[var(--bg-control-hover)]"
+                      style={
+                        active
+                          ? {
+                              background: "var(--status-np-bg)",
+                              borderColor: "var(--status-np)",
+                              color: "var(--status-np)",
+                              fontWeight: 700,
+                              boxShadow: "inset 0 0 0 0.5px var(--status-np)",
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      <span className="truncate">{o.label}</span>
+                      <span
+                        className="text-[10px] tabular-nums shrink-0"
+                        style={{ opacity: active ? 0.9 : 0.6 }}
+                      >
+                        {o.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {!specialQuery.trim() &&
+                props.allSpecialTargetOptions.length > 15 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSpecialTargets((v) => !v)}
+                    className="w-full py-1 rounded-lg border border-dashed text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    {showAllSpecialTargets
+                      ? "收起，仅显示高频 15 项"
+                      : `展开全部特攻目标（共 ${props.allSpecialTargetOptions.length} 项）`}
+                  </button>
+                )}
+            </div>
+          )}
         </AccordionSection>
 
         {/* 7. Custom Traits (Default CLOSED!) */}

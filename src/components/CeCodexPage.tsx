@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   Award,
   Check,
+  Copy,
+  Download,
   Gift,
   GripVertical,
   Heart,
+  Languages,
   Layers,
   Lock,
+  Maximize2,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -19,6 +24,8 @@ import {
   Sparkles,
   Unlock,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   CeHolding,
@@ -33,11 +40,19 @@ import {
   formatPercent,
 } from "../utils/bondCalc";
 import { matchesCeSearch } from "../utils/fgoAliases";
+import { hasJapaneseKana, translateFgoJpEffect } from "../utils/fgoJpTranslate";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { BuffCategoryIcon } from "./FgoIcons";
 import { AppCheckbox } from "./AppCheckbox";
 import { FilterStepper } from "./FilterStepper";
 import { LoadMoreBar } from "./LoadMoreBar";
+import { FloatingBackToTop } from "./FloatingBackToTop";
+import {
+  copyImageUrlToClipboard,
+  isGlobalContextMenuOpen,
+  saveImageUrlToDisk,
+  useContextMenu,
+} from "./GlobalContextMenu";
 import {
   Bond10Filter,
   Bond10SortKey,
@@ -233,7 +248,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   const { beginPointerDrag } = useAppDrag();
   const hasAccount = Boolean(account);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
   const [mode, setMode] = useState<CeCodexMode>("filter");
   const [search, setSearch] = useState("");
   const [lockedEffects, setLockedEffects] = useState<string[]>([]);
@@ -302,7 +319,25 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   }>({ key: "collectionNo", dir: "desc" });
   const [displayLimit, setDisplayLimit] = useState(160);
   const [detailCe, setDetailCe] = useState<MasterEquip | null>(null);
+  const [detailShowRawJp, setDetailShowRawJp] = useState(false);
   const [detailImgLoaded, setDetailImgLoaded] = useState(false);
+  const [ceLightboxOpen, setCeLightboxOpen] = useState(false);
+  const [ceLightboxZoom, setCeLightboxZoom] = useState(1);
+  const [ceLightboxPan, setCeLightboxPan] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [cePanning, setCePanning] = useState(false);
+  const cePanRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    moved: boolean;
+    clickedBackdrop: boolean;
+  } | null>(null);
+  const { openContextMenu, showMenuToast } = useContextMenu();
 
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
@@ -328,16 +363,52 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
   useEffect(() => {
     setDetailImgLoaded(false);
+    setDetailShowRawJp(false);
+    setCeLightboxOpen(false);
+    setCeLightboxZoom(1);
+    setCeLightboxPan({ x: 0, y: 0 });
   }, [detailCe?.id]);
 
   useEffect(() => {
     if (!detailCe) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDetailCe(null);
+      if (e.key === "Escape") {
+        // Let open global context menu consume Escape first
+        if (isGlobalContextMenuOpen()) return;
+        if (ceLightboxOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setCeLightboxOpen(false);
+        } else {
+          setDetailCe(null);
+        }
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [detailCe]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [detailCe, ceLightboxOpen]);
+
+  // Handle Android back gesture: close CE lightbox, CE detail modal, or mobile filter drawer first
+  useEffect(() => {
+    const onAndroidBack = (e: Event) => {
+      if (ceLightboxOpen) {
+        e.preventDefault();
+        setCeLightboxOpen(false);
+        return;
+      }
+      if (detailCe) {
+        e.preventDefault();
+        setDetailCe(null);
+        return;
+      }
+      if (sidebarOpen && window.innerWidth < 768) {
+        e.preventDefault();
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener("fgo-android-back", onAndroidBack);
+    return () => window.removeEventListener("fgo-android-back", onAndroidBack);
+  }, [ceLightboxOpen, detailCe, sidebarOpen]);
 
   useEffect(() => {
     try {
@@ -676,12 +747,17 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex overflow-clip anim-page-enter">
-      {/* Left Collapsible CE Codex Sidebar (widened to 340px / 21.25rem) */}
+      {/* Left Collapsible CE Codex Sidebar (Overlay drawer on mobile, docked column on desktop) */}
       {sidebarOpen && (
-        <aside
-          className="w-[21.25rem] max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
-          style={{ background: "var(--bg-panel)" }}
-        >
+        <div className="fixed inset-x-0 top-[var(--app-header-h)] bottom-14 z-40 flex md:static md:inset-auto md:z-auto md:h-full">
+          <div
+            className="w-[min(88vw,340px)] md:w-auto h-full shadow-2xl md:shadow-none"
+            style={{ background: "var(--bg-panel-solid)" }}
+          >
+            <aside
+              className="w-full md:w-[21.25rem] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
+              style={{ background: "var(--bg-panel-solid)" }}
+            >
           {/* Sidebar Header + Search */}
           <div
             className="p-2.5 border-b chaldea-divider space-y-2 shrink-0"
@@ -1439,7 +1515,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
               </>
             )}
           </div>
-        </aside>
+            </aside>
+          </div>
+          <div
+            className="flex-1 bg-black/55 backdrop-blur-[1px] md:hidden"
+            onClick={() => setSidebarOpen(false)}
+          />
+        </div>
       )}
 
       {/* Right Main Workspace */}
@@ -1608,7 +1690,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       ? "当前正序，点击切换倒序"
                       : "当前倒序，点击切换正序"
                   }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer hover:bg-[var(--bg-subtle)]"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -1974,6 +2056,14 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                   holding
                 );
                 const ownedTotal = getCeOwnedTotal(holding);
+                const mlbCount =
+                  (holding?.warehouseMlb ?? 0) + (holding?.storageMlb ?? 0);
+                const looseCount =
+                  (holding?.warehouseLoose ?? 0) + (holding?.storageLoose ?? 0);
+                const pbCount = holding?.presentBox ?? 0;
+                const holdingBreakdownTip = holding
+                  ? `仓库 满破 ${holding.warehouseMlb} / 未满破 ${holding.warehouseLoose} · 保管室 满破 ${holding.storageMlb} / 未满破 ${holding.storageLoose} · 礼物箱 ${holding.presentBox}`
+                  : "";
                 const traitSummary = ce.triggerTraitGroups
                   .map((g) => g.map(formatTraitLabel).join("且"))
                   .join(" / ");
@@ -2021,7 +2111,8 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
                     <div className="min-w-0 flex-1 flex flex-col gap-1">
                       <div className="flex items-start justify-between gap-1">
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
+                          {/* Row 1: Name + Stars + JP tag */}
                           <div
                             className="text-[0.8125rem] font-semibold truncate flex items-center gap-1"
                             style={{ color: "var(--text-primary)" }}
@@ -2029,6 +2120,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           >
                             <GripVertical className="w-3 h-3 shrink-0 opacity-45" />
                             <span className="truncate">{ce.name}</span>
+                            <span
+                              className="text-[0.625rem] leading-none tracking-tighter shrink-0"
+                              style={{ color: "var(--accent-gold)" }}
+                              title={`★${ce.rarity}`}
+                            >
+                              {"★".repeat(ce.rarity)}
+                            </span>
                             {ce.serverStatus === "jp_only" && (
                               <span
                                 className="px-1 py-0 rounded border text-[0.625rem] font-semibold leading-tight shrink-0"
@@ -2043,13 +2141,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                               </span>
                             )}
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                            <span
-                              className="text-[0.6875rem]"
-                              style={{ color: "var(--accent-gold)" }}
-                            >
-                              {"★".repeat(ce.rarity)}
-                            </span>
+
+                          {/* Row 2: Stats + Best Lv */}
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5">
                             {showCurrentStats ? (
                               <span
                                 className="text-[0.6875rem] font-medium tabular-nums"
@@ -2075,7 +2169,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                               const lbCount = holding.bestLimitCount ?? 0;
                               return (
                                 <span
-                                  className="px-1 rounded text-[0.6875rem] font-semibold tabular-nums border leading-tight"
+                                  className="px-1 rounded text-[0.625rem] font-semibold tabular-nums border leading-tight"
                                   style={
                                     isMlb
                                       ? {
@@ -2092,32 +2186,66 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                                         }
                                   }
                                   title={`当前最高练度：Lv.${holding.bestLv}${
-                                    isMlb ? " 满破" : ` ${lbCount}破`
+                                    isMlb ? "（满破）" : `（${lbCount}破）`
                                   } · ATK ${holding.bestAtk ?? 0} / HP ${
                                     holding.bestHp ?? 0
                                   }`}
                                 >
                                   Lv.{holding.bestLv}
-                                  {isMlb
-                                    ? " 满破"
-                                    : lbCount > 0
-                                    ? ` ${lbCount}破`
-                                    : ""}
+                                  {!isMlb && lbCount > 0 ? ` ${lbCount}破` : ""}
                                 </span>
                               );
                             })()}
+                          </div>
+
+                          {/* Row 3: Explicit MLB / Un-MLB / Present Box Breakdown + Effect Tags */}
+                          <div className="flex flex-wrap items-center gap-1 mt-1">
                             {hasAccount && ownedTotal > 0 && (
-                              <span
-                                className="text-[0.6875rem] tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                                title={`仓库 ${holding?.warehouseTotal ?? 0} · 保管室 ${holding?.storageTotal ?? 0} · 礼物箱 ${holding?.presentBox ?? 0}`}
-                              >
-                                ×{ownedTotal}
-                              </span>
+                              <>
+                                {mlbCount > 0 && (
+                                  <span
+                                    className="px-1 rounded text-[0.625rem] font-semibold tabular-nums border leading-tight"
+                                    style={{
+                                      background: "var(--accent-gold-bg)",
+                                      borderColor: "var(--accent-gold-border)",
+                                      color: "var(--accent-gold)",
+                                    }}
+                                    title={holdingBreakdownTip}
+                                  >
+                                    满破×{mlbCount}
+                                  </span>
+                                )}
+                                {looseCount > 0 && (
+                                  <span
+                                    className="px-1 rounded text-[0.625rem] font-medium tabular-nums border leading-tight"
+                                    style={{
+                                      background: "var(--bg-control)",
+                                      borderColor: "var(--border-subtle)",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                    title={holdingBreakdownTip}
+                                  >
+                                    未满破×{looseCount}
+                                  </span>
+                                )}
+                                {pbCount > 0 && (
+                                  <span
+                                    className="px-1 rounded text-[0.625rem] font-medium tabular-nums border leading-tight"
+                                    style={{
+                                      background: "var(--bg-control)",
+                                      borderColor: "var(--border-subtle)",
+                                      color: "var(--text-muted)",
+                                    }}
+                                    title={holdingBreakdownTip}
+                                  >
+                                    礼箱×{pbCount}
+                                  </span>
+                                )}
+                              </>
                             )}
                             {ce.isEventLimited && (
                               <span
-                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
+                                className="px-1 rounded text-[0.625rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--status-danger-bg)",
                                   color: "var(--status-danger)",
@@ -2128,7 +2256,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             )}
                             {ce.isBondCe && !ce.isEventLimited && (
                               <span
-                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
+                                className="px-1 rounded text-[0.625rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--status-bond-bg)",
                                   color: "var(--status-bond)",
@@ -2145,7 +2273,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             )}
                             {ce.initialNp > 0 && (
                               <span
-                                className="px-1 rounded text-[0.6875rem] font-medium leading-tight"
+                                className="px-1 rounded text-[0.625rem] font-medium leading-tight"
                                 style={{
                                   background: "var(--accent-cyan-bg)",
                                   color: "var(--accent-cyan)",
@@ -2199,9 +2327,13 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       <p
                         className="text-xs line-clamp-2 leading-snug"
                         style={{ color: "var(--text-secondary)" }}
-                        title={formatCeDetailText(ce.detail, servantMap)}
+                        title={translateFgoJpEffect(
+                          formatCeDetailText(ce.detail, servantMap)
+                        )}
                       >
-                        {formatCeDetailText(ce.detail, servantMap) || "无详细描述"}
+                        {translateFgoJpEffect(
+                          formatCeDetailText(ce.detail, servantMap)
+                        ) || "无详细描述"}
                       </p>
                     </div>
                   </div>
@@ -2264,6 +2396,36 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                {(hasJapaneseKana(detailCe.detail) ||
+                  hasJapaneseKana(detailCe.baseDetail) ||
+                  hasJapaneseKana(detailCe.eventDetail)) && (
+                  <button
+                    type="button"
+                    onClick={() => setDetailShowRawJp((v) => !v)}
+                    title={
+                      detailShowRawJp
+                        ? "当前显示日服原文，点击切回离线中文译文"
+                        : "日服礼装效果已自动离线中文化，点击可核对日文原文"
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer"
+                    style={
+                      detailShowRawJp
+                        ? {
+                            background: "var(--status-np-bg)",
+                            borderColor: "var(--status-np)",
+                            color: "var(--status-np)",
+                          }
+                        : {
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }
+                    }
+                  >
+                    <Languages className="w-3.5 h-3.5" />
+                    {detailShowRawJp ? "日文原文" : "中文译文"}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onToggleFavoriteCe(detailCe.id)}
@@ -2297,26 +2459,106 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             </div>
 
             <div className="p-4 overflow-y-auto grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-4">
-              <div
-                className="relative w-full aspect-[512/724] max-h-[300px] rounded-xl overflow-hidden border flex items-center justify-center"
-                style={{
-                  borderColor: rarityBorderVar(detailCe.rarity),
-                  background: "var(--bg-control)",
-                }}
-              >
-                {!detailImgLoaded && (
-                  <div className="absolute inset-0 flex items-center justify-center text-xs animate-pulse" style={{ color: "var(--text-muted)" }}>
-                    加载礼装卡面...
-                  </div>
-                )}
-                <img
-                  key={detailGraphUrl}
-                  src={detailGraphUrl}
-                  alt={detailCe.name}
-                  onLoad={() => setDetailImgLoaded(true)}
-                  className="w-full h-full object-cover transition-opacity duration-200"
-                  style={{ opacity: detailImgLoaded ? 1 : 0 }}
-                />
+              <div className="space-y-1.5">
+                <div
+                  onClick={() => {
+                    setCeLightboxZoom(1);
+                    setCeLightboxPan({ x: 0, y: 0 });
+                    setCeLightboxOpen(true);
+                  }}
+                  onContextMenu={(e) => {
+                    openContextMenu(
+                      e,
+                      [
+                        {
+                          id: "zoom-ce",
+                          label: "放大查看高清卡面",
+                          icon: <Maximize2 className="w-3.5 h-3.5" />,
+                          tone: "gold",
+                          onSelect: () => {
+                            setCeLightboxZoom(1);
+                            setCeLightboxPan({ x: 0, y: 0 });
+                            setCeLightboxOpen(true);
+                          },
+                        },
+                        {
+                          id: "copy-ce-img",
+                          label: "复制卡面图片",
+                          icon: <Copy className="w-3.5 h-3.5" />,
+                          dividerBefore: true,
+                          onSelect: async () => {
+                            try {
+                              await copyImageUrlToClipboard(detailGraphUrl);
+                              showMenuToast("已复制礼装卡面到剪贴板");
+                            } catch (err) {
+                              showMenuToast(`复制图片失败：${String(err)}`);
+                            }
+                          },
+                        },
+                        {
+                          id: "save-ce-img",
+                          label: "保存卡面到本地...",
+                          icon: <Download className="w-3.5 h-3.5" />,
+                          tone: "cyan",
+                          onSelect: async () => {
+                            try {
+                              const saved = await saveImageUrlToDisk(
+                                detailGraphUrl,
+                                detailCe.name
+                              );
+                              if (saved)
+                                showMenuToast(`已保存卡面：${detailCe.name}.png`);
+                            } catch (err) {
+                              showMenuToast(`保存图片失败：${String(err)}`);
+                            }
+                          },
+                        },
+                      ],
+                      detailCe.name
+                    );
+                  }}
+                  title="点击放大查看高清卡面 · 右键可复制或保存图片"
+                  className="relative w-full aspect-[512/724] max-h-[300px] rounded-xl overflow-hidden border flex items-center justify-center cursor-zoom-in select-none"
+                  style={{
+                    borderColor: rarityBorderVar(detailCe.rarity),
+                    background: "var(--bg-control)",
+                  }}
+                >
+                  {!detailImgLoaded && (
+                    <div
+                      className="absolute inset-0 flex items-center justify-center text-xs animate-pulse"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      加载礼装卡面...
+                    </div>
+                  )}
+                  <img
+                    key={detailGraphUrl}
+                    src={detailGraphUrl}
+                    alt={detailCe.name}
+                    draggable={false}
+                    onLoad={() => setDetailImgLoaded(true)}
+                    className="w-full h-full object-cover transition-opacity duration-200"
+                    style={{ opacity: detailImgLoaded ? 1 : 0 }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCeLightboxZoom(1);
+                    setCeLightboxPan({ x: 0, y: 0 });
+                    setCeLightboxOpen(true);
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1 py-1 rounded-lg border text-[11px] font-medium hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  放大看卡面
+                </button>
               </div>
 
               <div className="space-y-3 text-[0.8125rem]">
@@ -2486,7 +2728,11 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         color: "var(--text-secondary)",
                       }}
                     >
-                      {formatCeDetailText(detailCe.baseDetail, servantMap)}
+                      {detailShowRawJp
+                        ? formatCeDetailText(detailCe.baseDetail, servantMap)
+                        : translateFgoJpEffect(
+                            formatCeDetailText(detailCe.baseDetail, servantMap)
+                          )}
                     </p>
                   </div>
                 )}
@@ -2505,8 +2751,11 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       color: "var(--text-primary)",
                     }}
                   >
-                    {formatCeDetailText(detailCe.detail, servantMap) ||
-                      "无常驻效果描述"}
+                    {(detailShowRawJp
+                      ? formatCeDetailText(detailCe.detail, servantMap)
+                      : translateFgoJpEffect(
+                          formatCeDetailText(detailCe.detail, servantMap)
+                        )) || "无常驻效果描述"}
                   </p>
                 </div>
 
@@ -2523,7 +2772,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         color: "var(--accent-cyan)",
                       }}
                     >
-                      {detailCe.eventDetail}
+                      {detailShowRawJp
+                        ? detailCe.eventDetail
+                        : translateFgoJpEffect(detailCe.eventDetail)}
                     </p>
                   </div>
                 )}
@@ -2532,6 +2783,237 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
           </div>
         </div>
       )}
+
+      {/* Fullscreen CE Artwork Lightbox (Portal to body for full-window framing & side-margin exit) */}
+      {detailCe &&
+        ceLightboxOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[90] bg-black/88 backdrop-blur-md flex flex-col select-none anim-backdrop"
+            onClick={() => setCeLightboxOpen(false)}
+          >
+            {/* Top Bar */}
+            <div
+              className="relative flex items-center justify-between gap-2 px-4 py-2.5 border-b border-white/10 bg-black/45 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-sm font-bold text-white truncate">
+                  {detailCe.name}
+                </span>
+                <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-400/20 text-amber-300 border border-amber-300/35 font-semibold shrink-0 tabular-nums">
+                  ★{detailCe.rarity} · C{detailCe.cost}
+                </span>
+              </div>
+              <div className="hidden md:block absolute left-1/2 -translate-x-1/2 text-[11px] text-white/45 pointer-events-none whitespace-nowrap">
+                滚轮或双击缩放 · 放大后可拖动 · 点击四周空白或 Esc 退出
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = Math.max(
+                      1,
+                      Math.round((ceLightboxZoom - 0.25) * 100) / 100
+                    );
+                    setCeLightboxZoom(next);
+                    if (next <= 1) setCeLightboxPan({ x: 0, y: 0 });
+                  }}
+                  disabled={ceLightboxZoom <= 1}
+                  title="缩小"
+                  className="p-1.5 rounded-lg bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-35 cursor-pointer transition-colors"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCeLightboxZoom(1);
+                    setCeLightboxPan({ x: 0, y: 0 });
+                  }}
+                  title="重置缩放"
+                  className="px-2 py-1 rounded-lg text-xs font-mono text-white/85 hover:bg-white/15 cursor-pointer tabular-nums min-w-[48px]"
+                >
+                  {Math.round(ceLightboxZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCeLightboxZoom((z) =>
+                      Math.min(3, Math.round((z + 0.25) * 100) / 100)
+                    )
+                  }
+                  disabled={ceLightboxZoom >= 3}
+                  title="放大"
+                  className="p-1.5 rounded-lg bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-35 cursor-pointer transition-colors"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCeLightboxOpen(false)}
+                  title="关闭 (Esc)"
+                  className="p-1.5 rounded-lg bg-white/10 text-white hover:bg-white/25 cursor-pointer transition-colors ml-1"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Center Viewport: dark margins around vertical CE card; click margins to close */}
+            <div
+              className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden touch-none ${
+                ceLightboxZoom > 1
+                  ? cePanning
+                    ? "cursor-grabbing"
+                    : "cursor-grab"
+                  : "cursor-zoom-out"
+              }`}
+              onClick={(e) => e.stopPropagation()}
+              onWheel={(e) => {
+                e.preventDefault();
+                const delta = e.deltaY < 0 ? 0.2 : -0.2;
+                setCeLightboxZoom((prev) => {
+                  const next = Math.max(
+                    1,
+                    Math.min(3, Math.round((prev + delta) * 100) / 100)
+                  );
+                  if (next <= 1) setCeLightboxPan({ x: 0, y: 0 });
+                  return next;
+                });
+              }}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                const clickedBackdrop =
+                  (e.target as HTMLElement).tagName !== "IMG";
+                e.currentTarget.setPointerCapture(e.pointerId);
+                cePanRef.current = {
+                  pointerId: e.pointerId,
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  startPanX: ceLightboxPan.x,
+                  startPanY: ceLightboxPan.y,
+                  moved: false,
+                  clickedBackdrop,
+                };
+                if (ceLightboxZoom > 1) setCePanning(true);
+              }}
+              onPointerMove={(e) => {
+                const st = cePanRef.current;
+                if (!st || st.pointerId !== e.pointerId) return;
+                const dx = e.clientX - st.startX;
+                const dy = e.clientY - st.startY;
+                if (Math.hypot(dx, dy) > 4) st.moved = true;
+                if (ceLightboxZoom > 1) {
+                  setCeLightboxPan({
+                    x: st.startPanX + dx,
+                    y: st.startPanY + dy,
+                  });
+                }
+              }}
+              onPointerUp={(e) => {
+                const st = cePanRef.current;
+                if (!st || st.pointerId !== e.pointerId) return;
+                cePanRef.current = null;
+                setCePanning(false);
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                if (st.clickedBackdrop && !st.moved) {
+                  setCeLightboxOpen(false);
+                }
+              }}
+              onPointerCancel={() => {
+                cePanRef.current = null;
+                setCePanning(false);
+              }}
+            >
+              <img
+                src={detailGraphUrl}
+                alt={detailCe.name}
+                draggable={false}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (ceLightboxZoom > 1) {
+                    setCeLightboxZoom(1);
+                    setCeLightboxPan({ x: 0, y: 0 });
+                  } else {
+                    setCeLightboxZoom(2);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  openContextMenu(
+                    e,
+                    [
+                      {
+                        id: "toggle-ce-zoom",
+                        label:
+                          ceLightboxZoom > 1 ? "重置为 100%" : "放大至 200%",
+                        icon:
+                          ceLightboxZoom > 1 ? (
+                            <ZoomOut className="w-3.5 h-3.5" />
+                          ) : (
+                            <ZoomIn className="w-3.5 h-3.5" />
+                          ),
+                        tone: "gold",
+                        onSelect: () => {
+                          if (ceLightboxZoom > 1) {
+                            setCeLightboxZoom(1);
+                            setCeLightboxPan({ x: 0, y: 0 });
+                          } else {
+                            setCeLightboxZoom(2);
+                          }
+                        },
+                      },
+                      {
+                        id: "copy-ce-lb",
+                        label: "复制卡面图片",
+                        icon: <Copy className="w-3.5 h-3.5" />,
+                        dividerBefore: true,
+                        onSelect: async () => {
+                          try {
+                            await copyImageUrlToClipboard(detailGraphUrl);
+                            showMenuToast("已复制礼装卡面到剪贴板");
+                          } catch (err) {
+                            showMenuToast(`复制图片失败：${String(err)}`);
+                          }
+                        },
+                      },
+                      {
+                        id: "save-ce-lb",
+                        label: "保存卡面到本地...",
+                        icon: <Download className="w-3.5 h-3.5" />,
+                        tone: "cyan",
+                        onSelect: async () => {
+                          try {
+                            const saved = await saveImageUrlToDisk(
+                              detailGraphUrl,
+                              detailCe.name
+                            );
+                            if (saved)
+                              showMenuToast(`已保存卡面：${detailCe.name}.png`);
+                          } catch (err) {
+                            showMenuToast(`保存图片失败：${String(err)}`);
+                          }
+                        },
+                      },
+                    ],
+                    detailCe.name
+                  );
+                }}
+                className="max-w-[min(88vw,560px)] max-h-[calc(100vh-100px)] object-contain rounded-xl shadow-2xl cursor-default"
+                style={{
+                  transform: `translate3d(${ceLightboxPan.x}px, ${ceLightboxPan.y}px, 0) scale(${ceLightboxZoom})`,
+                  transition: cePanning
+                    ? "none"
+                    : "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
+              />
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* Right-click context menu */}
       {ctxMenu && (
@@ -2575,6 +3057,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
           </button>
         </div>
       )}
+      <FloatingBackToTop scrollContainerRef={scrollRef} />
     </div>
   );
 };

@@ -1,23 +1,34 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Coins,
+  Copy,
   Crosshair,
   Crown,
+  Download,
   Gift,
+  Maximize2,
   Plus,
+  RotateCcw,
   Shield,
   Sparkles,
   Swords,
+  X,
   Zap,
-  Archive,
+  ZoomIn,
+  ZoomOut,
   ExternalLink,
+  Languages,
   Layers,
   RefreshCw,
 } from "lucide-react";
+import { hasJapaneseKana, translateFgoJpEffect } from "../utils/fgoJpTranslate";
 import {
   CharaGraphEntry,
   EnrichedServant,
@@ -41,6 +52,12 @@ import {
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
 import { npCardStyle } from "./ServantCard";
+import {
+  copyImageUrlToClipboard,
+  isGlobalContextMenuOpen,
+  saveImageUrlToDisk,
+  useContextMenu,
+} from "./GlobalContextMenu";
 
 // Module-level cache keyed by revision:svtId so master refresh invalidates stale entries automatically
 const servantDetailCache = new Map<string, ServantDetail>();
@@ -156,6 +173,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   leftAction,
 }) => {
   const { master } = servant;
+  const { openContextMenu, showMenuToast } = useContextMenu();
   const isJpOnlyServant = master.serverStatus === "jp_only";
   const cacheKey = `${masterRevision}:${master.id}`;
   const [detail, setDetail] = useState<ServantDetail | null>(
@@ -163,13 +181,45 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   );
   const [loading, setLoading] = useState(!servantDetailCache.has(cacheKey));
   const [selectedGraphIdx, setSelectedGraphIdx] = useState(0);
+  const [trackIdx, setTrackIdx] = useState(0);
+  const [skipTrackTransition, setSkipTrackTransition] = useState(true);
+  const trackSnapTimerRef = useRef<number | null>(null);
   const [selectedFormIdx, setSelectedFormIdx] = useState(0);
   const [selectedNpIdx, setSelectedNpIdx] = useState(0);
   const [skillVersionIdx, setSkillVersionIdx] = useState<Record<number, number>>({});
   const [showBondTable, setShowBondTable] = useState(false);
-  const [imgLoaded, setImgLoaded] = useState(false);
-  const [imgFailed, setImgFailed] = useState(false);
+  const [loadedGraphUrls, setLoadedGraphUrls] = useState<Record<string, boolean>>({});
+  const [failedGraphUrls, setFailedGraphUrls] = useState<Record<string, boolean>>({});
   const [imgRetryKey, setImgRetryKey] = useState(0);
+  const [graphDragOffsetX, setGraphDragOffsetX] = useState(0);
+  const [graphIsDragging, setGraphIsDragging] = useState(false);
+  const graphDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    width: number;
+    lockedAxis: "x" | "y" | null;
+    moved: boolean;
+  } | null>(null);
+
+  // Native Fullscreen Portrait Lightbox state
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [showRawJp, setShowRawJp] = useState(false);
+  const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [lightboxPan, setLightboxPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [lightboxDragX, setLightboxDragX] = useState(0);
+  const [lightboxIsDragging, setLightboxIsDragging] = useState(false);
+  const lightboxDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    mode: "swipe" | "pan";
+    lockedAxis: "x" | "y" | null;
+    moved: boolean;
+    clickedBackdrop: boolean;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -179,19 +229,32 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     setSelectedFormIdx(0);
     setSelectedNpIdx(0);
     setSkillVersionIdx({});
-    setImgLoaded(false);
-    setImgFailed(false);
+    setLoadedGraphUrls({});
+    setFailedGraphUrls({});
+    setLightboxOpen(false);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+    if (trackSnapTimerRef.current !== null) {
+      window.clearTimeout(trackSnapTimerRef.current);
+      trackSnapTimerRef.current = null;
+    }
     if (cached) {
       const visible =
         serverMode === "cn" && !isJpOnlyServant
           ? cached.charaGraphs.filter((g) => g.availability !== "jp_only")
           : cached.charaGraphs;
       const pool = visible.length > 0 ? visible : cached.charaGraphs;
-      setSelectedGraphIdx(pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant));
+      const defIdx = pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant);
+      setSkipTrackTransition(true);
+      setSelectedGraphIdx(defIdx);
+      setTrackIdx(pool.length > 1 ? defIdx + 1 : 0);
+      requestAnimationFrame(() => setSkipTrackTransition(false));
       setLoading(false);
       return;
     }
+    setSkipTrackTransition(true);
     setSelectedGraphIdx(0);
+    setTrackIdx(0);
     setLoading(true);
     fetchServantDetailCached(master.id, masterRevision)
       .then((res) => {
@@ -202,7 +265,11 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               ? res.charaGraphs.filter((g) => g.availability !== "jp_only")
               : res.charaGraphs;
           const pool = visible.length > 0 ? visible : res.charaGraphs;
-          setSelectedGraphIdx(pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant));
+          const defIdx = pickDefaultGraphIndex(pool, serverMode, isJpOnlyServant);
+          setSkipTrackTransition(true);
+          setSelectedGraphIdx(defIdx);
+          setTrackIdx(pool.length > 1 ? defIdx + 1 : 0);
+          requestAnimationFrame(() => setSkipTrackTransition(false));
         }
       })
       .catch((e) => console.error("load servant detail err:", e))
@@ -211,6 +278,10 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
       });
     return () => {
       active = false;
+      if (trackSnapTimerRef.current !== null) {
+        window.clearTimeout(trackSnapTimerRef.current);
+        trackSnapTimerRef.current = null;
+      }
     };
   }, [master.id, masterRevision]);
 
@@ -266,12 +337,24 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   }, [detail, serverMode, isJpOnlyServant]);
 
   useEffect(() => {
-    if (visibleCharaGraphs.length === 0) return;
-    setSelectedGraphIdx((prev) =>
-      prev < visibleCharaGraphs.length
-        ? prev
-        : pickDefaultGraphIndex(visibleCharaGraphs, serverMode, isJpOnlyServant)
-    );
+    const len = visibleCharaGraphs.length;
+    if (len === 0) return;
+    if (trackSnapTimerRef.current !== null) {
+      window.clearTimeout(trackSnapTimerRef.current);
+      trackSnapTimerRef.current = null;
+    }
+    setSelectedGraphIdx((prev) => {
+      const next =
+        prev < len
+          ? prev
+          : pickDefaultGraphIndex(visibleCharaGraphs, serverMode, isJpOnlyServant);
+      setSkipTrackTransition(true);
+      setTrackIdx(len > 1 ? next + 1 : 0);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => setSkipTrackTransition(false));
+      });
+      return next;
+    });
   }, [visibleCharaGraphs, serverMode, isJpOnlyServant]);
 
   const isUncompletedCnUpgrade = (item: {
@@ -389,18 +472,428 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   const hasAppendDataSynced = playerAppendLvs.length > 0;
   const hasAnyAppendLv = playerAppendLvs.some((lv) => lv > 0);
 
-  const currentGraph =
+  const safeGraphIdx =
     visibleCharaGraphs.length > 0
-      ? visibleCharaGraphs[selectedGraphIdx] ?? visibleCharaGraphs[0]
-      : null;
-  const resolvedGraphUrl = currentGraph
-    ? resolveFgoImageUrl(currentGraph.url)
-    : "";
+      ? Math.min(selectedGraphIdx, visibleCharaGraphs.length - 1)
+      : 0;
+  const currentGraph =
+    visibleCharaGraphs.length > 0 ? visibleCharaGraphs[safeGraphIdx] : null;
+
+  const canSwitchGraph = visibleCharaGraphs.length > 1;
+
+  // Clone-bookend infinite track: [clone(last), ...realSlides, clone(first)]
+  const loopSlides = useMemo(() => {
+    const len = visibleCharaGraphs.length;
+    if (len <= 1) {
+      return visibleCharaGraphs.map((g, realIdx) => ({
+        key: `real-${g.stage}`,
+        graph: g,
+        realIdx,
+      }));
+    }
+    return [
+      {
+        key: `clone-prev-${visibleCharaGraphs[len - 1].stage}`,
+        graph: visibleCharaGraphs[len - 1],
+        realIdx: len - 1,
+      },
+      ...visibleCharaGraphs.map((g, realIdx) => ({
+        key: `real-${g.stage}`,
+        graph: g,
+        realIdx,
+      })),
+      {
+        key: `clone-next-${visibleCharaGraphs[0].stage}`,
+        graph: visibleCharaGraphs[0],
+        realIdx: 0,
+      },
+    ];
+  }, [visibleCharaGraphs]);
+
+  // Keep trackIdx valid if visibleCharaGraphs length changes (e.g. switching CN <-> JP mode)
+  useEffect(() => {
+    const len = visibleCharaGraphs.length;
+    const clampedReal = len > 0 ? Math.min(selectedGraphIdx, len - 1) : 0;
+    const expectedTrack = len > 1 ? clampedReal + 1 : 0;
+    setSkipTrackTransition(true);
+    setTrackIdx(expectedTrack);
+    const raf = requestAnimationFrame(() => setSkipTrackTransition(false));
+    return () => cancelAnimationFrame(raf);
+  }, [visibleCharaGraphs.length]);
 
   useEffect(() => {
-    setImgLoaded(false);
-    setImgFailed(false);
-  }, [resolvedGraphUrl, imgRetryKey]);
+    return () => {
+      if (trackSnapTimerRef.current !== null) {
+        window.clearTimeout(trackSnapTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearPendingSnap = () => {
+    if (trackSnapTimerRef.current !== null) {
+      window.clearTimeout(trackSnapTimerRef.current);
+      trackSnapTimerRef.current = null;
+    }
+  };
+
+  const snapIfOnClone = (currentTrack: number) => {
+    const len = visibleCharaGraphs.length;
+    if (len <= 1) return;
+    if (currentTrack === 0) {
+      clearPendingSnap();
+      setSkipTrackTransition(true);
+      setTrackIdx(len);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => setSkipTrackTransition(false));
+      });
+    } else if (currentTrack === len + 1) {
+      clearPendingSnap();
+      setSkipTrackTransition(true);
+      setTrackIdx(1);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => setSkipTrackTransition(false));
+      });
+    }
+  };
+
+  const jumpToGraph = (realIdx: number) => {
+    const len = visibleCharaGraphs.length;
+    if (len === 0) return;
+    const clamped = ((realIdx % len) + len) % len;
+    clearPendingSnap();
+    setSkipTrackTransition(false);
+    setSelectedGraphIdx(clamped);
+    setTrackIdx(len > 1 ? clamped + 1 : 0);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+  };
+
+  const stepGraph = (delta: number) => {
+    const len = visibleCharaGraphs.length;
+    if (len <= 1) return;
+    clearPendingSnap();
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+
+    const nextReal = ((safeGraphIdx + delta) % len + len) % len;
+    setSelectedGraphIdx(nextReal);
+
+    // Handle rapid click while sitting on a clone bookend before transitionEnd snapped
+    if (trackIdx === len + 1 && delta > 0) {
+      setSkipTrackTransition(true);
+      setTrackIdx(1);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setSkipTrackTransition(false);
+          setTrackIdx(2);
+        });
+      });
+      return;
+    }
+    if (trackIdx === 0 && delta < 0) {
+      setSkipTrackTransition(true);
+      setTrackIdx(len);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setSkipTrackTransition(false);
+          setTrackIdx(len - 1);
+        });
+      });
+      return;
+    }
+
+    const baseTrack =
+      trackIdx === 0 ? len : trackIdx === len + 1 ? 1 : trackIdx;
+    const targetTrack = Math.max(0, Math.min(len + 1, baseTrack + delta));
+    setSkipTrackTransition(false);
+    setTrackIdx(targetTrack);
+
+    if (targetTrack === 0 || targetTrack === len + 1) {
+      trackSnapTimerRef.current = window.setTimeout(() => {
+        trackSnapTimerRef.current = null;
+        snapIfOnClone(targetTrack);
+      }, 310);
+    }
+  };
+
+  const openLightbox = () => {
+    if (!currentGraph) return;
+    snapIfOnClone(trackIdx);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+    setLightboxDragX(0);
+    setLightboxOpen(true);
+  };
+
+  // Keyboard navigation (←/→ for portrait switch, Esc/+/- for lightbox)
+  useEffect(() => {
+    if (!canSwitchGraph && !lightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (lightboxOpen && e.key === "Escape") {
+        // Let open global context menu consume Escape first so menu never becomes orphaned
+        if (isGlobalContextMenuOpen()) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setLightboxOpen(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (canSwitchGraph && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        stepGraph(e.key === "ArrowRight" ? 1 : -1);
+      } else if (lightboxOpen && (e.key === "+" || e.key === "=")) {
+        e.preventDefault();
+        setLightboxZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)));
+      } else if (lightboxOpen && e.key === "-") {
+        e.preventDefault();
+        setLightboxZoom((z) => {
+          const next = Math.max(1, +(z - 0.25).toFixed(2));
+          if (next === 1) setLightboxPan({ x: 0, y: 0 });
+          return next;
+        });
+      } else if (lightboxOpen && e.key === "0") {
+        e.preventDefault();
+        setLightboxZoom(1);
+        setLightboxPan({ x: 0, y: 0 });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [canSwitchGraph, visibleCharaGraphs.length, lightboxOpen, safeGraphIdx, trackIdx]);
+
+  // Close lightbox on Android back gesture before closing detail panel
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onBack = (e: Event) => {
+      e.preventDefault();
+      setLightboxOpen(false);
+    };
+    window.addEventListener("fgo-android-back", onBack);
+    return () => window.removeEventListener("fgo-android-back", onBack);
+  }, [lightboxOpen]);
+
+  // Inline portrait carousel pointer handlers (drag to slide seamlessly in infinite loop, click to open lightbox)
+  const handleGraphPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    snapIfOnClone(trackIdx);
+    graphDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      width: e.currentTarget.clientWidth || 220,
+      lockedAxis: null,
+      moved: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handleGraphPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = graphDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    if (Math.hypot(dx, dy) > 6) st.moved = true;
+    if (!canSwitchGraph) return;
+    if (!st.lockedAxis) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      st.lockedAxis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+      if (st.lockedAxis === "x") setGraphIsDragging(true);
+    }
+    if (st.lockedAxis === "x") {
+      // Infinite loop: 1:1 follow in BOTH directions even on first/last slide!
+      const clamped = Math.max(-st.width * 0.95, Math.min(st.width * 0.95, dx));
+      setGraphDragOffsetX(clamped);
+    }
+  };
+
+  const finishGraphDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    commit: boolean
+  ) => {
+    const st = graphDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startX;
+    const wasHorizontal = st.lockedAxis === "x";
+    const wasMoved = st.moved;
+    const threshold = Math.min(48, st.width * 0.22);
+    graphDragRef.current = null;
+    setGraphIsDragging(false);
+    setGraphDragOffsetX(0);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    if (!commit) return;
+    if (canSwitchGraph && wasHorizontal && Math.abs(dx) >= threshold) {
+      stepGraph(dx < 0 ? 1 : -1);
+    } else if (!wasMoved) {
+      openLightbox();
+    }
+  };
+
+  const openPortraitContextMenu = (
+    e: React.MouseEvent,
+    inLightbox: boolean
+  ) => {
+    if (!currentGraph) return;
+    const imgUrl = resolveFgoImageUrl(currentGraph.url);
+    const baseName = `${master.name}_${currentGraph.label}`;
+    openContextMenu(
+      e,
+      [
+        inLightbox
+          ? {
+              id: "toggle-zoom",
+              label: lightboxZoom > 1 ? "重置为 100%" : "放大至 200%",
+              icon:
+                lightboxZoom > 1 ? (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                ) : (
+                  <ZoomIn className="w-3.5 h-3.5" />
+                ),
+              tone: "gold",
+              onSelect: () => {
+                if (lightboxZoom > 1) {
+                  setLightboxZoom(1);
+                  setLightboxPan({ x: 0, y: 0 });
+                } else {
+                  setLightboxZoom(2);
+                }
+              },
+            }
+          : {
+              id: "open-lightbox",
+              label: "放大查看高清原图",
+              icon: <Maximize2 className="w-3.5 h-3.5" />,
+              tone: "gold",
+              onSelect: openLightbox,
+            },
+        {
+          id: "copy-image",
+          label: "复制立绘图片",
+          icon: <Copy className="w-3.5 h-3.5" />,
+          dividerBefore: true,
+          onSelect: async () => {
+            try {
+              await copyImageUrlToClipboard(imgUrl);
+              showMenuToast("已复制高清立绘到剪贴板");
+            } catch (err) {
+              showMenuToast(`复制图片失败：${String(err)}`);
+            }
+          },
+        },
+        {
+          id: "save-image",
+          label: "保存立绘到本地...",
+          icon: <Download className="w-3.5 h-3.5" />,
+          tone: "cyan",
+          onSelect: async () => {
+            try {
+              const saved = await saveImageUrlToDisk(imgUrl, baseName);
+              if (saved) showMenuToast(`已保存立绘：${baseName}.png`);
+            } catch (err) {
+              showMenuToast(`保存图片失败：${String(err)}`);
+            }
+          },
+        },
+      ],
+      `${master.name} · ${currentGraph.label}`
+    );
+  };
+
+  // Lightbox pointer handlers (at 1x zoom: infinite drag/swipe to switch portrait, click empty margin to close; at >1x zoom: drag to pan)
+  const handleLightboxPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    if (lightboxZoom <= 1) snapIfOnClone(trackIdx);
+    const clickedBackdrop = (e.target as HTMLElement).tagName !== "IMG";
+    lightboxDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanX: lightboxPan.x,
+      startPanY: lightboxPan.y,
+      mode: lightboxZoom > 1 ? "pan" : "swipe",
+      lockedAxis: null,
+      moved: false,
+      clickedBackdrop,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handleLightboxPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = lightboxDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    if (Math.hypot(dx, dy) > 6) st.moved = true;
+    if (st.mode === "pan") {
+      setLightboxIsDragging(true);
+      setLightboxPan({ x: st.startPanX + dx, y: st.startPanY + dy });
+      return;
+    }
+    if (!canSwitchGraph) return;
+    if (!st.lockedAxis) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      st.lockedAxis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+      if (st.lockedAxis === "x") setLightboxIsDragging(true);
+    }
+    if (st.lockedAxis === "x") {
+      setLightboxDragX(dx);
+    }
+  };
+
+  const finishLightboxDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    commit: boolean
+  ) => {
+    const st = lightboxDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startX;
+    const wasSwipe = st.mode === "swipe" && st.lockedAxis === "x";
+    const wasMoved = st.moved;
+    const clickedBackdrop = st.clickedBackdrop;
+    lightboxDragRef.current = null;
+    setLightboxIsDragging(false);
+    setLightboxDragX(0);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    if (!commit) return;
+    if (canSwitchGraph && wasSwipe && Math.abs(dx) >= 56) {
+      stepGraph(dx < 0 ? 1 : -1);
+    } else if (!wasMoved && clickedBackdrop) {
+      // Clicking the dark empty margin around the vertical portrait exits cleanly
+      setLightboxOpen(false);
+    }
+  };
+
+  const handleLightboxWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    setLightboxZoom((z) => {
+      const next = Math.max(1, Math.min(3, +(z + delta).toFixed(2)));
+      if (next === 1) setLightboxPan({ x: 0, y: 0 });
+      return next;
+    });
+  };
 
   const visibleTraits = useMemo(() => {
     return master.traits.filter(
@@ -419,6 +912,20 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     GENDER_CN_MAP[detail?.gender || master.gender || ""] ||
     master.gender ||
     "-";
+
+  const hasJpEffectText = useMemo(() => {
+    if (hasJapaneseKana(master.bondEquipDetail)) return true;
+    if (!detail) return false;
+    return (
+      detail.skills.some((s) => hasJapaneseKana(s.detail)) ||
+      detail.noblePhantasms.some((n) => hasJapaneseKana(n.detail)) ||
+      detail.classPassives.some((p) => hasJapaneseKana(p.detail)) ||
+      detail.appendPassives.some((p) => hasJapaneseKana(p.detail))
+    );
+  }, [detail, master.bondEquipDetail]);
+
+  const formatEffectText = (raw: string) =>
+    showRawJp ? raw : translateFgoJpEffect(raw);
 
   return (
     <div className="flex flex-col h-full overflow-clip">
@@ -533,11 +1040,39 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {hasJpEffectText && (
+            <button
+              type="button"
+              onClick={() => setShowRawJp((v) => !v)}
+              title={
+                showRawJp
+                  ? "当前显示日服原文，点击切换为离线中文译文"
+                  : "日服技能/宝具/礼装效果已自动离线中文化，点击可核对日文原文"
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors"
+              style={
+                showRawJp
+                  ? {
+                      background: "var(--status-np-bg)",
+                      borderColor: "var(--status-np)",
+                      color: "var(--status-np)",
+                    }
+                  : {
+                      background: "var(--bg-control)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }
+              }
+            >
+              <Languages className="w-3.5 h-3.5" />
+              {showRawJp ? "日文原文" : "中文译文"}
+            </button>
+          )}
           {onOpenInCodex && mode === "overlay" && (
             <button
               type="button"
               onClick={() => onOpenInCodex(master.id)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer"
+              className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer"
               style={{
                 background: "var(--bg-control)",
                 borderColor: "var(--border-subtle)",
@@ -636,17 +1171,32 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
 
         {/* Hero Grid: Saint Graph + Basic Info & Personal Status */}
         <div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-4">
-          {/* Left: Saint Graph Portrait Switcher (Zero thumbnail-stretch flash!) */}
+          {/* Left: Saint Graph Portrait Carousel (Clean unobstructed art + smooth slide + click to zoom) */}
           <div className="space-y-2">
             <div
-              className="relative w-full aspect-[512/724] max-h-[330px] rounded-xl overflow-hidden border flex items-center justify-center"
+              onPointerDown={handleGraphPointerDown}
+              onPointerMove={handleGraphPointerMove}
+              onPointerUp={(e) => finishGraphDrag(e, true)}
+              onPointerCancel={(e) => finishGraphDrag(e, false)}
+              onContextMenu={(e) => openPortraitContextMenu(e, false)}
+              title={
+                canSwitchGraph
+                  ? "点击放大看高清原图 · 左右拖动/滑动或按 ←/→ 平滑切换立绘"
+                  : "点击放大看高清原图"
+              }
+              className={`relative w-[62%] max-w-[235px] mx-auto md:w-full md:max-w-none aspect-[512/724] md:max-h-[330px] rounded-xl overflow-hidden border select-none touch-pan-y ${
+                graphIsDragging
+                  ? "cursor-grabbing"
+                  : canSwitchGraph
+                  ? "cursor-zoom-in"
+                  : "cursor-zoom-in"
+              }`}
               style={{
                 borderColor: "var(--border-strong)",
                 background: "var(--bg-control)",
               }}
             >
-              {/* Smooth Skeleton Placeholder while image loads */}
-              {(!imgLoaded || !resolvedGraphUrl) && !imgFailed && (
+              {visibleCharaGraphs.length === 0 ? (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 animate-pulse">
                   <Sparkles
                     className="w-6 h-6 opacity-45"
@@ -659,49 +1209,110 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     正在读取无和谐立绘...
                   </span>
                 </div>
-              )}
-
-              {imgFailed && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-center">
-                  <span
-                    className="text-xs"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    立绘加载失败
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setImgRetryKey((k) => k + 1)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
-                    style={{
-                      background: "var(--bg-card)",
-                      borderColor: "var(--border-strong)",
-                      color: "var(--accent-gold)",
-                    }}
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    重试加载
-                  </button>
+              ) : (
+                <div
+                  onTransitionEnd={() => {
+                    if (!lightboxOpen) snapIfOnClone(trackIdx);
+                  }}
+                  className="flex w-full h-full will-change-transform"
+                  style={{
+                    transform: `translate3d(calc(${-trackIdx * 100}% + ${graphDragOffsetX}px), 0, 0)`,
+                    transition:
+                      graphIsDragging || skipTrackTransition
+                        ? "none"
+                        : "transform 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  }}
+                >
+                  {loopSlides.map((slide, idx) => {
+                    const g = slide.graph;
+                    const url = resolveFgoImageUrl(g.url);
+                    const urlKey = `${url}#${imgRetryKey}`;
+                    const isLoaded = Boolean(loadedGraphUrls[urlKey]);
+                    const isFailed = Boolean(failedGraphUrls[urlKey]);
+                    // Render current + adjacent slides (including clone bookends) eagerly
+                    const shouldMountImg =
+                      Math.abs(idx - trackIdx) <= 1 || isLoaded;
+                    return (
+                      <div
+                        key={slide.key}
+                        className="relative w-full h-full shrink-0 flex items-center justify-center"
+                      >
+                        {!isLoaded && !isFailed && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 animate-pulse">
+                            <Sparkles
+                              className="w-6 h-6 opacity-45"
+                              style={{ color: "var(--accent-gold)" }}
+                            />
+                            <span
+                              className="text-xs"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              正在读取无和谐立绘...
+                            </span>
+                          </div>
+                        )}
+                        {isFailed && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-center">
+                            <span
+                              className="text-xs"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              立绘加载失败
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFailedGraphUrls((prev) => {
+                                  const next = { ...prev };
+                                  delete next[urlKey];
+                                  return next;
+                                });
+                                setImgRetryKey((k) => k + 1);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
+                              style={{
+                                background: "var(--bg-card)",
+                                borderColor: "var(--border-strong)",
+                                color: "var(--accent-gold)",
+                              }}
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              重试加载
+                            </button>
+                          </div>
+                        )}
+                        {shouldMountImg && url && !isFailed && (
+                          <img
+                            key={urlKey}
+                            src={url}
+                            alt={`${master.name} ${g.label}`}
+                            draggable={false}
+                            onLoad={() =>
+                              setLoadedGraphUrls((prev) =>
+                                prev[urlKey] ? prev : { ...prev, [urlKey]: true }
+                              )
+                            }
+                            onError={() =>
+                              setFailedGraphUrls((prev) =>
+                                prev[urlKey] ? prev : { ...prev, [urlKey]: true }
+                              )
+                            }
+                            className="w-full h-full object-cover transition-opacity duration-200"
+                            style={{ opacity: isLoaded ? 1 : 0 }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-
-              {resolvedGraphUrl && !imgFailed && (
-                <img
-                  key={`${resolvedGraphUrl}#${imgRetryKey}`}
-                  src={resolvedGraphUrl}
-                  alt={`${master.name} ${currentGraph?.label ?? ""}`}
-                  onLoad={() => setImgLoaded(true)}
-                  onError={() => setImgFailed(true)}
-                  className="w-full h-full object-cover transition-opacity duration-200"
-                  style={{ opacity: imgLoaded ? 1 : 0 }}
-                />
-              )}
-              <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/75 text-xs font-bold text-[#f5d07a]">
+              <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/75 text-xs font-bold text-[#f5d07a] pointer-events-none">
                 ★{master.rarity} · C{master.cost}
               </div>
               {playerNpLv > 0 && (
                 <div
-                  className="absolute top-2 right-2 px-2 py-0.5 rounded text-xs font-bold border"
+                  className="absolute top-2 right-2 px-2 py-0.5 rounded text-xs font-bold border pointer-events-none"
                   style={{
                     background:
                       playerNpLv >= 5
@@ -715,6 +1326,64 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Clean Below-Portrait Control Bar (Unobstructed arrows + counter + native zoom button) */}
+            {visibleCharaGraphs.length > 0 && (
+              <div className="flex items-center justify-between gap-1.5">
+                {canSwitchGraph ? (
+                  <div className="inline-flex items-center gap-1 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => stepGraph(-1)}
+                      title="上一张立绘（支持左右拖动或 ← 键）"
+                      className="p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                      style={{
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span
+                      className="text-[11px] font-medium tabular-nums px-1 truncate"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {safeGraphIdx + 1} / {visibleCharaGraphs.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stepGraph(1)}
+                      title="下一张立绘（支持左右拖动或 → 键）"
+                      className="p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                      style={{
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="button"
+                  onClick={openLightbox}
+                  title="放大查看高清原图（支持滚轮缩放与左右拖动切图）"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors shrink-0"
+                  style={{
+                    background: "var(--bg-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  放大看图
+                </button>
+              </div>
+            )}
             {currentGraph?.availability === "cn_upcoming" && (
               <div
                 className="rounded-lg border px-2 py-1 text-[0.6875rem] leading-snug"
@@ -764,7 +1433,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     <button
                       key={g.stage}
                       type="button"
-                      onClick={() => setSelectedGraphIdx(i)}
+                      onClick={() => jumpToGraph(i)}
                       title={graphTitle}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border cursor-pointer transition-colors"
                       style={
@@ -980,23 +1649,49 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         硬币 {servant.coinCount}
                       </span>
                     )}
-                    {(servant.ownedCopies?.length ?? 0) > 1 && (
-                      <span className="inline-flex items-center gap-1">
-                        <Archive className="w-3.5 h-3.5" />
-                        共 {servant.ownedCopies!.length} 张副本
-                      </span>
-                    )}
-                    {(servant.presentBoxCount ?? 0) > 0 && (
-                      <span
-                        className="inline-flex items-center gap-1"
-                        style={{ color: "var(--status-bond)" }}
-                      >
-                        <Gift className="w-3.5 h-3.5" />
-                        礼物箱 ×{servant.presentBoxCount}
-                      </span>
-                    )}
                   </div>
                 </div>
+
+                {/* Holding Breakdown (mirrors CE Codex: Warehouse / Second Archive / Present Box / Total) */}
+                {(() => {
+                  const copies = servant.ownedCopies ?? [];
+                  const whCount = copies.filter((c) => !c.inStorage).length;
+                  const stCount = copies.filter((c) => c.inStorage).length;
+                  const pbCount = servant.presentBoxCount ?? 0;
+                  const totalCount = whCount + stCount + pbCount;
+                  if (totalCount === 0) return null;
+                  return (
+                    <div
+                      className="rounded-lg px-2.5 py-1.5 border flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums"
+                      style={{
+                        background: "var(--bg-card)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <span style={{ color: "var(--text-primary)" }}>
+                        普通仓库 <strong>{whCount}</strong>
+                      </span>
+                      <span style={{ color: "var(--accent-cyan)" }}>
+                        灵基保管室 <strong>{stCount}</strong>
+                      </span>
+                      {pbCount > 0 && (
+                        <span
+                          className="inline-flex items-center gap-1"
+                          style={{ color: "var(--accent-gold)" }}
+                        >
+                          <Gift className="w-3 h-3" />
+                          礼物箱 <strong>{pbCount}</strong>
+                        </span>
+                      )}
+                      <span
+                        className="ml-auto font-semibold"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        合计 {totalCount} 张
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {/* Bond Progress */}
                 <div className="space-y-1">
@@ -1531,7 +2226,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                       color: "var(--text-primary)",
                     }}
                   >
-                    {activeNp.detail}
+                    {formatEffectText(activeNp.detail)}
                   </p>
 
                   {/* NP Lv1~Lv5 Damage Multiplier Table */}
@@ -1913,7 +2608,9 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         className="text-[0.6875rem]"
                         style={{ color: "var(--text-muted)" }}
                       >
-                        注：下方结构化倍率数值表已自动中文化，技能描述保留日服原文。
+                        {showRawJp
+                          ? "当前显示日服原文，可点击右上角切回自动中文译文。"
+                          : "注：日服技能描述与倍率表均已自动离线中文化，可在右上角切换「日文原文」核对。"}
                       </div>
                     )}
 
@@ -1921,7 +2618,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                       className="text-[0.8125rem] leading-relaxed whitespace-pre-line"
                       style={{ color: "var(--text-primary)" }}
                     >
-                      {sk.detail}
+                      {formatEffectText(sk.detail)}
                     </p>
 
                     {sk.scalings.length > 0 && (
@@ -2049,7 +2746,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                             className="text-xs leading-snug mt-0.5"
                             style={{ color: "var(--text-secondary)" }}
                           >
-                            {p.detail}
+                            {formatEffectText(p.detail)}
                           </div>
                         </div>
                       </div>
@@ -2139,9 +2836,11 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               className="text-xs leading-snug mt-0.5"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              {ap.detail.replace(
-                                /\{\{[^}]+\}\}%?/g,
-                                i === 3 ? "20%～30%（Lv.1～10）" : "（随等级提升）"
+                              {formatEffectText(
+                                ap.detail.replace(
+                                  /\{\{[^}]+\}\}%?/g,
+                                  i === 3 ? "20%～30%（Lv.1～10）" : "（随等级提升）"
+                                )
                               )}
                             </div>
                           </div>
@@ -2302,7 +3001,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   className="text-xs leading-relaxed"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  {master.bondEquipDetail}
+                  {formatEffectText(master.bondEquipDetail)}
                 </p>
               </div>
             </div>
@@ -2373,6 +3072,234 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
           </section>
         )}
       </div>
+
+      {/* Native Fullscreen Portrait Lightbox (Portal to document.body + Click empty margin to exit + Infinite slide) */}
+      {lightboxOpen &&
+        visibleCharaGraphs.length > 0 &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${master.name} 高清立绘`}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed inset-0 z-[90] bg-black/82 backdrop-blur-md flex flex-col anim-backdrop select-none"
+          >
+            {/* Top Bar: Title + Centered Shortcut Hint + Zoom Controls + Close */}
+            <div className="shrink-0 px-4 py-2 flex items-center justify-between gap-3 border-b border-white/10 bg-black/40">
+              <div className="flex items-center gap-2 min-w-0 text-white">
+                <span className="font-bold text-sm truncate">{master.name}</span>
+                {currentGraph && (
+                  <span className="px-2 py-0.5 rounded-md text-xs font-medium bg-white/12 text-amber-300 shrink-0">
+                    {currentGraph.label}
+                  </span>
+                )}
+                {canSwitchGraph && (
+                  <span className="text-xs text-white/60 tabular-nums shrink-0">
+                    {safeGraphIdx + 1} / {visibleCharaGraphs.length}
+                  </span>
+                )}
+              </div>
+
+              <span className="hidden lg:inline text-[11px] text-white/45 truncate">
+                左右拖动 / ←→ 切图 · 滚轮或双击缩放 · 点击四周空白或 Esc 退出
+              </span>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxZoom((z) => {
+                      const next = Math.max(1, +(z - 0.25).toFixed(2));
+                      if (next === 1) setLightboxPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                  disabled={lightboxZoom <= 1}
+                  title="缩小 (-)"
+                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <span className="text-xs text-white/85 font-mono tabular-nums w-11 text-center">
+                  {Math.round(lightboxZoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))
+                  }
+                  disabled={lightboxZoom >= 3}
+                  title="放大 (+)"
+                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                {lightboxZoom > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLightboxZoom(1);
+                      setLightboxPan({ x: 0, y: 0 });
+                    }}
+                    title="重置缩放 (0)"
+                    className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLightboxOpen(false)}
+                  title="关闭 (Esc)"
+                  className="ml-1 p-1.5 rounded-lg bg-white/10 hover:bg-rose-500/80 text-white cursor-pointer transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Center Viewport: Click dark empty margins around vertical portrait to exit; drag anywhere to swipe */}
+            <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden">
+              {canSwitchGraph && (
+                <button
+                  type="button"
+                  aria-label="上一张立绘"
+                  title="上一张立绘 (←)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    stepGraph(-1);
+                  }}
+                  className="hidden sm:flex absolute left-4 md:left-[max(1.5rem,calc(50%-25rem))] z-10 w-10 h-10 rounded-full bg-white/12 hover:bg-white/25 text-white items-center justify-center backdrop-blur-sm transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-6 h-6" />
+                </button>
+              )}
+
+              <div
+                onWheel={handleLightboxWheel}
+                onDoubleClick={(e) => {
+                  if ((e.target as HTMLElement).tagName !== "IMG") return;
+                  if (lightboxZoom > 1) {
+                    setLightboxZoom(1);
+                    setLightboxPan({ x: 0, y: 0 });
+                  } else {
+                    setLightboxZoom(2);
+                  }
+                }}
+                onPointerDown={handleLightboxPointerDown}
+                onPointerMove={handleLightboxPointerMove}
+                onPointerUp={(e) => finishLightboxDrag(e, true)}
+                onPointerCancel={(e) => finishLightboxDrag(e, false)}
+                className={`w-full h-full overflow-hidden touch-none ${
+                  lightboxZoom > 1
+                    ? lightboxIsDragging
+                      ? "cursor-grabbing"
+                      : "cursor-grab"
+                    : lightboxIsDragging
+                    ? "cursor-grabbing"
+                    : "cursor-default"
+                }`}
+              >
+                <div
+                  onTransitionEnd={() => {
+                    if (lightboxOpen) snapIfOnClone(trackIdx);
+                  }}
+                  className="flex w-full h-full will-change-transform"
+                  style={{
+                    transform: `translate3d(calc(${-trackIdx * 100}% + ${lightboxDragX}px), 0, 0)`,
+                    transition:
+                      lightboxIsDragging || skipTrackTransition
+                        ? "none"
+                        : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  }}
+                >
+                  {loopSlides.map((slide, idx) => {
+                    const g = slide.graph;
+                    const url = resolveFgoImageUrl(g.url);
+                    const isCurrent = idx === trackIdx;
+                    return (
+                      <div
+                        key={slide.key}
+                        className="w-full h-full shrink-0 flex items-center justify-center py-4 px-6 sm:px-16"
+                      >
+                        <img
+                          src={url}
+                          alt={`${master.name} ${g.label}`}
+                          draggable={false}
+                          onContextMenu={(e) =>
+                            openPortraitContextMenu(e, true)
+                          }
+                          className={`max-w-[min(88vw,560px)] max-h-full object-contain rounded-xl shadow-2xl ${
+                            lightboxZoom > 1
+                              ? "cursor-grab active:cursor-grabbing"
+                              : canSwitchGraph
+                              ? "cursor-grab active:cursor-grabbing"
+                              : "cursor-zoom-in"
+                          }`}
+                          style={
+                            isCurrent && lightboxZoom > 1
+                              ? {
+                                  transform: `translate3d(${lightboxPan.x}px, ${lightboxPan.y}px, 0) scale(${lightboxZoom})`,
+                                  transition: lightboxIsDragging
+                                    ? "none"
+                                    : "transform 160ms ease-out",
+                                }
+                              : undefined
+                          }
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {canSwitchGraph && (
+                <button
+                  type="button"
+                  aria-label="下一张立绘"
+                  title="下一张立绘 (→)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    stepGraph(1);
+                  }}
+                  className="hidden sm:flex absolute right-4 md:right-[max(1.5rem,calc(50%-25rem))] z-10 w-10 h-10 rounded-full bg-white/12 hover:bg-white/25 text-white items-center justify-center backdrop-blur-sm transition-colors cursor-pointer"
+                >
+                  <ChevronRight className="w-6 h-6" />
+                </button>
+              )}
+            </div>
+
+            {/* Bottom Stage Switcher Bar (100% dedicated to compact stage/costume pills) */}
+            <div className="shrink-0 px-4 py-2 border-t border-white/10 bg-black/40">
+              <div className="max-w-[960px] mx-auto flex flex-wrap items-center justify-center gap-1">
+                {visibleCharaGraphs.map((g, i) => (
+                  <button
+                    key={g.stage}
+                    type="button"
+                    onClick={() => jumpToGraph(i)}
+                    className="px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer"
+                    style={
+                      safeGraphIdx === i
+                        ? {
+                            background: "rgba(240, 194, 100, 0.22)",
+                            borderColor: "rgba(240, 194, 100, 0.8)",
+                            color: "#f5d07a",
+                          }
+                        : {
+                            background: "rgba(255, 255, 255, 0.08)",
+                            borderColor: "rgba(255, 255, 255, 0.14)",
+                            color: "rgba(255, 255, 255, 0.78)",
+                          }
+                    }
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
