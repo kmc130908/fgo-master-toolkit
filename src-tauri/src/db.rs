@@ -403,7 +403,184 @@ impl Database {
         Ok(saved)
     }
 
+    /// Look up a stored account matching `friend_code` (digits) or `user_id` across ALL accounts,
+    /// returning `(account, is_currently_active)` for concurrent multi-account silent incremental sync.
+    pub fn find_account_by_identity(
+        &self,
+        friend_code: Option<&str>,
+        user_id: Option<&str>,
+    ) -> Result<Option<(ParsedAccount, bool)>> {
+        let target_fc: String = friend_code
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        let target_uid = user_id.unwrap_or("").trim();
+        if target_fc.is_empty() && (target_uid.is_empty() || target_uid == "0") {
+            return Ok(None);
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let active_key = Self::get_active_account_key_locked(&conn)?;
+        let mut stmt = conn.prepare("SELECT account_key, friend_code, payload FROM accounts")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let Ok((acc_key, row_fc, payload)) = row else {
+                continue;
+            };
+            let norm_row_fc: String = row_fc.chars().filter(|c| c.is_ascii_digit()).collect();
+            let fc_match = !target_fc.is_empty() && !norm_row_fc.is_empty() && norm_row_fc == target_fc;
+            if fc_match {
+                if let Ok(mut acc) = serde_json::from_str::<ParsedAccount>(&payload) {
+                    acc.account_key = acc_key.clone();
+                    let is_active = active_key.as_deref() == Some(acc_key.as_str());
+                    return Ok(Some((acc, is_active)));
+                }
+            }
+            if !target_uid.is_empty() && target_uid != "0" {
+                if let Ok(mut acc) = serde_json::from_str::<ParsedAccount>(&payload) {
+                    let row_uid = acc.user_info.user_id.trim();
+                    if !row_uid.is_empty() && row_uid != "0" && row_uid == target_uid {
+                        acc.account_key = acc_key.clone();
+                        let is_active = active_key.as_deref() == Some(acc_key.as_str());
+                        return Ok(Some((acc, is_active)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically merge an incremental delta onto ANY stored account (active OR background)
+    /// without switching `active_account_key` when updating a background account.
+    /// Returns `(saved_account, is_active)`.
+    pub fn save_incremental_account_silent_with_raw(
+        &self,
+        merged: &ParsedAccount,
+        inc_text: &str,
+    ) -> Result<(ParsedAccount, bool)> {
+        let account_key = derive_account_key(merged);
+        let mut saved = merged.clone();
+        saved.account_key = account_key.clone();
+        let json = serde_json::to_string(&saved)?;
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let active_key = Self::get_active_account_key_locked(&tx)?;
+        let is_active = active_key
+            .as_deref()
+            .map(|k| k == account_key.as_str())
+            .unwrap_or(true);
+
+        let existing_row: Option<(String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT alias, raw_packet, raw_packet_meta FROM accounts WHERE account_key = ?1",
+                params![account_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (existing_alias, prev_raw, prev_meta) =
+            existing_row.unwrap_or_else(|| (String::new(), None, None));
+
+        let (next_raw, next_meta) = if let Some(prev_raw_str) = prev_raw {
+            let prev_val: serde_json::Value = serde_json::from_str(&prev_raw_str)?;
+            if let Some(next_val) = parser::merge_raw_ac_incremental(&prev_val, inc_text)? {
+                let next_json = serde_json::to_string(&next_val)?;
+                let prev_inc = prev_meta
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<RawPacketMeta>(s).ok())
+                    .map(|m| m.incremental_updates)
+                    .unwrap_or(0);
+                let meta = RawPacketMeta {
+                    updated_at: saved.imported_at.clone(),
+                    source_type: saved.source_type.clone(),
+                    source_label: saved.source_label.clone(),
+                    master_name: saved.user_info.name.clone(),
+                    master_lv: saved.user_info.lv,
+                    servant_count: saved.owned_servants.len() as u32,
+                    incremental_updates: prev_inc.saturating_add(1),
+                    size_bytes: next_json.len(),
+                };
+                (Some(next_json), Some(serde_json::to_string(&meta)?))
+            } else {
+                (Some(prev_raw_str), prev_meta)
+            }
+        } else {
+            (None, None)
+        };
+
+        tx.execute(
+            "INSERT OR REPLACE INTO accounts
+             (account_key, alias, master_name, master_lv, friend_code, servant_count, payload, raw_packet, raw_packet_meta, imported_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                account_key,
+                existing_alias,
+                saved.user_info.name,
+                saved.user_info.lv as i64,
+                saved.user_info.friend_code,
+                saved.owned_servants.len() as i64,
+                json,
+                next_raw.as_deref(),
+                next_meta.as_deref(),
+                saved.imported_at,
+                now,
+            ],
+        )?;
+
+        if is_active {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('active_account_key', ?1)",
+                params![account_key],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('latest_account', ?1)",
+                params![json],
+            )?;
+            Self::sync_kv_raw_packet(&tx, next_raw.as_deref(), next_meta.as_deref())?;
+        }
+
+        tx.execute(
+            "INSERT INTO account_snapshots (account_key, payload, raw_packet, raw_packet_meta, imported_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                account_key,
+                json,
+                next_raw.as_deref(),
+                next_meta.as_deref(),
+                saved.imported_at
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM account_snapshots WHERE account_key = ?1 AND id NOT IN (SELECT id FROM account_snapshots WHERE account_key = ?1 ORDER BY id DESC LIMIT 3)",
+            params![account_key],
+        )?;
+        tx.execute(
+            "INSERT INTO import_history (account_key, source_type, source_label, servant_count, imported_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                account_key,
+                saved.source_type,
+                saved.source_label,
+                saved.owned_servants.len() as i64,
+                saved.imported_at
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok((saved, is_active))
+    }
+
     /// Atomically merge an incremental delta onto the active account and its bound raw packet in ONE transaction (R02).
+    #[allow(dead_code)]
     pub fn save_incremental_account_with_raw(
         &self,
         merged: &ParsedAccount,
@@ -1573,6 +1750,94 @@ mod tests {
         assert_eq!(db.list_custom_teams().unwrap().len(), 1);
         assert_eq!(db.list_account_snapshots().unwrap().len(), 1);
         assert!(!db.list_account_snapshots().unwrap()[0].has_raw_packet);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_multi_account_concurrent_silent_incremental_sync() {
+        use crate::parser::{
+            extract_incremental_account_hints, merge_ac_incremental, parse_ac_response,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_bond_tool_db_silent_inc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        let raw_a = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 10001, "name": "御主A", "lv": 150, "friendCode": "100100100100", "qp": 1000}],
+              "userSvt": [{"id": 1, "svtId": 100100, "lv": 90, "limitCount": 4, "skillLv1": 10, "skillLv2": 10, "skillLv3": 10, "treasureDeviceLv1": 1}],
+              "userSvtCollection": [{"svtId": 100100, "friendship": 5000, "friendshipRank": 5, "friendshipExceedCount": 0}],
+              "userItem": []
+            }
+          }
+        }"#;
+        let raw_b = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 20002, "name": "御主B", "lv": 140, "friendCode": "200200200200", "qp": 2000}],
+              "userSvt": [{"id": 2, "svtId": 200100, "lv": 80, "limitCount": 4, "skillLv1": 9, "skillLv2": 9, "skillLv3": 9, "treasureDeviceLv1": 1}],
+              "userSvtCollection": [{"svtId": 200100, "friendship": 8000, "friendshipRank": 6, "friendshipExceedCount": 0}],
+              "userItem": []
+            }
+          }
+        }"#;
+
+        let acc_a = parse_ac_response(raw_a, "proxy", "a").unwrap();
+        let acc_b = parse_ac_response(raw_b, "proxy", "b").unwrap();
+        db.save_account_with_raw(&acc_b, Some(raw_b)).unwrap();
+        db.save_account_with_raw(&acc_a, Some(raw_a)).unwrap();
+        // Account A is now active; Account B is in background
+        assert_eq!(db.load_account().unwrap().unwrap().user_info.name, "御主A");
+
+        // Post-battle incremental packet arrives from Account B (running in second emulator)
+        let inc_b = r#"{
+          "cache": {
+            "updated": {
+              "userGame": [{"userId": 20002, "friendCode": "200200200200", "qp": 9999}],
+              "userSvtCollection": [{"svtId": 200100, "friendship": 9500, "friendshipRank": 6, "friendshipExceedCount": 0}]
+            }
+          }
+        }"#;
+
+        let (fc_hint, uid_hint) = extract_incremental_account_hints(inc_b).unwrap();
+        assert_eq!(fc_hint.as_deref(), Some("200200200200"));
+        assert_eq!(uid_hint.as_deref(), Some("20002"));
+
+        let (target_b, is_active_before) = db
+            .find_account_by_identity(fc_hint.as_deref(), uid_hint.as_deref())
+            .unwrap()
+            .expect("must find background Account B");
+        assert!(!is_active_before);
+        assert_eq!(target_b.user_info.name, "御主B");
+
+        let merged_b = merge_ac_incremental(&target_b, inc_b, "proxy:inc")
+            .unwrap()
+            .expect("must merge delta for Account B");
+        let (saved_b, is_active_after) = db
+            .save_incremental_account_silent_with_raw(&merged_b, inc_b)
+            .unwrap();
+        assert!(!is_active_after, "background incremental sync must NOT hijack active account");
+        assert_eq!(saved_b.user_info.qp, 9999);
+
+        // Active account MUST still be Account A and completely untouched!
+        let still_a = db.load_account().unwrap().unwrap();
+        assert_eq!(still_a.account_key, "fc:100100100100");
+        assert_eq!(still_a.user_info.qp, 1000);
+
+        // Switching to Account B immediately reflects the silent background sync!
+        let switched_b = db.switch_account("fc:200200200200").unwrap();
+        assert_eq!(switched_b.user_info.qp, 9999);
+        assert_eq!(
+            switched_b.bond_records.get(&200100).unwrap().friendship,
+            9500
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

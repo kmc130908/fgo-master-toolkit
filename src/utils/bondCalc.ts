@@ -1472,6 +1472,31 @@ export interface SlotBondEvaluation {
   };
 }
 
+export interface ActiveTeamTraitRule {
+  ceName: string;
+  groups: string[][];
+  bonusValue: number;
+  flatBonus: number;
+}
+
+export interface TeamPartyBondEnv {
+  universalBonus: number;
+  supportCeBonus: number;
+  maxBond15Bonus: number;
+  totalAuraBonus: number;
+  partyFlatBonus: number;
+  supportInFront: boolean;
+  activeTraitRules: ActiveTeamTraitRule[];
+  /** True when current team has any active CE, aura, 15-bond passive, or frontline support bonus */
+  hasActiveTeamBonuses: boolean;
+}
+
+export interface CandidateBondEstimate {
+  frontBond: number;
+  backBond: number;
+  matchedTraitCeNames: string[];
+}
+
 export interface TeamBondEvaluation {
   costUsed: number;
   totalBondPoints: number;
@@ -1482,6 +1507,66 @@ export interface TeamBondEvaluation {
   hasDuplicateCeConflict: boolean;
   hasSimulatedMlb: boolean;
   slots: SlotBondEvaluation[];
+  partyEnv: TeamPartyBondEnv;
+}
+
+/**
+ * Estimate exact per-run bond points (both front-row +20% and back-row) for any candidate servant
+ * NOT currently in the team, based on the exact CEs & auras currently equipped in TeamDrawer.
+ * Evaluates per-stage traits so mutually exclusive ascension forms never double-count.
+ */
+export function estimateCandidateServantBond(
+  svt: MasterServant,
+  partyEnv: TeamPartyBondEnv,
+  baseBond: number,
+  activityBonus: number,
+  eventPersonalBonus = 0
+): CandidateBondEstimate {
+  const stages = getServantRealStages(svt);
+  let bestTraitBonus = 0;
+  let bestTraitFlat = 0;
+  let bestMatchedNames: string[] = [];
+
+  for (const st of stages) {
+    let tb = 0;
+    let tf = 0;
+    const names: string[] = [];
+    for (const r of partyEnv.activeTraitRules) {
+      if (matchesTraitGroups(st.traitSet, r.groups)) {
+        tb += r.bonusValue;
+        tf += r.flatBonus;
+        if (r.ceName && !names.includes(r.ceName)) {
+          names.push(r.ceName);
+        }
+      }
+    }
+    if (
+      tb > bestTraitBonus ||
+      (tb === bestTraitBonus && tf > bestTraitFlat)
+    ) {
+      bestTraitBonus = tb;
+      bestTraitFlat = tf;
+      bestMatchedNames = names;
+    }
+  }
+
+  const inner =
+    1 +
+    partyEnv.universalBonus +
+    partyEnv.supportCeBonus +
+    bestTraitBonus +
+    partyEnv.maxBond15Bonus +
+    activityBonus +
+    partyEnv.totalAuraBonus +
+    eventPersonalBonus;
+  const flat = partyEnv.partyFlatBonus + bestTraitFlat;
+  const supFront = partyEnv.supportInFront ? 0.04 : 0;
+
+  return {
+    frontBond: calcExactGameBondPoints(baseBond, 0.2 + supFront, inner, flat),
+    backBond: calcExactGameBondPoints(baseBond, supFront, inner, flat),
+    matchedTraitCeNames: bestMatchedNames,
+  };
 }
 
 export function evaluateTeamBond(
@@ -2010,6 +2095,15 @@ export function evaluateTeamBond(
     };
   });
 
+  const hasActiveTeamBonuses =
+    universalBonus > 0 ||
+    supportCeBonus > 0 ||
+    maxBond15Bonus > 0 ||
+    totalAuraBonus > 0 ||
+    partyFlatBonus > 0 ||
+    activeTraitRules.length > 0 ||
+    supportInFront;
+
   return {
     costUsed,
     totalBondPoints,
@@ -2021,5 +2115,86 @@ export function evaluateTeamBond(
     hasDuplicateCeConflict,
     hasSimulatedMlb,
     slots: slotEvals,
+    partyEnv: {
+      universalBonus,
+      supportCeBonus,
+      maxBond15Bonus,
+      totalAuraBonus,
+      partyFlatBonus,
+      supportInFront,
+      activeTraitRules,
+      hasActiveTeamBonuses,
+    },
   };
+}
+
+export interface BaseBondTier {
+  bond: number;
+  label: string;
+}
+
+/**
+ * Canonical FGO quest base bond tiers (verified from CN/JP master quests & standard event presets),
+ * ordered strictly ascending so the base-bond stepper jumps cleanly between real farming tiers.
+ */
+export const FGO_BASE_BOND_TIERS: readonly BaseBondTier[] = [
+  { bond: 115, label: "Lv.10 / 日常初级" },
+  { bond: 215, label: "Lv.20 / 冬木低 AP 本" },
+  { bond: 265, label: "Lv.25 / 日常中级" },
+  { bond: 315, label: "Lv.30 / 活动・剧情标准档" },
+  { bond: 415, label: "Lv.40 / 日常高级" },
+  { bond: 515, label: "Lv.50 / 活动・剧情标准档" },
+  { bond: 615, label: "Lv.60 / 日常超级" },
+  { bond: 715, label: "Lv.70 / 第一部后期・活动本" },
+  { bond: 755, label: "常规 Free 本" },
+  { bond: 815, label: "Lv.80 / 主流 Free・极级日常" },
+  { bond: 855, label: "2.5~2.7 高级 Free 本" },
+  { bond: 915, label: "Lv.90 / 活动 90 级・极级高档" },
+  { bond: 1098, label: "活动 90+ 基准档" },
+  { bond: 1318, label: "活动 90++ 基准档" },
+  { bond: 1582, label: "高羁绊活动 90++ (1.2×)" },
+  { bond: 1830, label: "白纸化地球常规 Free" },
+  { bond: 2636, label: "白纸化 90★ 参考档" },
+  { bond: 3164, label: "白纸化 90★★ / 冠位战 Ⅰ" },
+  { bond: 3385, label: "冠位钻研战 Ⅱ" },
+  { bond: 3622, label: "冠位钻研战 Ⅲ" },
+  { bond: 3876, label: "冠位钻研战 Ⅳ" },
+  { bond: 4147, label: "冠位钻研战 Ⅴ" },
+  { bond: 4438, label: "冠位钻研战 Ⅵ" },
+  { bond: 4748, label: "冠位钻研战 Ⅶ" },
+  { bond: 5081, label: "终章 / 极高羁绊档" },
+  { bond: 5436, label: "终章 / 顶配羁绊档" },
+];
+
+/**
+ * Step a base bond value up (+1) or down (-1) along canonical FGO quest tiers.
+ * Values above the highest preset tier fall back to +/-100 steps so custom high values still step smoothly.
+ */
+export function stepBaseBondTier(
+  current: number,
+  direction: 1 | -1
+): { bond: number; label: string | null } {
+  const val = Math.max(0, Math.floor(Number.isFinite(current) ? current : 0));
+  const maxTier = FGO_BASE_BOND_TIERS[FGO_BASE_BOND_TIERS.length - 1];
+  if (direction === 1) {
+    const next = FGO_BASE_BOND_TIERS.find((t) => t.bond > val);
+    if (next) return { bond: next.bond, label: next.label };
+    return { bond: val + 100, label: null };
+  } else {
+    if (val > maxTier.bond) {
+      return {
+        bond: Math.max(maxTier.bond, val - 100),
+        label: val - 100 <= maxTier.bond ? maxTier.label : null,
+      };
+    }
+    for (let i = FGO_BASE_BOND_TIERS.length - 1; i >= 0; i--) {
+      if (FGO_BASE_BOND_TIERS[i].bond < val) {
+        return {
+          bond: FGO_BASE_BOND_TIERS[i].bond,
+          label: FGO_BASE_BOND_TIERS[i].label,
+        };
+      }
+    }
+    return { bond: 0, label: null };
+  }
 }

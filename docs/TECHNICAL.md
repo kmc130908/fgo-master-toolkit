@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.5）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.6）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -73,8 +73,8 @@ flowchart TB
 | `src/master.rs` | 两波并发拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`、精确累加同技能 `self + party` 充能、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容；摘要 JSON 按 revision 版本化落盘（`master_cn_v16_<rev>.json`），数据库激活成功后再清理旧版 JSON，保证失败时旧版 100% 离线可用 |
 | `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；自定义目录自动落入应用专用子目录 `fgo_img_cache` 并维护写入清单 `.fgo_cache_manifest.txt`，清空与跨盘符迁移仅操作托管缓存文件，严格保护目录内用户原有无关文件 |
 | `src/db.rs` | `rusqlite`（bundled）本地数据库，管理多账号表 `accounts`（按 `friendCode` 自动识别、老库单账号无感迁移）、按账号隔离的 `account_snapshots`（每账号保留最近 3 份，单事务绑定 `payload + raw_packet + raw_packet_meta`，恢复旧版无原始包快照自动清空导出缓存）、`custom_teams`、`import_history`，以及全局共享的 `kv_store`（应用设置、关闭行为、常用礼装池 `favorite_ce_ids`）与版本化从者详情表 |
-| `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 TLS 叶子证书、超时与 Chunked/Keep-Alive 加固、0 阻塞后台解析，全量抓包与局后增量均同步更新脱敏原始抓包缓存 |
-| `src/adb.rs` | 自动发现本机模拟器与 USB 设备；优先 `adb reverse` 本机隧道、自动检测并补装 Android 14/15 Conscrypt APEX 系统证书、托管代理自愈与强制清理 |
+| `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 365 天标准 `ServerAuth` 叶子证书、Win32 注册表直读上游系统代理自动串联（3s 超时 + 15s 失效熔断）、多账号并发后台静默增量同步（`proxy-background-incremental`）、放行流量诊断日志、超时与 Chunked/Keep-Alive 加固、0 阻塞后台解析 |
+| `src/adb.rs` | 全异步 ADB 自动化（不阻塞主线程）：Win32 进程路径自动定位任意自定义安装目录模拟器（支持手动指定 `adb.exe`）、雷电/MuMu 双开共存与 `android_id` 去重、优先 `adb reverse` 本机隧道 + 8 秒后台保活 + 写代理前真实端到端连通探测、POSIX LF 脚本与 `tmpfs` 内存挂载兼容只读 `/system` 及 Android 14/15 Conscrypt APEX 证书注入、国服 `com.bilibili.fatego` 检测与一键重启 |
 | `src/watcher.rs` | 基于 `notify` 监听 Reqable / MuMu 共享目录，发现新的 `ac.php` 文件自动解析并同步保存脱敏原始抓包 |
 | `data/quests_cn.json` | 内嵌的 541 个国服关卡精确羁绊表（含 `isRepeatable` 与 `isEnded` 标记，终章 8 组已结束空想树追忆战默认折叠） |
 | `data/trait_names.json` | FGO 特性英文键到中文显示名映射表 |
@@ -90,7 +90,9 @@ flowchart TB
 | `src/types.ts` | 与 Rust `models.rs` 1:1 对应的 TypeScript 类型定义（含 `AccountSummary`、`RawPacketMeta`、`ImageCacheMigrateProgress`、`costOverride`、`simulateDreamfire`、`formLabel`、`isEnded`） |
 | `src/index.css` | 双主题 CSS 变量、动态 `--app-header-h` 高度适配、`html/body/#root` `overflow: clip; overscroll-behavior: none` 视口锁死、`stable-scroll` 恒定滚动条槽位与纯透明度轻量切页过渡 |
 | `src/utils/uiScale.ts` | 全局界面缩放管理（`小 100% / 中 110% / 大 120%` 单按钮循环），通过根 `html { font-size }` 与 CSS 变量缩放 |
-| `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER` 与官方中文职阶全名 `CLASS_CN_FULL_MAP`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算、满上限从者临时模拟喂梦火预览（`simulateDreamfire`）、纪念礼装占位封面解析（`collapseCommemorativeCes`）、`[servantName]` 文本清洗与三层拖拽纯函数 |
+| `src/utils/bondCalc.ts` | 统一游戏内官方 5×3 职阶顺序 `OFFICIAL_CLASS_ORDER` 与官方中文职阶全名 `CLASS_CN_FULL_MAP`、冠位戴冠战职阶映射 `getGrandQuestClasses`、从者数据聚合、国/日服投影、精确羁绊与冠位/玛修 `costOverride` Cost 结算、满上限从者临时模拟喂梦火预览（`simulateDreamfire`）、实时队内礼装前后排羁绊区间估算（`estimateCandidateServantBond`）、官方关卡基础羁绊档位步进（`FGO_BASE_BOND_TIERS` / `stepBaseBondTier`）、纪念礼装占位封面解析（`collapseCommemorativeCes`）、`[servantName]` 文本清洗与三层拖拽纯函数 |
+| `src/utils/bondOptimizer.ts` | 智能配礼装求解器：在 Cost 上限、英灵肖像（+50/5C）、冠位 0C 槽位与已选战斗礼装约束下求解自出队伍最大羁绊礼装组合，支持助战多套礼装推荐与差距对比、允许调位与位置锁定，以及防满绊溢出自动换后排重排（含说明提示） |
+| `src/components/BondOptimizerModal.tsx` | 智能配礼装交互弹窗：一键预览/应用最优礼装与调位方案、切换「仅用已持有礼装」「允许自动调整自出位置」「防羁绊溢出浪费」及对比多套助战礼装收益 |
 | `src/utils/fgoAliases.ts` | FGO 国服高频黑话与别名词典（支持从者与礼装双向模糊搜索） |
 | `src/utils/imageUrl.ts` | 将远程 Atlas 图片 URL 映射为 `fgoimg://` 本地缓存协议地址 |
 | `src/utils/dragContext.tsx` | 三层自定义指针拖拽上下文（`AppDragProvider`），支持 `servant-from-pool`、`team-servant`、`ce-from-pool`、`team-ce`（含助战冠位同槽互换）、`team-slot` |

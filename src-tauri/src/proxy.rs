@@ -2,18 +2,21 @@ use crate::db::Database;
 use crate::models::ProxyStatus;
 use crate::parser::{merge_ac_incremental, parse_ac_response};
 use anyhow::{anyhow, Context, Result};
-use chrono::Local;
+use chrono::{Datelike, Duration as ChronoDuration, Local, Utc};
 use flate2::read::{GzDecoder, ZlibDecoder};
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{
+    date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::ServerConfig;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,8 +24,19 @@ use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_PROXY_TIMEOUT: Duration = Duration::from_secs(3);
+const UPSTREAM_PROXY_COOLDOWN_SECS: u64 = 15;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_AC_BODY_LEN: usize = 64;
+const SYS_PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+static WINDOWS_SYS_PROXY_CACHE: OnceLock<Mutex<Option<(Instant, Option<(String, String)>)>>> =
+    OnceLock::new();
+static UPSTREAM_PROXY_COOLDOWN: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+/// Dedicated local-only health probe host answered directly by the proxy without dialing upstream.
+pub const PROXY_PROBE_HOST: &str = "__fgo_bond_probe__.local";
+pub const PROXY_PROBE_RESPONSE: &str = "FGO_BOND_PROXY_OK";
 
 struct CaIdentity {
     cert_pem: String,
@@ -65,10 +79,13 @@ struct ProxyContext {
     tls_client_cfg: Arc<rustls::ClientConfig>,
     db: Arc<Database>,
     app: AppHandle,
+    local_port: u16,
     captured_count: Arc<AtomicU32>,
     last_capture_at: Arc<Mutex<Option<String>>>,
     tls_failed: Arc<AtomicBool>,
     import_lock: Arc<Mutex<()>>,
+    seen_passthrough_hosts: Arc<Mutex<HashSet<String>>>,
+    upstream_proxy_logged: Arc<AtomicBool>,
     logger: ProxyLogger,
 }
 
@@ -125,6 +142,25 @@ impl ProxyManager {
             restore_warnings: Vec::new(),
             managed_devices: Vec::new(),
         }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn current_port(&self) -> u16 {
+        *self.port.lock().unwrap()
+    }
+
+    pub fn clear_tls_failed(&self, app: &AppHandle) {
+        if self.tls_handshake_failed.swap(false, Ordering::SeqCst) {
+            let _ = app.emit("proxy-tls-failed", false);
+        }
+    }
+
+    pub fn log_external(&self, msg: impl AsRef<str>, app: &AppHandle) {
+        let logger = ProxyLogger::new(self.logs.clone(), Some(app.clone()));
+        logger.log(msg);
     }
 
     pub fn stop(&self) {
@@ -194,10 +230,13 @@ impl ProxyManager {
             tls_client_cfg,
             db,
             app,
+            local_port: port,
             captured_count: self.captured_count.clone(),
             last_capture_at: self.last_capture_at.clone(),
             tls_failed: self.tls_handshake_failed.clone(),
             import_lock: self.import_lock.clone(),
+            seen_passthrough_hosts: Arc::new(Mutex::new(HashSet::new())),
+            upstream_proxy_logged: Arc::new(AtomicBool::new(false)),
             logger: logger.clone(),
         };
 
@@ -241,7 +280,7 @@ impl ProxyManager {
 }
 
 /// Pick real LAN IPv4 address, avoiding Clash/VPN TUN 198.18.x.x and loopback/link-local.
-fn pick_best_lan_ip() -> String {
+pub fn pick_best_lan_ip() -> String {
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
         let mut candidates: Vec<(i32, String)> = Vec::new();
         for (name, ip) in ifaces {
@@ -280,6 +319,13 @@ fn pick_best_lan_ip() -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
+fn set_cert_validity_days(params: &mut CertificateParams, start_offset_days: i64, end_offset_days: i64) {
+    let start = Utc::now() + ChronoDuration::days(start_offset_days);
+    let end = Utc::now() + ChronoDuration::days(end_offset_days);
+    params.not_before = date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
+    params.not_after = date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
+}
+
 fn load_or_create_ca(app_data_dir: &PathBuf) -> Result<CaIdentity> {
     let dir = app_data_dir.join("certs");
     std::fs::create_dir_all(&dir)?;
@@ -305,6 +351,12 @@ fn load_or_create_ca(app_data_dir: &PathBuf) -> Result<CaIdentity> {
 
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    set_cert_validity_days(&mut params, -1, 3650);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
     params
         .distinguished_name
         .push(DnType::CommonName, "FGO Bond Tool Local Read-Only CA");
@@ -329,36 +381,53 @@ fn load_or_create_ca(app_data_dir: &PathBuf) -> Result<CaIdentity> {
     })
 }
 
-fn is_fgo_game_host(host: &str) -> bool {
-    let h = host.to_lowercase();
-    // Match all Bilibili FGO load-balanced ac.php game API hosts (without touching SDK/log hosts like line1-log.biligame.net)
+/// Match FGO game API hosts across CN Official, CN Channel/Union, CN iOS, JP, US, and TW servers
+/// (without intercepting unrelated Bilibili telemetry/SDK hosts like `line1-log.biligame.net`).
+pub fn is_fgo_game_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
     (h.starts_with("gameinfo") && h.ends_with(".biligame.net"))
-        || (h.contains("bili-fate") && h.ends_with(".bilibiligame.net"))
+        || (h.contains("fate") && (h.ends_with(".bilibiligame.net") || h.ends_with(".biligame.net")))
         || (h.contains("game-box-api") && h.ends_with(".biligame.com"))
         || h.contains("game.fate-go.jp")
         || h.contains("game.fate-go.us")
+        || h.contains("fate-go.com.tw")
+        || (h.contains("fgo") && h.ends_with(".komoejoy.com"))
 }
 
-fn build_leaf_server_config(ca: &CaIdentity, host: &str) -> Result<Arc<ServerConfig>> {
+fn generate_leaf_cert_and_key(
+    ca: &CaIdentity,
+    host: &str,
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
     let ca_key = KeyPair::from_pem(&ca.key_pem)?;
     let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert_pem)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
-    // CertificateParams::new already adds `host` as DNS SAN
+    // CertificateParams::new already adds `host` as DNS SAN.
+    // Use strict standards-compliant 365-day validity (<=397d) + ServerAuth EKU so Android 14/15 Conscrypt
+    // and Apple iOS never reject the leaf certificate!
     let mut leaf_params = CertificateParams::new(vec![host.to_string()])?;
+    leaf_params.is_ca = IsCa::NoCa;
+    set_cert_validity_days(&mut leaf_params, -1, 365);
+    leaf_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     leaf_params
         .distinguished_name
         .push(DnType::CommonName, host);
 
     let leaf_key = KeyPair::generate()?;
     let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
-
-    let cert_chain: Vec<CertificateDer<'static>> = vec![
-        leaf_cert.der().clone(),
-        CertificateDer::from(ca.cert_der.clone()),
-    ];
     let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
         .map_err(|e| anyhow!("私钥编码失败: {}", e))?;
+    Ok((leaf_cert.der().clone(), key_der))
+}
+
+fn build_leaf_server_config(ca: &CaIdentity, host: &str) -> Result<Arc<ServerConfig>> {
+    let (leaf_der, key_der) = generate_leaf_cert_and_key(ca, host)?;
+    let cert_chain: Vec<CertificateDer<'static>> =
+        vec![leaf_der, CertificateDer::from(ca.cert_der.clone())];
 
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -384,11 +453,419 @@ fn get_or_build_leaf_server_config(
     Ok(Arc::clone(guard.entry(key).or_insert(built)))
 }
 
-async fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
+fn host_matches_bypass_rule(host: &str, rule: &str) -> bool {
+    let r = rule.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    if r == "<local>" {
+        return !h.contains('.') || h == "localhost" || h.starts_with("127.");
+    }
+    if r == "*" {
+        return true;
+    }
+    // Simple wildcard matching (`*` matches any sequence)
+    let parts: Vec<&str> = r.split('*').collect();
+    if parts.len() == 1 {
+        return h == r;
+    }
+    let mut cursor = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !h.starts_with(part) {
+                return false;
+            }
+            cursor = part.len();
+        } else if idx == parts.len() - 1 && !r.ends_with('*') {
+            if !h[cursor..].ends_with(part) {
+                return false;
+            }
+            return true;
+        } else if let Some(found) = h[cursor..].find(part) {
+            cursor += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure helper: parse Windows `ProxyServer` + `ProxyOverride` registry values for `target_host`,
+/// with built-in self-loop protection against chaining into our own local proxy port.
+pub fn parse_windows_upstream_proxy(
+    proxy_server: &str,
+    proxy_override: &str,
+    target_host: &str,
+    self_port: u16,
+    self_lan_ip: &str,
+) -> Option<(String, u16)> {
+    let trimmed = proxy_server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for rule in proxy_override.split(';') {
+        if host_matches_bypass_rule(target_host, rule) {
+            return None;
+        }
+    }
+
+    let chosen: Option<&str> = if trimmed.contains('=') {
+        let mut https_val: Option<&str> = None;
+        let mut http_val: Option<&str> = None;
+        for entry in trimmed.split(';') {
+            let e = entry.trim();
+            if let Some((k, v)) = e.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "https" {
+                    https_val = Some(v.trim());
+                } else if kl == "http" {
+                    http_val = Some(v.trim());
+                }
+            }
+        }
+        https_val.or(http_val)
+    } else {
+        Some(trimmed)
+    };
+
+    let raw_addr = chosen?
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| chosen?.trim().strip_prefix("https://"))
+        .unwrap_or(chosen?.trim());
+    let raw_addr = raw_addr.split('/').next().unwrap_or(raw_addr).trim();
+    let (h, p_str) = raw_addr.rsplit_once(':')?;
+    let host = h.trim().trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = p_str.trim().parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+
+    // Loop protection: NEVER chain into our own proxy listener!
+    if port == self_port
+        && (host == "127.0.0.1"
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "0.0.0.0"
+            || (!self_lan_ip.is_empty() && host == self_lan_ip))
+    {
+        return None;
+    }
+
+    Some((host, port))
+}
+
+#[cfg(windows)]
+mod win_reg {
+    // Win32 `winreg.h`: #define HKEY_CURRENT_USER ((HKEY)(ULONG_PTR)((LONG)0x80000001))
+    // On 64-bit Windows this sign-extends to 0xFFFFFFFF80000001, NOT 0x0000000080000001.
+    const HKEY_CURRENT_USER: isize = (0x8000_0001_u32 as i32) as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn query_dword(hkey: isize, name: &str) -> Option<u32> {
+        let wname = to_wide(name);
+        let mut val_type: u32 = 0;
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                (&mut data as *mut u32) as *mut u8,
+                &mut size,
+            )
+        };
+        if rc == 0 && val_type == REG_DWORD && size == 4 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    fn query_string(hkey: isize, name: &str) -> Option<String> {
+        let wname = to_wide(name);
+        let mut val_type: u32 = 0;
+        let mut size: u32 = 0;
+        let rc1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc1 != 0 || size == 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || size > 16384 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let u16_count = (size as usize).min(buf.len()) / 2;
+        let mut wide = Vec::with_capacity(u16_count);
+        for chunk in buf[..u16_count * 2].chunks_exact(2) {
+            wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        Some(String::from_utf16_lossy(&wide))
+    }
+
+    #[cfg(test)]
+    pub fn open_internet_settings_rc() -> i32 {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc == 0 && hkey != 0 {
+            unsafe {
+                RegCloseKey(hkey);
+            }
+        }
+        rc
+    }
+
+    /// Read Windows IE/WinINET System Proxy directly from registry in <0.1ms (zero subprocess spawn).
+    pub fn read_system_proxy() -> Option<(String, String)> {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey == 0 {
+            return None;
+        }
+        let enabled = query_dword(hkey, "ProxyEnable").unwrap_or(0) != 0;
+        let server = if enabled {
+            query_string(hkey, "ProxyServer").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let bypass = if enabled && !server.trim().is_empty() {
+            query_string(hkey, "ProxyOverride").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if enabled && !server.trim().is_empty() {
+            Some((server.trim().to_string(), bypass))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy_cached() -> Option<(String, String)> {
+    let cache = WINDOWS_SYS_PROXY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < SYS_PROXY_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let parsed = win_reg::read_system_proxy();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), parsed.clone()));
+    }
+    parsed
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_proxy_cached() -> Option<(String, String)> {
+    None
+}
+
+async fn connect_direct_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => Err(anyhow!("TCP 连接失败: {}", e)),
-        Err(_) => Err(anyhow!("连接超时 ({}s)", CONNECT_TIMEOUT.as_secs())),
+        Err(_) => Err(anyhow!("连接超时 ({}s)", timeout.as_secs())),
+    }
+}
+
+async fn connect_via_http_proxy(
+    proxy_host: &str,
+    proxy_port: u16,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream> {
+    let mut stream =
+        connect_direct_with_timeout(proxy_host, proxy_port, UPSTREAM_PROXY_TIMEOUT).await?;
+    let req = format!(
+        "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+        h = target_host,
+        p = target_port
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    loop {
+        if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if resp_buf.len() > 8192 {
+            return Err(anyhow!("上游系统代理响应头过长"));
+        }
+        match tokio::time::timeout(UPSTREAM_PROXY_TIMEOUT, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => return Err(anyhow!("上游系统代理提前关闭连接")),
+            Ok(Ok(n)) => resp_buf.extend_from_slice(&tmp[..n]),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(anyhow!("上游系统代理握手超时")),
+        }
+    }
+    let head = String::from_utf8_lossy(&resp_buf);
+    let status_line = head.lines().next().unwrap_or("");
+    let ok_200 = status_line
+        .split_whitespace()
+        .nth(1)
+        .map(|code| code.starts_with('2'))
+        .unwrap_or(false);
+    if !ok_200 {
+        return Err(anyhow!("上游系统代理拒绝隧道: {}", status_line));
+    }
+    Ok(stream)
+}
+
+fn is_upstream_proxy_in_cooldown(proxy_key: &str) -> bool {
+    let cell = UPSTREAM_PROXY_COOLDOWN.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((ref key, ts)) = *guard {
+            if key == proxy_key && ts.elapsed() < Duration::from_secs(UPSTREAM_PROXY_COOLDOWN_SECS) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mark_upstream_proxy_cooldown(proxy_key: String) {
+    let cell = UPSTREAM_PROXY_COOLDOWN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((proxy_key, Instant::now()));
+    }
+}
+
+async fn connect_with_timeout(host: &str, port: u16, ctx: &ProxyContext) -> Result<TcpStream> {
+    if let Some((proxy_server, proxy_override)) = read_windows_system_proxy_cached() {
+        let lan_ip = pick_best_lan_ip();
+        if let Some((up_host, up_port)) = parse_windows_upstream_proxy(
+            &proxy_server,
+            &proxy_override,
+            host,
+            ctx.local_port,
+            &lan_ip,
+        ) {
+            let proxy_key = format!("{}:{}", up_host, up_port);
+            if !is_upstream_proxy_in_cooldown(&proxy_key) {
+                match connect_via_http_proxy(&up_host, up_port, host, port).await {
+                    Ok(tunneled) => {
+                        if !ctx.upstream_proxy_logged.swap(true, Ordering::SeqCst) {
+                            ctx.logger.log(format!(
+                                "检测到系统代理 {}，上游流量已自动串联转发",
+                                proxy_key
+                            ));
+                        }
+                        return Ok(tunneled);
+                    }
+                    Err(_) => {
+                        mark_upstream_proxy_cooldown(proxy_key);
+                    }
+                }
+            }
+        }
+    }
+    connect_direct_with_timeout(host, port, CONNECT_TIMEOUT).await
+}
+
+fn log_passthrough_host_if_helpful(host: &str, port: u16, ctx: &ProxyContext) {
+    let h = host.to_ascii_lowercase();
+    let is_game_related = h.contains("bili")
+        || h.contains("fate")
+        || h.contains("fgo")
+        || h.contains("aniplex")
+        || h.contains("komoe");
+    let mut seen = ctx.seen_passthrough_hosts.lock().unwrap();
+    let is_very_first = seen.is_empty();
+    if (!is_very_first && !is_game_related) || seen.len() >= 25 {
+        return;
+    }
+    let key = format!("{}:{}", h, port);
+    if seen.insert(key) {
+        if is_game_related {
+            ctx.logger.log(format!(
+                "放行非白名单游戏相关域名: {}:{}（若无法同步请反馈此域名）",
+                host, port
+            ));
+        } else {
+            ctx.logger.log(format!(
+                "已收到模拟器流量并放行: {}:{}（说明代理链路已通，正等待 FGO 登录请求）",
+                host, port
+            ));
+        }
     }
 }
 
@@ -416,7 +893,8 @@ async fn handle_client(mut client: TcpStream, peer_ip: String, ctx: ProxyContext
             .await?;
 
         if !is_fgo_game_host(&host) {
-            let mut upstream = connect_with_timeout(&host, port).await?;
+            log_passthrough_host_if_helpful(&host, port, &ctx);
+            let mut upstream = connect_with_timeout(&host, port, &ctx).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             return Ok(());
         }
@@ -452,7 +930,7 @@ async fn handle_client(mut client: TcpStream, peer_ip: String, ctx: ProxyContext
             }
         };
 
-        let upstream_tcp = match connect_with_timeout(&host, port).await {
+        let upstream_tcp = match connect_with_timeout(&host, port, &ctx).await {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("连接 FGO 服务器 {}:{} 失败: {}", host, port, e);
@@ -513,8 +991,27 @@ async fn handle_client(mut client: TcpStream, peer_ip: String, ctx: ProxyContext
             None => (host_val, 80),
         };
 
-        let is_fgo = is_fgo_game_host(&host);
-        let mut upstream = match connect_with_timeout(&host, port).await {
+        // Respond directly to in-emulator connectivity probe so `adb_set_proxy` can verify
+        // real end-to-end reachability before writing `settings put global http_proxy`.
+        if host.eq_ignore_ascii_case(PROXY_PROBE_HOST) || target.contains(PROXY_PROBE_HOST) {
+            let body = PROXY_PROBE_RESPONSE;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = client.write_all(resp.as_bytes()).await;
+            let _ = client.flush().await;
+            let _ = client.shutdown().await;
+            return Ok(());
+        }
+
+        let is_ac_php = first_line.to_ascii_lowercase().contains("ac.php");
+        let is_fgo = is_fgo_game_host(&host) || is_ac_php;
+        if !is_fgo {
+            log_passthrough_host_if_helpful(&host, port, &ctx);
+        }
+        let mut upstream = match connect_with_timeout(&host, port, &ctx).await {
             Ok(s) => s,
             Err(e) => {
                 if is_fgo {
@@ -536,7 +1033,6 @@ async fn handle_client(mut client: TcpStream, peer_ip: String, ctx: ProxyContext
             return Ok(());
         }
 
-        let is_ac_php = first_line.to_ascii_lowercase().contains("ac.php");
         if is_ac_php {
             ctx.logger
                 .log(format!("收到 FGO HTTP 请求: {} (来自 {})", first_line, peer_ip));
@@ -876,23 +1372,57 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
             }
             Err(full_err) => {
                 let _guard = ctx.import_lock.lock().unwrap();
-                if let Ok(Some(existing)) = ctx.db.load_account() {
+                let hints = crate::parser::extract_incremental_account_hints(&text)
+                    .unwrap_or((None, None));
+                let target_opt = if hints.0.is_some() || hints.1.is_some() {
+                    match ctx
+                        .db
+                        .find_account_by_identity(hints.0.as_deref(), hints.1.as_deref())
+                    {
+                        Ok(found) => found,
+                        Err(_) => None,
+                    }
+                } else {
+                    ctx.db
+                        .load_account()
+                        .ok()
+                        .flatten()
+                        .map(|acc| (acc, true))
+                };
+
+                if let Some((existing, _)) = target_opt {
                     match merge_ac_incremental(&existing, &text, &label) {
                         Ok(Some(merged)) => {
-                            match ctx.db.save_incremental_account_with_raw(&merged, &text) {
-                                Ok(saved) => {
+                            match ctx.db.save_incremental_account_silent_with_raw(&merged, &text) {
+                                Ok((saved, is_active)) => {
                                     ctx.captured_count.fetch_add(1, Ordering::SeqCst);
                                     *ctx.last_capture_at.lock().unwrap() =
                                         Some(Local::now().format("%H:%M:%S").to_string());
-                                    ctx.logger.log(format!(
-                                        "实时增量同步成功 ({}): 御主 {}，{} 张从者",
-                                        host,
-                                        saved.user_info.name,
-                                        saved.owned_servants.len()
-                                    ));
-                                    let _ = ctx.app.emit("account-updated", &saved);
-                                    // Emit proxy-incremental (NOT proxy-captured) so farming isn't interrupted by stop-proxy prompt
-                                    let _ = ctx.app.emit("proxy-incremental", &saved);
+                                    if is_active {
+                                        ctx.logger.log(format!(
+                                            "实时增量同步成功 ({}): 御主 {}，{} 张从者",
+                                            host,
+                                            saved.user_info.name,
+                                            saved.owned_servants.len()
+                                        ));
+                                        let _ = ctx.app.emit("account-updated", &saved);
+                                        let _ = ctx.app.emit("proxy-incremental", &saved);
+                                    } else {
+                                        ctx.logger.log(format!(
+                                            "后台静默增量同步 ({}): 御主 {}，{} 张从者（未切换当前界面账号）",
+                                            host,
+                                            saved.user_info.name,
+                                            saved.owned_servants.len()
+                                        ));
+                                        let _ = ctx.app.emit(
+                                            "proxy-background-incremental",
+                                            serde_json::json!({
+                                                "accountKey": saved.account_key,
+                                                "masterName": saved.user_info.name,
+                                                "importedAt": saved.imported_at,
+                                            }),
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     ctx.logger
@@ -904,6 +1434,11 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
                         Ok(None) => return,
                         Err(_) => {}
                     }
+                } else if hints.0.is_some() || hints.1.is_some() {
+                    ctx.logger.log(
+                        "收到未建档账号的局后增量包（已跳过，不会影响当前账号）；请先让该账号返回标题界面完成一次全量登录同步",
+                    );
+                    return;
                 }
                 if resp_body.len() > 100_000 {
                     ctx.logger.log(format!(
@@ -1052,5 +1587,104 @@ mod tests {
         assert_eq!(n_raw, cl_msg);
         assert_eq!(n_body, b"PONG");
         assert!(buf2.is_empty());
+    }
+
+    #[test]
+    fn test_is_fgo_game_host_covers_all_servers_without_sdk_logs() {
+        assert!(is_fgo_game_host("line1-s1-bili-fate.bilibiligame.net"));
+        assert!(is_fgo_game_host("line1-s1-ios-fate.bilibiligame.net"));
+        assert!(is_fgo_game_host("line2-s1-ly-fate.bilibiligame.net"));
+        assert!(is_fgo_game_host("gameinfo-bili.biligame.net"));
+        assert!(is_fgo_game_host("game.fate-go.jp"));
+        assert!(is_fgo_game_host("game.fate-go.us"));
+        assert!(is_fgo_game_host("line1-s1-tw-fate.fate-go.com.tw"));
+        assert!(is_fgo_game_host("api-fgo.komoejoy.com"));
+        // Must NOT intercept unrelated Bilibili analytics/SDK domains
+        assert!(!is_fgo_game_host("line1-log.biligame.net"));
+        assert!(!is_fgo_game_host("line1-sdk-center-login-sh.biligame.net"));
+        assert!(!is_fgo_game_host("www.baidu.com"));
+    }
+
+    #[test]
+    fn test_parse_windows_upstream_proxy_formats_bypass_and_loop_guard() {
+        // Simple host:port (Clash default)
+        assert_eq!(
+            parse_windows_upstream_proxy("127.0.0.1:7890", "localhost;127.*;<local>", "game.fate-go.jp", 8888, "192.168.1.10"),
+            Some(("127.0.0.1".to_string(), 7890))
+        );
+        // Protocol-keyed format
+        assert_eq!(
+            parse_windows_upstream_proxy("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892", "", "game.fate-go.jp", 8888, "192.168.1.10"),
+            Some(("127.0.0.1".to_string(), 7891))
+        );
+        // Bypass list match returns None (direct)
+        assert_eq!(
+            parse_windows_upstream_proxy("127.0.0.1:7890", "*.bilibiligame.net;<local>", "line1-s1-bili-fate.bilibiligame.net", 8888, "192.168.1.10"),
+            None
+        );
+        // Self-loop guard: never chain into our own proxy port!
+        assert_eq!(
+            parse_windows_upstream_proxy("127.0.0.1:8888", "", "game.fate-go.jp", 8888, "192.168.1.10"),
+            None
+        );
+        assert_eq!(
+            parse_windows_upstream_proxy("192.168.1.10:8888", "", "game.fate-go.jp", 8888, "192.168.1.10"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_leaf_cert_has_short_validity_and_builds_server_config() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("fgo_bond_ca_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ca = load_or_create_ca(&tmp).expect("create CA");
+        let host = "line1-s1-bili-fate.bilibiligame.net";
+        let (leaf_der, _) = generate_leaf_cert_and_key(&ca, host).expect("generate leaf cert");
+        let (_, x509) = x509_parser::parse_x509_certificate(leaf_der.as_ref())
+            .expect("parse generated leaf DER");
+
+        // 1. Validity MUST be <= 397 days (strict Android 14/15 & iOS compliance)
+        let nb = x509.validity().not_before.timestamp();
+        let na = x509.validity().not_after.timestamp();
+        let days = (na - nb) / 86400;
+        assert!(
+            (360..=397).contains(&days),
+            "Leaf cert validity must be 360..=397 days, got {} days",
+            days
+        );
+        // 2. Must NOT be a CA
+        assert!(!x509.is_ca());
+        // 3. Must have ExtendedKeyUsage: serverAuth
+        let eku = x509
+            .extended_key_usage()
+            .expect("eku parse")
+            .expect("leaf cert must include ExtendedKeyUsage");
+        assert!(eku.value.server_auth, "leaf cert must enable serverAuth EKU");
+        // 4. Must have SAN matching target host
+        let san = x509
+            .subject_alternative_name()
+            .expect("san parse")
+            .expect("leaf cert must include SAN");
+        let has_host = san.value.general_names.iter().any(|gn| {
+            matches!(gn, x509_parser::extensions::GeneralName::DNSName(d) if *d == host)
+        });
+        assert!(has_host, "leaf cert SAN must include {}", host);
+
+        let cfg = build_leaf_server_config(&ca, host)
+            .expect("build leaf ServerConfig with 365-day validity & ServerAuth EKU");
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_win_reg_opens_hkcu_internet_settings_without_error() {
+        // Proves HKEY_CURRENT_USER is properly sign-extended on 64-bit Windows
+        // (would fail with ERROR_INVALID_HANDLE = 6 if zero-extended).
+        let rc = win_reg::open_internet_settings_rc();
+        assert_eq!(rc, 0, "RegOpenKeyExW(HKEY_CURRENT_USER, Internet Settings) failed with rc={}", rc);
+        let _ = win_reg::read_system_proxy();
     }
 }

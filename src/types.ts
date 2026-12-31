@@ -502,6 +502,7 @@ export interface AppSettings {
   lastQuestId?: number | null;
   lastQuestCategory?: string;
   imageCacheDir?: string;
+  customAdbPath?: string;
 }
 
 export interface WatcherStatus {
@@ -559,6 +560,34 @@ export interface AdbDevice {
 export interface AdbDiscovery {
   adbPath: string | null;
   devices: AdbDevice[];
+}
+
+export interface AdbDeviceHealth {
+  serial: string;
+  certInstalled: boolean;
+  certCheckError: string | null;
+  reverseActive: boolean;
+  currentProxy: string;
+  runningFgoPackages: string[];
+  isLocalEmulator: boolean;
+  adbPath: string | null;
+}
+
+export interface AdbSetProxyResult {
+  summary: string;
+  certAutoInstalled: boolean;
+  certMethod: string | null;
+  usedReverse: boolean;
+  proxyAddr: string;
+  probeVerified: boolean;
+  runningFgoPackages: string[];
+}
+
+export interface AdbCertInstallResult {
+  message: string;
+  method: string;
+  tunnelRestored: boolean;
+  runningFgoPackages: string[];
 }
 
 export interface ImportHistoryItem {

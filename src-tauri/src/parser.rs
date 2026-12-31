@@ -924,6 +924,82 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     })
 }
 
+const OWNER_IDENTITY_TABLES: &[&str] = &[
+    "userGame",
+    "userSvt",
+    "userSvtCollection",
+    "userSvtStorage",
+    "userItem",
+    "userPresentBox",
+    "userDeck",
+    "userCommandCode",
+];
+
+fn extract_hints_from_cache(cache: &Value) -> (Option<String>, Option<String>) {
+    let mut friend_code: Option<String> = None;
+    let mut user_id: Option<String> = None;
+    let sections = [
+        cache.get("replaced"),
+        cache.get("updated"),
+        cache.get("deleted"),
+    ];
+
+    // 1. Prefer `userGame` (carries both `friendCode` and `userId`)
+    for section in sections.iter().flatten() {
+        if let Some(ug) = section
+            .get("userGame")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        {
+            if friend_code.is_none() {
+                let fc = normalize_digits(&val_to_string(ug.get("friendCode")));
+                if !fc.is_empty() {
+                    friend_code = Some(fc);
+                }
+            }
+            if user_id.is_none() {
+                let uid = val_to_string(ug.get("userId"));
+                let uid_trim = uid.trim();
+                if !uid_trim.is_empty() && uid_trim != "0" {
+                    user_id = Some(uid_trim.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: scan owner-scoped FGO user tables (`userSvt`, `userItem`, `userPresentBox`, etc.)
+    //    so partial deltas without `userGame` still route strictly to the exact owner account!
+    if user_id.is_none() {
+        'outer: for section in sections.iter().flatten() {
+            for table in OWNER_IDENTITY_TABLES.iter().skip(1) {
+                if let Some(arr) = section.get(*table).and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(3) {
+                        let uid = val_to_string(item.get("userId"));
+                        let uid_trim = uid.trim();
+                        if !uid_trim.is_empty() && uid_trim != "0" {
+                            user_id = Some(uid_trim.to_string());
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (friend_code, user_id)
+}
+
+/// Extract `(friend_code_digits, user_id)` hints from an incremental `ac.php` response
+/// (`userGame` + owner-scoped tables like `userSvt`/`userItem`/`userPresentBox`)
+/// so multi-account concurrent proxy sync routes deltas strictly to the matching stored account.
+pub fn extract_incremental_account_hints(raw: &str) -> Result<(Option<String>, Option<String>)> {
+    let root = decode_ac_payload(raw)?;
+    let Some(cache) = root.get("cache") else {
+        return Ok((None, None));
+    };
+    Ok(extract_hints_from_cache(cache))
+}
+
 /// Merge an incremental FGO `ac.php` response (`cache.updated` / `cache.replaced` / `cache.deleted`)
 /// onto an existing `ParsedAccount` snapshot.
 /// Returns `Ok(None)` when none of the tracked user tables contain relevant changes (including
@@ -964,28 +1040,19 @@ pub fn merge_ac_incremental(
         return Ok(None);
     }
 
-    // Cross-account guard: reject incremental packets that explicitly identify a different account.
+    // Cross-account guard: reject incremental packets whose `userGame` OR any owner-scoped table
+    // (`userSvt`/`userItem`/`userPresentBox`/etc.) identifies a different account.
     let existing_fc = normalize_digits(&existing.user_info.friend_code);
     let existing_uid = existing.user_info.user_id.trim();
-    for section in [replaced, updated].into_iter().flatten() {
-        if let Some(ug) = section
-            .get("userGame")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        {
-            let inc_fc = normalize_digits(&val_to_string(ug.get("friendCode")));
-            if !existing_fc.is_empty() && !inc_fc.is_empty() && existing_fc != inc_fc {
-                return Ok(None);
-            }
-            let inc_uid = val_to_string(ug.get("userId"));
-            let inc_uid_trim = inc_uid.trim();
-            if !existing_uid.is_empty()
-                && !inc_uid_trim.is_empty()
-                && inc_uid_trim != "0"
-                && existing_uid != inc_uid_trim
-            {
-                return Ok(None);
-            }
+    let (hint_fc, hint_uid) = extract_hints_from_cache(cache);
+    if let Some(inc_fc) = hint_fc.as_deref() {
+        if !existing_fc.is_empty() && !inc_fc.is_empty() && existing_fc != inc_fc {
+            return Ok(None);
+        }
+    }
+    if let Some(inc_uid) = hint_uid.as_deref() {
+        if !existing_uid.is_empty() && !inc_uid.is_empty() && inc_uid != "0" && existing_uid != inc_uid {
+            return Ok(None);
         }
     }
 
@@ -2936,5 +3003,39 @@ mod tests {
         let kept = reparsed.command_code_engravings.get(&8400010).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].svt_id, 200100);
+    }
+
+    #[test]
+    fn test_incremental_without_user_game_routes_and_guards_by_table_user_id() {
+        let raw_a = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 10001, "name": "御主A", "lv": 150, "friendCode": "100100100100" }],
+                    "userSvt": [{ "id": "1", "userId": 10001, "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "userId": 10001, "svtId": 100100, "friendship": 5000, "friendshipRank": 5 }],
+                    "userItem": [{ "userId": 10001, "itemId": 6501, "num": 10 }]
+                }
+            }
+        }"#;
+        let acc_a = parse_ac_response(raw_a, "proxy", "a").unwrap();
+
+        // Incremental delta from Account B with NO `userGame`, only `userItem` carrying `userId: 20002`
+        let inc_b_no_user_game = r#"{
+            "cache": {
+                "updated": {
+                    "userItem": [{ "userId": 20002, "itemId": 6501, "num": 999 }]
+                }
+            }
+        }"#;
+        let (fc, uid) = extract_incremental_account_hints(inc_b_no_user_game).unwrap();
+        assert_eq!(fc, None);
+        assert_eq!(uid.as_deref(), Some("20002"));
+
+        // Must be REJECTED when checked against Account A!
+        let merged = merge_ac_incremental(&acc_a, inc_b_no_user_game, "proxy:inc").unwrap();
+        assert!(
+            merged.is_none(),
+            "Incremental delta carrying another account's userId on userItem must be rejected"
+        );
     }
 }

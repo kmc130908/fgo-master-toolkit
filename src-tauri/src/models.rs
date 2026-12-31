@@ -679,6 +679,8 @@ pub struct AppSettings {
     pub last_quest_category: String,
     #[serde(default)]
     pub image_cache_dir: String,
+    #[serde(default)]
+    pub custom_adb_path: String,
 }
 
 impl Default for AppSettings {
@@ -696,6 +698,7 @@ impl Default for AppSettings {
             last_quest_id: None,
             last_quest_category: String::new(),
             image_cache_dir: String::new(),
+            custom_adb_path: String::new(),
         }
     }
 }
@@ -713,6 +716,7 @@ pub struct AppSettingsPatch {
     pub last_quest_id: Option<Option<u32>>,
     pub last_quest_category: Option<String>,
     pub image_cache_dir: Option<String>,
+    pub custom_adb_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -754,6 +758,40 @@ pub struct AdbDevice {
 pub struct AdbDiscovery {
     pub adb_path: Option<String>,
     pub devices: Vec<AdbDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbDeviceHealth {
+    pub serial: String,
+    pub cert_installed: bool,
+    pub cert_check_error: Option<String>,
+    pub reverse_active: bool,
+    pub current_proxy: String,
+    pub running_fgo_packages: Vec<String>,
+    pub is_local_emulator: bool,
+    pub adb_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbSetProxyResult {
+    pub summary: String,
+    pub cert_auto_installed: bool,
+    pub cert_method: Option<String>,
+    pub used_reverse: bool,
+    pub proxy_addr: String,
+    pub probe_verified: bool,
+    pub running_fgo_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbCertInstallResult {
+    pub message: String,
+    pub method: String,
+    pub tunnel_restored: bool,
+    pub running_fgo_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

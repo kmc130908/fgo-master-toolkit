@@ -239,6 +239,17 @@
   border-color: var(--accent-gold-border);
 }
 
+.no-native-spinner::-webkit-outer-spin-button,
+.no-native-spinner::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.no-native-spinner {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
 .perf-card {
   content-visibility: auto;
   contain-intrinsic-size: auto 128px;

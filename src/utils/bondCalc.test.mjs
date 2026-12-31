@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hasJapaneseKana, translateFgoJpEffect } from "./fgoJpTranslate.ts";
+import { optimizeTeamBondCes } from "./bondOptimizer.ts";
 import {
   OFFICIAL_CLASS_ORDER,
   applyCeSelectionToSlots,
@@ -8,6 +9,7 @@ import {
   collapseCommemorativeCes,
   computeMaxSingleStageCeCount,
   countOwnedUniqueServants,
+  estimateCandidateServantBond,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
@@ -23,6 +25,7 @@ import {
   normalizeTeamOwnCesToInventory,
   projectServantForProgressMode,
   reconcileOwnSlotsAfterSupportChange,
+  stepBaseBondTier,
   swapTeamServantsOnly,
   toggleServantInTeamSlots,
 } from "./bondCalc.ts";
@@ -1765,4 +1768,817 @@ test("Offline FGO JP -> CN effect translator handles skills, NPs, and CEs while 
   assert.ok(translatedNp.includes("<OC时特攻威力提升>"), translatedNp);
   assert.ok(translatedNp.includes("3回合"), translatedNp);
   assert.equal(hasJapaneseKana(translatedNp), false, `Leftover kana: ${translatedNp}`);
+});
+
+test("Bond Optimizer: Cost cap with Heroic Spirit Portrait (+50/5C), Grand 0C slot, combat CE preservation, reposition & position lock", () => {
+  const mkEnriched = (id, name, cost, traits, bondCategory = "active") => ({
+    master: {
+      id,
+      collectionNo: id,
+      name,
+      cnName: name,
+      className: "saber",
+      rarity: cost >= 16 ? 5 : 4,
+      cost,
+      face: "",
+      bondGrowth: [],
+      traits,
+      hasCostume: false,
+      buffTags: [],
+      bondAuraBonus: 0,
+      bondEquipId: null,
+      bondEquipName: "",
+      bondEquipDetail: "",
+      bondEquipFace: "",
+    },
+    owned: true,
+    bondCategory,
+    bondRank: bondCategory === "max15" ? 15 : 5,
+    bondMaxRank: bondCategory === "max15" ? 15 : 10,
+    currentBond: 0,
+    needNextLv: 1000,
+    needCurrentCap: 10000,
+    needBond15: 100000,
+    nextLevelSqReward: 0,
+    isInGameGrand: false,
+  });
+
+  const svtMap = new Map([
+    [1, mkEnriched(1, "主手A", 16, ["lawful", "good"], "active")],
+    [2, mkEnriched(2, "满绊拐B", 16, ["chaotic"], "max15")],
+    [3, mkEnriched(3, "副手C", 16, ["lawful", "good"], "active")],
+    [4, mkEnriched(4, "挂件D", 16, ["lawful"], "active")],
+    [5, mkEnriched(5, "蹭绊E", 16, ["good"], "active")],
+  ]);
+
+  const blackGrail = {
+    id: 9400010,
+    collectionNo: 1,
+    name: "黑之圣杯",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "宝具威力提升80%",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: false,
+    bonusType: "none",
+    bonusValue: 0,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "self",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const lunchtime = {
+    id: 9402000,
+    collectionNo: 200,
+    name: "迦勒底午餐时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    baseBonusValue: 0.02,
+    bonusValue: 0.1,
+    baseSupportBonus: 0,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const teatime = {
+    id: 9403000,
+    collectionNo: 300,
+    name: "迦勒底下午茶时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "support_only",
+    baseBonusValue: 0.01,
+    bonusValue: 0.05,
+    baseSupportBonus: 0.05,
+    supportBonus: 0.15,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const traitLawful = {
+    id: 9404001,
+    collectionNo: 401,
+    name: "秩序20礼装",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "trait",
+    baseBonusValue: 0.05,
+    bonusValue: 0.2,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [["lawful"]],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const traitGood = {
+    id: 9404002,
+    collectionNo: 402,
+    name: "善20礼装",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "trait",
+    baseBonusValue: 0.05,
+    bonusValue: 0.2,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [["good"]],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const portrait = {
+    id: 9401060,
+    collectionNo: 108,
+    name: "英灵肖像：大流士三世",
+    rarity: 4,
+    cost: 5,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    bonusValue: 0,
+    supportBonus: 0,
+    flatBonus: 50,
+    baseFlatBonus: 50,
+    bondTarget: "self",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const equips = [blackGrail, lunchtime, teatime, traitLawful, traitGood, portrait];
+
+  // Tight Cost: 5*16=80 + Black Grail (12) = 92; costMax=110 -> remaining budget = 18C!
+  // Slot 0 is Grand (so ce2 is 0 Cost!), plus 18C fits 1x C12 + 1x C5 Portrait = 17C <= 18C!
+  const slots = [
+    mkSlot(0, { svtId: 1, isGrand: true, ceId: blackGrail.id, ceMlb: true }),
+    mkSlot(1, { svtId: 2 }), // max15 in front!
+    mkSlot(2, { isSupport: true, isGrand: true }), // Grand support fixed at pos 2!
+    mkSlot(3, { svtId: 3 }), // active lawful+good in back
+    mkSlot(4, { svtId: 4 }),
+    mkSlot(5, { svtId: 5 }),
+  ];
+
+  // 1) Without reposition: keeps Black Grail, uses Grand 0C slot + 1x C12 + 1x C5 Portrait, total Cost <= 110
+  const resNoMove = optimizeTeamBondCes({
+    slots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 110,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  assert.equal(resNoMove.supportMode, "grand");
+  assert.equal(resNoMove.optimizedOwnSlots[0].ceId, blackGrail.id, "Black Grail must be preserved");
+  assert.ok(resNoMove.optimizedOwnSlots[0].secondCeId, "Grand 0C slot must be filled");
+  assert.ok(resNoMove.ownOnlyEvaluation.costUsed <= 110, `Cost exceeded: ${resNoMove.ownOnlyEvaluation.costUsed}`);
+  const ownCeIds = resNoMove.optimizedOwnSlots
+    .filter((s) => !s.isSupport)
+    .flatMap((s) => [s.ceId, s.isGrand ? s.secondCeId : null])
+    .filter(Boolean);
+  assert.ok(ownCeIds.includes(portrait.id), "Should use 5C Heroic Spirit Portrait to fill tight remaining Cost");
+  // Grand support recommendations: 3 stratified tiers (best double-20%, Teatime + 20%, Teatime + Lunchtime)
+  assert.equal(resNoMove.recommendations.length, 3);
+  assert.equal(resNoMove.recommendations[0].diffFromBest, 0);
+  assert.ok(
+    resNoMove.recommendations.some(
+      (r) =>
+        (r.supportCe1?.id === teatime.id && r.supportCe2?.id === lunchtime.id) ||
+        (r.supportCe1?.id === lunchtime.id && r.supportCe2?.id === teatime.id)
+    ),
+    "Grand support must include practical Teatime + Lunchtime staple tier"
+  );
+  // Never label Portrait as easy-to-find
+  for (const r of resNoMove.recommendations) {
+    if (r.supportCe1?.id === portrait.id || r.supportCe2?.id === portrait.id) {
+      assert.ok(!r.tierLabel.includes("易刷"));
+    }
+  }
+
+  // 2) With reposition enabled: max15 servant 2 moves to back, earning servant 3 moves to front; support stays at pos 2!
+  const resMove = optimizeTeamBondCes({
+    slots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 110,
+    allowReposition: true,
+    lockedPositions: [],
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  assert.equal(resMove.optimizedOwnSlots[2].isSupport, true, "Support slot must never move");
+  assert.ok(
+    resMove.ownOnlyEvaluation.totalBondPoints > resNoMove.ownOnlyEvaluation.totalBondPoints,
+    "Moving active servant to front instead of max15 must strictly increase bond"
+  );
+  const posOfMax15 = resMove.optimizedOwnSlots.findIndex((s) => s.svtId === 2);
+  assert.ok(posOfMax15 >= 3, "max15 servant should move to back row");
+
+  // 3) With position 1 (max15) explicitly LOCKED: max15 must stay at pos 1!
+  const resLocked = optimizeTeamBondCes({
+    slots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 110,
+    allowReposition: true,
+    lockedPositions: [1],
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  assert.equal(resLocked.optimizedOwnSlots[1].svtId, 2, "Locked slot 1 must stay in place");
+});
+
+test("Bond Optimizer Special Cases: 5 disjoint traits, 6 own servants (no support), and incomplete team with empty slots", () => {
+  const mkSvt = (id, trait) => ({
+    master: {
+      id,
+      collectionNo: id,
+      name: `从者${id}`,
+      cnName: `从者${id}`,
+      className: "archer",
+      rarity: 4,
+      cost: 12,
+      face: "",
+      bondGrowth: [],
+      traits: [trait],
+      hasCostume: false,
+      buffTags: [],
+      bondAuraBonus: 0,
+      bondEquipId: null,
+      bondEquipName: "",
+      bondEquipDetail: "",
+      bondEquipFace: "",
+    },
+    owned: true,
+    bondCategory: "active",
+    bondRank: 5,
+    bondMaxRank: 10,
+    currentBond: 0,
+    needNextLv: 1000,
+    needCurrentCap: 10000,
+    needBond15: 100000,
+    nextLevelSqReward: 0,
+    isInGameGrand: false,
+  });
+
+  const svtMap = new Map([
+    [11, mkSvt(11, "t1")],
+    [12, mkSvt(12, "t2")],
+    [13, mkSvt(13, "t3")],
+    [14, mkSvt(14, "t4")],
+    [15, mkSvt(15, "t5")],
+    [16, mkSvt(16, "t6")],
+  ]);
+
+  const mkTraitCe = (id, trait) => ({
+    id,
+    collectionNo: id,
+    name: `特性${trait}`,
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "trait",
+    bonusValue: 0.2,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [[trait]],
+    effectTags: [],
+    initialNp: 0,
+  });
+
+  const lunchtime = {
+    id: 9402000,
+    collectionNo: 200,
+    name: "迦勒底午餐时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    bonusValue: 0.1,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const survey = {
+    id: 9402005,
+    collectionNo: 205,
+    name: "迦勒底调查团",
+    rarity: 4,
+    cost: 9,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    bonusValue: 0.05,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const teatime = {
+    id: 9403000,
+    collectionNo: 300,
+    name: "迦勒底下午茶时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "support_only",
+    bonusValue: 0.05,
+    supportBonus: 0.15,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+
+  const equips = [
+    lunchtime,
+    survey,
+    teatime,
+    mkTraitCe(9405001, "t1"),
+    mkTraitCe(9405002, "t2"),
+    mkTraitCe(9405003, "t3"),
+    mkTraitCe(9405004, "t4"),
+    mkTraitCe(9405005, "t5"),
+    mkTraitCe(9405006, "t6"),
+  ];
+
+  // Case 1: 5 disjoint-trait servants + 1 normal support -> universal Lunchtime (+10%*5=50%) + Survey (+5%*5=25%) + Teatime (+5%*5=25%) beat 1-hit 20%,
+  // and remaining 2 slots pick the 2 front-row servants' 20% trait CEs (t1, t2) for +24% each instead of back-row +20%!
+  const disjointSlots = [
+    mkSlot(0, { svtId: 11 }), // front t1
+    mkSlot(1, { svtId: 12 }), // front t2
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3, { svtId: 13 }), // back t3
+    mkSlot(4, { svtId: 14 }), // back t4
+    mkSlot(5, { svtId: 15 }), // back t5
+  ];
+  const resDisjoint = optimizeTeamBondCes({
+    slots: disjointSlots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 130,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  const pickedDisjoint = resDisjoint.optimizedOwnSlots
+    .filter((s) => !s.isSupport)
+    .map((s) => s.ceId);
+  assert.ok(pickedDisjoint.includes(lunchtime.id), "Lunchtime must be picked for 5 disjoint servants");
+  assert.ok(pickedDisjoint.includes(survey.id), "Universal +5% must beat 1-hit back 20%");
+  assert.ok(pickedDisjoint.includes(teatime.id), "Self Teatime +5% must beat 1-hit back 20%");
+  assert.ok(pickedDisjoint.includes(9405001), "Front servant t1 20% CE (+240) beats back 20% (+200)");
+  assert.ok(pickedDisjoint.includes(9405002), "Front servant t2 20% CE (+240) beats back 20% (+200)");
+  assert.equal(resDisjoint.recommendations[0].supportCe1?.id, teatime.id, "Teatime +15%*5 beats any 1-hit 20% on support");
+
+  // Case 2: 6 own servants, NO support slot!
+  const sixOwnSlots = [
+    mkSlot(0, { svtId: 11 }),
+    mkSlot(1, { svtId: 12 }),
+    mkSlot(2, { svtId: 13 }),
+    mkSlot(3, { svtId: 14 }),
+    mkSlot(4, { svtId: 15 }),
+    mkSlot(5, { svtId: 16 }),
+  ];
+  const resSixOwn = optimizeTeamBondCes({
+    slots: sixOwnSlots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 150,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  assert.equal(resSixOwn.supportMode, "none");
+  assert.equal(resSixOwn.activeOwnServantCount, 6);
+  assert.equal(resSixOwn.recommendations.length, 1);
+  assert.ok(resSixOwn.ownOnlyEvaluation.costUsed <= 150);
+  assert.equal(
+    resSixOwn.optimizedOwnSlots.filter((s) => s.ceId !== null).length,
+    6,
+    "All 6 own slots should receive CEs when Cost allows"
+  );
+
+  // Case 3: Incomplete team with 3 empty slots (2 own servants sitting in back row + 1 support in pos 2)
+  const sparseSlots = [
+    mkSlot(0), // empty front
+    mkSlot(1), // empty front
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3, { svtId: 11 }), // back
+    mkSlot(4, { svtId: 12 }), // back
+    mkSlot(5), // empty back
+  ];
+  const resSparseNoMove = optimizeTeamBondCes({
+    slots: sparseSlots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 114,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  // Empty slots must NEVER be assigned CEs
+  for (const s of resSparseNoMove.optimizedOwnSlots) {
+    if (!s.isSupport && !s.svtId) {
+      assert.equal(s.ceId, null, "Empty own slot must remain without CE");
+    }
+  }
+  assert.equal(
+    resSparseNoMove.optimizedOwnSlots.filter((s) => !s.isSupport && s.ceId !== null).length,
+    2
+  );
+
+  // With allowReposition: true, both back-row own servants move to front row (0, 1) for +20% outer multiplier!
+  const resSparseMove = optimizeTeamBondCes({
+    slots: sparseSlots,
+    baseBond: 1000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips,
+    costMax: 114,
+    allowReposition: true,
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+  assert.ok(
+    resSparseMove.ownOnlyEvaluation.totalBondPoints >
+      resSparseNoMove.ownOnlyEvaluation.totalBondPoints,
+    "Moving sparse own servants from back to empty front slots must boost bond"
+  );
+  assert.equal(resSparseMove.optimizedOwnSlots[2].isSupport, true);
+  assert.ok(resSparseMove.optimizedOwnSlots[0].svtId !== null);
+  assert.ok(resSparseMove.optimizedOwnSlots[1].svtId !== null);
+});
+
+test("estimateCandidateServantBond computes exact front & back bond from live team CEs and traits", () => {
+  const mkSvt = (id, traits) => ({
+    master: {
+      id,
+      collectionNo: id,
+      name: `S${id}`,
+      cnName: `S${id}`,
+      className: "saber",
+      rarity: 5,
+      cost: 16,
+      face: "",
+      bondGrowth: [],
+      traits,
+      hasCostume: false,
+      buffTags: [],
+      bondAuraBonus: 0,
+      bondEquipId: null,
+      bondEquipName: "",
+      bondEquipDetail: "",
+      bondEquipFace: "",
+    },
+    owned: true,
+    bondCategory: "active",
+    bondRank: 5,
+    bondMaxRank: 10,
+    currentBond: 0,
+    needNextLv: 1000,
+    needCurrentCap: 10000,
+    needBond15: 100000,
+    nextLevelSqReward: 0,
+    isInGameGrand: false,
+  });
+
+  const svtInTeam = mkSvt(1, ["lawful"]);
+  const svtMatching = mkSvt(2, ["lawful"]);
+  const svtNonMatching = mkSvt(3, ["chaotic"]);
+  const svtMap = new Map([
+    [1, svtInTeam],
+    [2, svtMatching],
+    [3, svtNonMatching],
+  ]);
+
+  const traitCe = {
+    id: 9404001,
+    collectionNo: 401,
+    name: "秩序20",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "trait",
+    bonusValue: 0.2,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [["lawful"]],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const teatime = {
+    id: 9403000,
+    collectionNo: 300,
+    name: "下午茶",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "support_only",
+    bonusValue: 0.05,
+    supportBonus: 0.15,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const ceMap = new Map([
+    [traitCe.id, traitCe],
+    [teatime.id, teatime],
+  ]);
+
+  const slots = [
+    mkSlot(0, { svtId: 1, ceId: traitCe.id, ceMlb: true }),
+    mkSlot(1),
+    mkSlot(2, { isSupport: true, ceId: teatime.id, ceMlb: true }), // frontline support (+4%)
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+
+  const ev = evaluateTeamBond(slots, 1000, 0, svtMap, ceMap, null);
+  assert.equal(ev.partyEnv.hasActiveTeamBonuses, true);
+
+  // Matching candidate: inner = 1 + 0.15(support) + 0.20(trait) = 1.35
+  // Front = floor(1000 * 1.24) * 1.35 = 1240 * 1.35 = 1674
+  // Back  = floor(1000 * 1.04) * 1.35 = 1040 * 1.35 = 1404
+  const estMatch = estimateCandidateServantBond(svtMatching.master, ev.partyEnv, 1000, 0);
+  assert.equal(estMatch.frontBond, 1674);
+  assert.equal(estMatch.backBond, 1404);
+  assert.deepEqual(estMatch.matchedTraitCeNames, ["秩序20"]);
+
+  // Non-matching candidate: inner = 1 + 0.15 = 1.15
+  // Front = 1240 * 1.15 = 1426, Back = 1040 * 1.15 = 1196
+  const estNoMatch = estimateCandidateServantBond(svtNonMatching.master, ev.partyEnv, 1000, 0);
+  assert.equal(estNoMatch.frontBond, 1426);
+  assert.equal(estNoMatch.backBond, 1196);
+  assert.deepEqual(estNoMatch.matchedTraitCeNames, []);
+});
+
+test("Bond Optimizer overflow-aware auto-reposition moves near-cap frontline servant to backline with explanation", () => {
+  const mkEnriched = (id, name, needCurrentCap, traits) => ({
+    master: {
+      id,
+      collectionNo: id,
+      name,
+      className: "caster",
+      rarity: 5,
+      cost: 16,
+      face: "",
+      traits,
+      bondAuraBonus: 0,
+      bondGrowth: [10000, 20000, 30000, 40000, 50000, 60000, 70000, 80000, 90000, 100000],
+      stageTraitVariants: [],
+    },
+    owned: true,
+    inStorageOnly: false,
+    isInGameGrand: false,
+    bestOwned: null,
+    bondPoints: 100000 - needCurrentCap,
+    bondRank: 9,
+    bondExceed: 0,
+    bondCap: 10,
+    bondCategory: "active",
+    needNextLv: needCurrentCap,
+    needCurrentCap,
+    needMax15: needCurrentCap,
+    rankProgress: 0.99,
+    nextLevelSqReward: 0,
+  });
+
+  // Near-cap servant in front (#0): only needs 400 bond (will overflow heavily in front OR back on baseBond=2000!)
+  // Backline servant (#3): needs 50,000 bond (gets +400 real extra bond if moved to front!)
+  const nearCapSvt = mkEnriched(101, "玉藻前", 400, ["good", "chaotic"]);
+  const frontSafeA = mkEnriched(102, "酒吞童子", 40000, ["evil"]);
+  const backFarSvt = mkEnriched(103, "女王梅芙", 50000, ["evil"]);
+
+  const svtMap = new Map([
+    [101, nearCapSvt],
+    [102, frontSafeA],
+    [103, backFarSvt],
+  ]);
+
+  const lunchtime = {
+    id: 9402000,
+    collectionNo: 200,
+    name: "迦勒底午餐时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "universal",
+    bonusValue: 0.1,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+  const teatime = {
+    id: 9403000,
+    collectionNo: 300,
+    name: "迦勒底午茶时光",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: false,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "support_only",
+    bonusValue: 0.05,
+    supportBonus: 0.15,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+  };
+
+  const slots = [
+    mkSlot(0, { svtId: 101 }), // Front #1: near-cap (400 left)
+    mkSlot(1, { svtId: 102 }), // Front #2: 40,000 left
+    mkSlot(2, { isSupport: true }), // Front #3: fixed support
+    mkSlot(3, { svtId: 103 }), // Back #4: 50,000 left
+    mkSlot(4),
+    mkSlot(5),
+  ];
+
+  const res = optimizeTeamBondCes({
+    slots,
+    baseBond: 2000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips: [lunchtime, teatime],
+    costMax: 114,
+    allowReposition: true,
+    lockedPositions: [],
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+  });
+
+  // Near-cap servant 101 MUST be automatically moved to backline (pos >= 3)
+  const topSlots = res.recommendations[0].slots;
+  const pos101 = topSlots.findIndex((s) => !s.isSupport && s.svtId === 101);
+  const pos103 = topSlots.findIndex((s) => !s.isSupport && s.svtId === 103);
+  assert.ok(pos101 >= 3, `Expected near-cap servant 101 moved to backline, got pos ${pos101}`);
+  assert.ok(pos103 >= 0 && pos103 < 3, `Expected far-from-cap servant 103 moved to frontline, got pos ${pos103}`);
+
+  // Must produce a clear overflowRepositionNote explaining the move and effective gain saved
+  assert.equal(res.overflowRepositionNotes.length, 1);
+  assert.equal(res.overflowRepositionNotes[0].svtId, 101);
+  assert.equal(res.overflowRepositionNotes[0].remainingCap, 400);
+  assert.ok(res.overflowRepositionNotes[0].effectiveGainSaved > 0);
+  assert.ok(res.recommendations[0].effectiveOwnBondPoints > res.currentEffectiveBondPoints);
+
+  // Turning off avoidOverflow reverts to pure theoretical totalBondPoints (keeps original layout since theoretical sum ties with 0 moves)
+  const resRaw = optimizeTeamBondCes({
+    slots,
+    baseBond: 2000,
+    activityBonus: 0,
+    servantMap: svtMap,
+    equips: [lunchtime, teatime],
+    costMax: 114,
+    allowReposition: true,
+    lockedPositions: [],
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+    avoidOverflow: false,
+  });
+  const pos101Raw = resRaw.recommendations[0].slots.findIndex((s) => !s.isSupport && s.svtId === 101);
+  assert.equal(pos101Raw, 0);
+  assert.equal(resRaw.overflowRepositionNotes.length, 0);
+
+  // Support-inclusive overflow boundary: servant 201 only overflows AFTER adding support Teatime (+15%)
+  // baseBond=1100, own Lunchtime (+10%) + frontline support (+4%):
+  //   Own-only front = floor(1100*1.24)*1.10 = 1364*1.10 = 1500 (<= 1520, no overflow without support!)
+  //   With support Teatime (+15%): front = 1364*1.25 = 1705 (> 1520 -> overflows 185!), back = 1144*1.25 = 1430 (no overflow!)
+  const borderSvt = mkEnriched(201, "临界从者", 1520, []);
+  const borderMap = new Map([
+    [201, borderSvt],
+    [102, frontSafeA],
+    [103, backFarSvt],
+  ]);
+  const borderSlots = [
+    mkSlot(0, { svtId: 201 }),
+    mkSlot(1, { svtId: 102 }),
+    mkSlot(2, { isSupport: true }),
+    mkSlot(3, { svtId: 103 }),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  const resBorder = optimizeTeamBondCes({
+    slots: borderSlots,
+    baseBond: 1100,
+    activityBonus: 0,
+    servantMap: borderMap,
+    equips: [lunchtime, teatime],
+    costMax: 114,
+    allowReposition: true,
+    lockedPositions: [],
+    keepNonBondCes: true,
+    useOwnedOnly: false,
+    avoidOverflow: true,
+  });
+  const pos201 = resBorder.recommendations[0].slots.findIndex((s) => !s.isSupport && s.svtId === 201);
+  assert.ok(pos201 >= 3, `Expected support-triggered borderline servant 201 moved to backline, got pos ${pos201}`);
+  assert.equal(resBorder.overflowRepositionNotes.length, 1);
+});
+
+test("stepBaseBondTier steps cleanly across canonical FGO quest base bond tiers", () => {
+  assert.equal(stepBaseBondTier(215, 1).bond, 265);
+  assert.equal(stepBaseBondTier(265, 1).bond, 315);
+  assert.equal(stepBaseBondTier(415, 1).bond, 515);
+  assert.equal(stepBaseBondTier(700, 1).bond, 715);
+  assert.equal(stepBaseBondTier(700, -1).bond, 615);
+  assert.equal(stepBaseBondTier(915, 1).bond, 1098);
+  assert.equal(stepBaseBondTier(1098, 1).bond, 1318);
+  assert.equal(stepBaseBondTier(1318, 1).bond, 1582);
+  assert.equal(stepBaseBondTier(1582, 1).bond, 1830);
+  assert.equal(stepBaseBondTier(1000, 1).bond, 1098);
+  assert.equal(stepBaseBondTier(1000, -1).bond, 915);
+  assert.equal(stepBaseBondTier(115, -1).bond, 0);
+  assert.equal(stepBaseBondTier(5436, 1).bond, 5536);
+  assert.equal(stepBaseBondTier(5536, -1).bond, 5436);
 });

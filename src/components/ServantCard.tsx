@@ -44,7 +44,13 @@ export interface Matched20CeItem {
   stageHint?: string;
 }
 
-export type PerRunBondSource = "team_slot" | "team_avg" | "quest_base" | "manual";
+export type PerRunBondSource =
+  | "team_slot"
+  | "team_ce"
+  | "event_bonus"
+  | "team_avg"
+  | "quest_base"
+  | "manual";
 
 interface ServantCardProps {
   servant: EnrichedServant;
@@ -56,6 +62,9 @@ interface ServantCardProps {
   serverMode?: ServerProgressMode;
   showBuffTags: boolean;
   perRunBond: number;
+  perRunBondFront?: number;
+  perRunBondBack?: number;
+  matchedTeamTraitCeNames?: string[];
   bondSource?: PerRunBondSource;
   plannedRuns: number;
   inTeam: boolean;
@@ -213,6 +222,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   serverMode = "cn",
   showBuffTags,
   perRunBond,
+  perRunBondFront,
+  perRunBondBack,
+  matchedTeamTraitCeNames,
   bondSource = "quest_base",
   plannedRuns,
   inTeam,
@@ -230,6 +242,10 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   const bondSourceTag =
     bondSource === "team_slot"
       ? "槽位实算"
+      : bondSource === "team_ce"
+      ? "队内礼装"
+      : bondSource === "event_bonus"
+      ? "活动加成"
       : bondSource === "team_avg"
       ? "均绊估算"
       : bondSource === "manual"
@@ -301,19 +317,72 @@ export const ServantCard: React.FC<ServantCardProps> = ({
       e
     );
   };
-  const totalPlannedBond = Math.max(0, perRunBond) * Math.max(1, plannedRuns);
+  const hasFrontBackRange =
+    (bondSource === "team_ce" || bondSource === "event_bonus") &&
+    typeof perRunBondFront === "number" &&
+    typeof perRunBondBack === "number" &&
+    perRunBondFront > 0 &&
+    perRunBondBack > 0;
+  const runsCount = Math.max(1, plannedRuns);
+  const totalPlannedBond = Math.max(0, perRunBond) * runsCount;
   const safeRuns =
     perRunBond > 0 && servant.needCurrentCap > 0
       ? Math.floor(servant.needCurrentCap / perRunBond)
       : 0;
-  const willOverflow =
+  const safeRunsFront =
+    hasFrontBackRange && servant.needCurrentCap > 0
+      ? Math.floor(servant.needCurrentCap / perRunBondFront!)
+      : safeRuns;
+  const safeRunsBack =
+    hasFrontBackRange && servant.needCurrentCap > 0
+      ? Math.floor(servant.needCurrentCap / perRunBondBack!)
+      : safeRuns;
+  const safeRunsRangeText =
+    hasFrontBackRange && safeRunsFront !== safeRunsBack
+      ? `${safeRunsFront}~${safeRunsBack}`
+      : `${safeRunsBack}`;
+
+  const wastedFront = hasFrontBackRange
+    ? runsCount * perRunBondFront! - servant.needCurrentCap
+    : totalPlannedBond - servant.needCurrentCap;
+  const wastedBack = hasFrontBackRange
+    ? runsCount * perRunBondBack! - servant.needCurrentCap
+    : totalPlannedBond - servant.needCurrentCap;
+  const willOverflowBack =
     servant.bondCategory === "active" &&
-    totalPlannedBond > 0 &&
     servant.needCurrentCap > 0 &&
-    servant.needCurrentCap < totalPlannedBond;
-  const wastedPoints = willOverflow
-    ? totalPlannedBond - servant.needCurrentCap
+    wastedBack > 0;
+  const willOverflowFrontOnly =
+    hasFrontBackRange &&
+    servant.bondCategory === "active" &&
+    servant.needCurrentCap > 0 &&
+    wastedBack <= 0 &&
+    wastedFront > 0;
+  const willOverflow = willOverflowBack || willOverflowFrontOnly;
+  const wastedPoints = willOverflowBack
+    ? wastedBack
+    : willOverflowFrontOnly
+    ? wastedFront
     : 0;
+  const wastedRangeText =
+    hasFrontBackRange && willOverflowBack && wastedFront !== wastedBack
+      ? `${wastedBack.toLocaleString()}~${wastedFront.toLocaleString()}`
+      : wastedPoints.toLocaleString();
+
+  const teamCeTooltip = hasFrontBackRange
+    ? `${
+        bondSource === "event_bonus"
+          ? "按当前活动加成实时计算"
+          : "按当前配队礼装实时计算"
+      }（× ${runsCount} 次）：\n前排单次 ${perRunBondFront!.toLocaleString()}（可蹭 ${safeRunsFront} 次）｜后排单次 ${perRunBondBack!.toLocaleString()}（可蹭 ${safeRunsBack} 次）${
+        matchedTeamTraitCeNames && matchedTeamTraitCeNames.length > 0
+          ? `\n命中队内特性礼装：${matchedTeamTraitCeNames.join("、")}`
+          : bondSource === "event_bonus"
+          ? "\n当前配队暂无礼装，仅计入活动加成"
+          : "\n未命中队内特性礼装（仅吃通用/助战/光环）"
+      }`
+    : `按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${runsCount} 次估算`;
+
   const nearHarvest = isNearHarvest(servant, perRunBond, plannedRuns);
 
   const classLabel = getClassDisplayLabel(master.className);
@@ -1064,13 +1133,21 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             <span style={{ color: "var(--accent-gold)" }}>全队+25%</span>
           ) : servant.bondCategory === "capped" ? (
             <span style={{ color: "var(--status-danger)" }}>会溢出</span>
-          ) : willOverflow ? (
-            <div
-              className="leading-tight"
-              title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${plannedRuns} 次估算`}
-            >
+          ) : willOverflowFrontOnly ? (
+            <div className="leading-tight" title={teamCeTooltip}>
               <div className="font-medium" style={{ color: "var(--status-warn)" }}>
-                溢出 {wastedPoints.toLocaleString()} 点
+                后安全({safeRunsBack}次) / 前溢
+              </div>
+              {bondSourceTag && (
+                <div className="text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
+                  {bondSourceTag}
+                </div>
+              )}
+            </div>
+          ) : willOverflow ? (
+            <div className="leading-tight" title={teamCeTooltip}>
+              <div className="font-medium" style={{ color: "var(--status-warn)" }}>
+                溢出 {wastedRangeText} 点
               </div>
               {bondSourceTag && (
                 <div className="text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
@@ -1079,12 +1156,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               )}
             </div>
           ) : perRunBond > 0 ? (
-            <div
-              className="leading-tight"
-              title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）估算`}
-            >
+            <div className="leading-tight" title={teamCeTooltip}>
               <div style={{ color: "var(--status-safe)" }}>
-                安全 · {safeRuns} 次
+                安全 · {safeRunsRangeText} 次
               </div>
               {bondSourceTag && (
                 <div className="text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
@@ -1431,14 +1505,26 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               >
                 已满{servant.bondCap}绊上限 · 可梦火
               </span>
+            ) : willOverflowFrontOnly ? (
+              <span
+                className="inline-flex items-center gap-0.5 font-medium"
+                style={{ color: "var(--status-warn)" }}
+                title={teamCeTooltip}
+              >
+                <AlertTriangle className="w-3 h-3" />
+                后排安全({safeRunsBack}次) · 前排将溢出
+                {bondSourceTag && (
+                  <span className="text-[10px] opacity-75">({bondSourceTag})</span>
+                )}
+              </span>
             ) : willOverflow ? (
               <span
                 className="inline-flex items-center gap-0.5 font-medium"
                 style={{ color: "var(--status-warn)" }}
-                title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）× ${plannedRuns} 次估算`}
+                title={teamCeTooltip}
               >
                 <AlertTriangle className="w-3 h-3" />
-                将溢出 {wastedPoints.toLocaleString()}
+                将溢出 {wastedRangeText}
                 {bondSourceTag && (
                   <span className="text-[10px] opacity-75">({bondSourceTag})</span>
                 )}
@@ -1447,9 +1533,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               <span
                 className="font-medium"
                 style={{ color: "var(--status-safe)" }}
-                title={`按单次 ${perRunBond.toLocaleString()}（${bondSourceTag || "基础羁绊"}）估算`}
+                title={teamCeTooltip}
               >
-                安全 · 可蹭 {safeRuns} 次
+                安全 · 可蹭 {safeRunsRangeText} 次
                 {bondSourceTag && (
                   <span className="ml-1 text-[10px] opacity-75">({bondSourceTag})</span>
                 )}

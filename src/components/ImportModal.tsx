@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -24,7 +24,10 @@ import {
 } from "lucide-react";
 import {
   AccountSnapshotSummary,
+  AdbCertInstallResult,
+  AdbDeviceHealth,
   AdbDiscovery,
+  AdbSetProxyResult,
   AppSettings,
   ImportHistoryItem,
   ParsedAccount,
@@ -51,6 +54,17 @@ function writePostCaptureMode(mode: PostCaptureMode) {
   try {
     localStorage.setItem(POST_CAPTURE_MODE_KEY, mode);
   } catch {}
+}
+
+function formatFgoPackageLabel(pkg: string): string {
+  if (pkg === "com.bilibili.fatego" || pkg === "com.bilibili.fgo") return "国服 FGO";
+  if (pkg.startsWith("com.bilibili.fatego.") || pkg.startsWith("com.bilibili.fgo.")) {
+    return `国服渠道 FGO (${pkg.split(".").pop()})`;
+  }
+  if (pkg === "com.aniplex.fategrandorder") return "日服 FGO";
+  if (pkg === "com.aniplex.fategrandorder.en") return "美服 FGO";
+  if (pkg === "com.komoe.fgomycard" || pkg === "com.xiaomeng.fategrandorder") return "繁中服 FGO";
+  return pkg;
 }
 
 interface ImportModalProps {
@@ -87,8 +101,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [postCaptureMode, setPostCaptureMode] = useState<PostCaptureMode>(() =>
     readPostCaptureMode()
   );
+  const [selectedCaptureMode, setSelectedCaptureMode] = useState<"auto_stop" | "keep_live">(() => {
+    const saved = readPostCaptureMode();
+    return saved === "keep_live" ? "keep_live" : "auto_stop";
+  });
   const [adbInfo, setAdbInfo] = useState<AdbDiscovery | null>(null);
   const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const selectedSerialRef = useRef<string>("");
+  const healthReqSeqRef = useRef(0);
+  const [refreshingAdb, setRefreshingAdb] = useState(false);
+  const [deviceHealth, setDeviceHealth] = useState<AdbDeviceHealth | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [pendingFgoRestartPkgs, setPendingFgoRestartPkgs] = useState<string[]>([]);
+
+  useEffect(() => {
+    selectedSerialRef.current = selectedSerial;
+  }, [selectedSerial]);
   const [history, setHistory] = useState<ImportHistoryItem[]>([]);
   const [snapshots, setSnapshots] = useState<AccountSnapshotSummary[]>([]);
   const [rawPacketMeta, setRawPacketMeta] = useState<RawPacketMeta | null>(null);
@@ -100,13 +128,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   const loadState = async () => {
     try {
-      const [s, p, h, snaps, ws, adb, rawMeta] = await Promise.all([
+      const [s, p, h, snaps, ws, rawMeta] = await Promise.all([
         invoke<AppSettings>("get_settings"),
         invoke<ProxyStatus>("get_proxy_status"),
         invoke<ImportHistoryItem[]>("get_import_history"),
         invoke<AccountSnapshotSummary[]>("list_account_snapshots"),
         invoke<WatcherStatus>("get_watcher_status"),
-        invoke<AdbDiscovery>("adb_discover", { customAdb: null }),
         invoke<RawPacketMeta | null>("get_raw_packet_meta"),
       ]);
       setSettings(s);
@@ -114,22 +141,46 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setHistory(h);
       setSnapshots(snaps);
       setWatcherStatus(ws);
-      setAdbInfo(adb);
       setRawPacketMeta(rawMeta);
-      if (
-        adb.devices.length > 0 &&
-        (!selectedSerial || !adb.devices.some((d) => d.serial === selectedSerial))
-      ) {
-        setSelectedSerial(adb.devices[0].serial);
-      }
       if (p.restoreWarnings && p.restoreWarnings.length > 0) {
         setMessage({
           type: "err",
           text: `上次退出或停止代理时存在未恢复设备：${p.restoreWarnings.join("；")}`,
         });
       }
+      // Run ADB discovery independently so opening the modal is instant
+      void handleRefreshAdb();
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
+    }
+  };
+
+  const refreshDeviceHealth = async (serial: string) => {
+    const reqId = ++healthReqSeqRef.current;
+    if (!serial) {
+      setDeviceHealth(null);
+      setHealthLoading(false);
+      return;
+    }
+    try {
+      setHealthLoading(true);
+      const health = await invoke<AdbDeviceHealth>("adb_check_device_health", {
+        serial,
+        customAdb: null,
+      });
+      // Ignore stale responses if user switched device or triggered a newer check while in-flight
+      if (reqId !== healthReqSeqRef.current || selectedSerialRef.current !== serial) {
+        return;
+      }
+      setDeviceHealth(health);
+    } catch {
+      if (reqId === healthReqSeqRef.current && selectedSerialRef.current === serial) {
+        setDeviceHealth(null);
+      }
+    } finally {
+      if (reqId === healthReqSeqRef.current) {
+        setHealthLoading(false);
+      }
     }
   };
 
@@ -137,10 +188,23 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     if (isOpen) {
       setMessage(null);
       setProxyError(null);
-      setPostCaptureMode(readPostCaptureMode());
+      const savedMode = readPostCaptureMode();
+      setPostCaptureMode(savedMode);
+      if (savedMode === "auto_stop" || savedMode === "keep_live") {
+        setSelectedCaptureMode(savedMode);
+      }
       loadState();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (selectedSerial) {
+      refreshDeviceHealth(selectedSerial);
+    } else {
+      setDeviceHealth(null);
+    }
+  }, [isOpen, selectedSerial]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -156,6 +220,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         setProxyStatus((prev) =>
           prev ? { ...prev, tlsHandshakeFailed: ev.payload } : prev
         );
+        const curSerial = selectedSerialRef.current;
+        if (ev.payload && curSerial) {
+          void refreshDeviceHealth(curSerial);
+        }
       }),
       listen<ProxyStatus>("proxy-status-changed", (ev) => {
         if (disposed) return;
@@ -187,6 +255,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           `最近局后增量同步：御主 ${ev.payload.userInfo.name}（${ev.payload.importedAt}）`
         );
       }),
+      listen<{ accountKey: string; masterName: string; importedAt: string }>(
+        "proxy-background-incremental",
+        (ev) => {
+          if (disposed) return;
+          setProxyError(null);
+          setLastIncrementalHint(
+            `后台静默增量同步：御主 ${ev.payload.masterName}（${ev.payload.importedAt}，当前界面未切换）`
+          );
+        }
+      ),
       listen<ParsedAccount>("account-updated", () => {
         if (disposed) return;
         loadState();
@@ -393,6 +471,46 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     }
   };
 
+  const handlePickCustomAdb = async () => {
+    try {
+      const selected = await open({
+        multiple: false,
+        title: "选择模拟器目录下的 adb.exe（如 MuMu / 雷电安装目录）",
+        filters: [{ name: "ADB Executable", extensions: ["exe"] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+      setBusy(true);
+      setMessage(null);
+      const updated = await invoke<AppSettings>("patch_settings", {
+        patch: { customAdbPath: selected },
+      });
+      setSettings(updated);
+      setMessage({ type: "ok", text: `已指定 ADB 路径：${selected}` });
+      await handleRefreshAdb();
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetCustomAdb = async () => {
+    try {
+      setBusy(true);
+      setMessage(null);
+      const updated = await invoke<AppSettings>("patch_settings", {
+        patch: { customAdbPath: "" },
+      });
+      setSettings(updated);
+      setMessage({ type: "ok", text: "已恢复自动检测模拟器 ADB 路径" });
+      await handleRefreshAdb();
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleExportCert = async () => {
     try {
       const dest = await save({
@@ -408,19 +526,47 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   const handleRefreshAdb = async () => {
+    if (refreshingAdb) return;
     try {
+      setRefreshingAdb(true);
       const adb = await invoke<AdbDiscovery>("adb_discover", {
         customAdb: null,
       });
       setAdbInfo(adb);
+      const prevSerial = selectedSerialRef.current;
+      let nextSerial = prevSerial;
       if (
         adb.devices.length > 0 &&
-        (!selectedSerial || !adb.devices.some((d) => d.serial === selectedSerial))
+        (!nextSerial || !adb.devices.some((d) => d.serial === nextSerial))
       ) {
-        setSelectedSerial(adb.devices[0].serial);
+        nextSerial = adb.devices[0].serial;
+        selectedSerialRef.current = nextSerial;
+        setSelectedSerial(nextSerial);
+      } else if (adb.devices.length === 0) {
+        nextSerial = "";
+        selectedSerialRef.current = "";
+        setSelectedSerial("");
+        setDeviceHealth(null);
+        return;
+      }
+      // If serial changed, the [isOpen, selectedSerial] effect triggers health check once;
+      // only invoke directly here when serial stayed identical (explicit refresh).
+      if (nextSerial && nextSerial === prevSerial) {
+        await refreshDeviceHealth(nextSerial);
       }
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
+    } finally {
+      setRefreshingAdb(false);
+    }
+  };
+
+  const handleSelectCaptureMode = (mode: "auto_stop" | "keep_live") => {
+    setSelectedCaptureMode(mode);
+    // If proxy is already active on this device, apply the post-capture behavior immediately
+    if (proxyStatus?.running && proxyStatus.managedDevices?.includes(selectedSerial)) {
+      writePostCaptureMode(mode);
+      setPostCaptureMode(mode);
     }
   };
 
@@ -430,8 +576,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setBusy(true);
       setMessage(null);
       setProxyError(null);
+      setPendingFgoRestartPkgs([]);
       writePostCaptureMode(mode);
       setPostCaptureMode(mode);
+      setSelectedCaptureMode(mode);
       let st = proxyStatus;
       if (!st?.running) {
         await invoke("patch_settings", { patch: { proxyPort: settings.proxyPort } });
@@ -441,24 +589,33 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         setProxyStatus(st);
       }
       const addr = `${st.lanIp}:${st.port}`;
-      const setupDetail = await invoke<string>("adb_set_proxy", {
+      const res = await invoke<AdbSetProxyResult>("adb_set_proxy", {
         serial: selectedSerial,
         proxyAddr: addr,
         customAdb: null,
       });
       const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
       setProxyStatus(updatedSt);
-      const detailSuffix = setupDetail ? `（${setupDetail}）` : "";
-      setMessage({
-        type: "ok",
-        text:
-          mode === "auto_stop"
-            ? `已连接 ${selectedSerial}${detailSuffix}，打开 FGO 登录同步完成后将自动关闭代理并恢复直连。`
-            : `已连接 ${selectedSerial}${detailSuffix}，登录同步完成后将保持代理开启，后续刷本自动实时增量同步。`,
-      });
-      handleRefreshAdb();
+      const detailSuffix = res.summary ? `（${res.summary}）` : "";
+      if (res.certAutoInstalled && res.runningFgoPackages.length > 0) {
+        setPendingFgoRestartPkgs(res.runningFgoPackages);
+        setMessage({
+          type: "ok",
+          text: `已连接 ${selectedSerial}${detailSuffix}。检测到 FGO 已在运行，请点下方「一键重启 FGO」使新注入证书生效！`,
+        });
+      } else {
+        setMessage({
+          type: "ok",
+          text:
+            mode === "auto_stop"
+              ? `已连接 ${selectedSerial}${detailSuffix}，打开 FGO 登录同步完成后将自动关闭代理并恢复直连。`
+              : `已连接 ${selectedSerial}${detailSuffix}，登录同步完成后将保持代理开启，后续刷本自动实时增量同步。`,
+        });
+      }
+      await handleRefreshAdb();
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
+      await handleRefreshAdb();
     } finally {
       setBusy(false);
     }
@@ -469,6 +626,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setBusy(true);
       setMessage(null);
       setProxyError(null);
+      setPendingFgoRestartPkgs([]);
       const hadManaged = (proxyStatus?.managedDevices?.length ?? 0) > 0;
       const wasRunning = Boolean(proxyStatus?.running);
       // Backend stop_proxy ONLY restores devices that this app actually took over,
@@ -533,6 +691,45 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     adbInfo?.devices[0] ??
     null;
 
+  const isSelectedConnected = Boolean(
+    proxyStatus?.running &&
+      selectedDevice?.currentProxy &&
+      (proxyStatus.managedDevices?.includes(selectedDevice.serial) ||
+        selectedDevice.currentProxy.endsWith(`:${proxyStatus.port}`))
+  );
+
+  const effectiveRestartPkgs =
+    pendingFgoRestartPkgs.length > 0
+      ? pendingFgoRestartPkgs
+      : proxyStatus?.tlsHandshakeFailed &&
+        deviceHealth?.certInstalled &&
+        deviceHealth.runningFgoPackages.length > 0
+      ? deviceHealth.runningFgoPackages
+      : [];
+
+  const handleAdbDisconnectCurrentDevice = async () => {
+    const targetSerial = selectedDevice?.serial || selectedSerial;
+    if (!targetSerial) return;
+    try {
+      setBusy(true);
+      setMessage(null);
+      setProxyError(null);
+      setPendingFgoRestartPkgs([]);
+      const res = await invoke<string>("adb_clear_proxy", {
+        serial: targetSerial,
+        customAdb: null,
+      });
+      const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
+      setProxyStatus(updatedSt);
+      await handleRefreshAdb();
+      setMessage({ type: "ok", text: `${res}（其他已连接设备保持代理运行）` });
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAdbForceClearProxy = async () => {
     const targetSerial = selectedDevice?.serial || selectedSerial;
     if (!targetSerial) return;
@@ -560,11 +757,41 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     try {
       setBusy(true);
       setMessage(null);
-      const res = await invoke<string>("adb_install_system_cert", {
+      const res = await invoke<AdbCertInstallResult>("adb_install_system_cert", {
         serial: selectedSerial,
         customAdb: null,
       });
+      if (res.runningFgoPackages.length > 0) {
+        setPendingFgoRestartPkgs(res.runningFgoPackages);
+      } else {
+        setPendingFgoRestartPkgs([]);
+      }
+      const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
+      setProxyStatus(updatedSt);
+      setMessage({ type: "ok", text: res.message });
+      await handleRefreshAdb();
+    } catch (e) {
+      setMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestartFgo = async (pkg: string) => {
+    if (!selectedSerial || !pkg) return;
+    try {
+      setBusy(true);
+      setMessage(null);
+      const res = await invoke<string>("adb_restart_fgo", {
+        serial: selectedSerial,
+        packageName: pkg,
+        customAdb: null,
+      });
+      setPendingFgoRestartPkgs((prev) => prev.filter((p) => p !== pkg));
+      const updatedSt = await invoke<ProxyStatus>("get_proxy_status");
+      setProxyStatus(updatedSt);
       setMessage({ type: "ok", text: res });
+      await refreshDeviceHealth(selectedSerial);
     } catch (e) {
       setMessage({ type: "err", text: String(e) });
     } finally {
@@ -775,12 +1002,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     )}
                   </div>
                   <button
+                    type="button"
+                    disabled={refreshingAdb}
                     onClick={handleRefreshAdb}
-                    className="inline-flex items-center gap-1 text-xs hover:underline"
+                    className="inline-flex items-center gap-1 text-xs hover:underline disabled:opacity-50 cursor-pointer"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    刷新设备
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingAdb ? "animate-spin" : ""}`} />
+                    {refreshingAdb ? "刷新中..." : "刷新设备"}
                   </button>
                 </div>
 
@@ -788,7 +1017,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   <div className="space-y-2.5">
                     <select
                       value={selectedSerial}
-                      onChange={(e) => setSelectedSerial(e.target.value)}
+                      onChange={(e) => {
+                        setPendingFgoRestartPkgs([]);
+                        setSelectedSerial(e.target.value);
+                      }}
                       className="w-full rounded-lg chaldea-input px-3 py-2 text-xs"
                     >
                       {adbInfo.devices.map((d) => (
@@ -798,6 +1030,90 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                         </option>
                       ))}
                     </select>
+
+                    {/* Compact 3-item live health strip */}
+                    <div
+                      className="grid grid-cols-3 gap-2 rounded-lg p-2 border text-[11px]"
+                      style={{
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span style={{ color: "var(--text-muted)" }}>1. 本地代理</span>
+                        <span
+                          className="font-semibold truncate"
+                          style={{
+                            color: proxyStatus?.running
+                              ? "var(--status-safe)"
+                              : "var(--text-secondary)",
+                          }}
+                        >
+                          {proxyStatus?.running
+                            ? `监听中 :${proxyStatus.port}`
+                            : "未启动"}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span style={{ color: "var(--text-muted)" }}>2. 系统证书</span>
+                        <span
+                          className="font-semibold truncate"
+                          style={{
+                            color: healthLoading
+                              ? "var(--text-secondary)"
+                              : deviceHealth?.certInstalled
+                              ? "var(--status-safe)"
+                              : "var(--status-warn)",
+                          }}
+                          title={
+                            deviceHealth?.certCheckError ??
+                            (deviceHealth?.certInstalled
+                              ? "系统证书已就绪"
+                              : "未检测到系统证书，点击下方按钮时将自动注入")
+                          }
+                        >
+                          {healthLoading
+                            ? "检测中..."
+                            : deviceHealth?.certInstalled
+                            ? "已就绪"
+                            : "未安装（自动补装）"}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span style={{ color: "var(--text-muted)" }}>3. 模拟器通道</span>
+                        <span
+                          className="font-semibold truncate"
+                          style={{
+                            color:
+                              isSelectedConnected &&
+                              (!deviceHealth?.isLocalEmulator ||
+                                deviceHealth?.reverseActive ||
+                                !selectedDevice?.currentProxy.startsWith("127.0.0.1:"))
+                                ? "var(--status-safe)"
+                                : selectedDevice?.currentProxy
+                                ? "var(--status-warn)"
+                                : "var(--text-secondary)",
+                          }}
+                          title={
+                            selectedDevice?.currentProxy
+                              ? `当前代理：${selectedDevice.currentProxy}`
+                              : "当前直连"
+                          }
+                        >
+                          {isSelectedConnected
+                            ? selectedDevice?.currentProxy.startsWith("127.0.0.1:")
+                              ? deviceHealth?.reverseActive
+                                ? "本机隧道畅通"
+                                : "隧道待重连"
+                              : "局域网已连接"
+                            : selectedDevice?.currentProxy
+                            ? "残留代理"
+                            : "直连"}
+                        </span>
+                      </div>
+                    </div>
 
                     {selectedDevice?.currentProxy && !proxyStatus?.running && (
                       <div
@@ -829,72 +1145,152 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <button
-                        disabled={busy}
-                        onClick={() => handleAdbEnableProxy("auto_stop")}
-                        className="py-2 px-3 rounded-lg font-semibold text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
-                        style={
-                          proxyStatus?.running && postCaptureMode === "auto_stop"
-                            ? {
-                                background: "var(--accent-gold)",
-                                borderColor: "var(--accent-gold)",
-                                color: "var(--accent-gold-ink)",
-                              }
-                            : {
-                                background: "var(--accent-gold-bg)",
-                                borderColor: "var(--accent-gold-border)",
-                                color: "var(--accent-gold)",
-                              }
-                        }
+                    {/* Post-capture mode selector + single primary 1-click button */}
+                    <div className="space-y-2">
+                      <div
+                        className="grid grid-cols-2 gap-1.5 p-1 rounded-lg border"
+                        style={{
+                          background: "var(--bg-control)",
+                          borderColor: "var(--border-subtle)",
+                        }}
                       >
-                        {proxyStatus?.running && postCaptureMode === "auto_stop" && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" />
-                        )}
-                        抓包后自动关闭
-                      </button>
-                      <button
-                        disabled={busy}
-                        onClick={() => handleAdbEnableProxy("keep_live")}
-                        className="py-2 px-3 rounded-lg font-semibold text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
-                        style={
-                          proxyStatus?.running && postCaptureMode === "keep_live"
-                            ? {
-                                background: "var(--status-safe)",
-                                borderColor: "var(--status-safe)",
-                                color: "#ffffff",
-                              }
-                            : {
-                                background: "var(--status-safe-bg)",
-                                borderColor: "var(--status-safe)",
-                                color: "var(--status-safe)",
-                              }
-                        }
-                      >
-                        {proxyStatus?.running && postCaptureMode === "keep_live" && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" />
-                        )}
-                        抓包后保持代理（实时同步）
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleSelectCaptureMode("auto_stop")}
+                          className="py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors duration-150 cursor-pointer"
+                          style={
+                            selectedCaptureMode === "auto_stop"
+                              ? {
+                                  background: "var(--bg-card)",
+                                  color: "var(--accent-gold)",
+                                  boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
+                                }
+                              : {
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          单次同步 · 抓完自动关代理
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleSelectCaptureMode("keep_live")}
+                          className="py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors duration-150 cursor-pointer"
+                          style={
+                            selectedCaptureMode === "keep_live"
+                              ? {
+                                  background: "var(--bg-card)",
+                                  color: "var(--status-safe)",
+                                  boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
+                                }
+                              : {
+                                  color: "var(--text-secondary)",
+                                }
+                          }
+                        >
+                          实时同步 · 保持代理挂机刷本
+                        </button>
+                      </div>
 
-                    {(proxyStatus?.running ||
-                      (proxyStatus?.managedDevices?.length ?? 0) > 0 ||
-                      Boolean(selectedDevice?.currentProxy)) && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        {(proxyStatus?.running ||
-                          (proxyStatus?.managedDevices?.length ?? 0) > 0) && (
+                      {!isSelectedConnected ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleAdbEnableProxy(selectedCaptureMode)}
+                          className="w-full py-2.5 px-4 rounded-lg font-semibold text-xs border transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+                          style={
+                            selectedCaptureMode === "keep_live"
+                              ? {
+                                  background: "var(--status-safe)",
+                                  borderColor: "var(--status-safe)",
+                                  color: "#ffffff",
+                                }
+                              : {
+                                  background: "var(--accent-gold)",
+                                  borderColor: "var(--accent-gold)",
+                                  color: "var(--accent-gold-ink)",
+                                }
+                          }
+                        >
+                          <Radio className="w-3.5 h-3.5 shrink-0" />
+                          {busy
+                            ? "正在检测证书、建立隧道并验证连通性..."
+                            : selectedCaptureMode === "keep_live"
+                            ? "一键准备并开始实时抓包"
+                            : "一键准备并开始抓包"}
+                        </button>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
+                            type="button"
                             disabled={busy}
                             onClick={handleAdbClearProxy}
-                            className="px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            className="flex-1 min-w-[140px] py-2 px-3.5 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
                             style={{
                               background: "var(--bg-control)",
                               borderColor: "var(--border-subtle)",
                               color: "var(--text-primary)",
                             }}
                           >
-                            停止代理
+                            {(proxyStatus?.managedDevices?.length ?? 0) >= 2
+                              ? `停止全部代理（${proxyStatus!.managedDevices!.length}台）`
+                              : "停止代理并恢复直连"}
+                          </button>
+                          {(proxyStatus?.managedDevices?.length ?? 0) >= 2 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={handleAdbDisconnectCurrentDevice}
+                              title={`仅恢复当前选中设备（${selectedDevice?.serial}）直连，保持其他模拟器继续抓包`}
+                              className="px-3 py-2 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                              style={{
+                                background: "var(--bg-control)",
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              仅断开当前设备
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleEnterLightweightMode}
+                            title="销毁界面释放 WebView2 内存，后台继续抓包"
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            style={{
+                              background: "var(--accent-cyan-bg)",
+                              borderColor: "var(--accent-cyan-border)",
+                              color: "var(--accent-cyan)",
+                            }}
+                          >
+                            <Feather className="w-3.5 h-3.5 shrink-0" />
+                            进入轻量模式挂机
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Secondary recovery actions (shown only when useful) */}
+                    {(Boolean(selectedDevice?.currentProxy) ||
+                      (proxyStatus?.running && !isSelectedConnected) ||
+                      !deviceHealth?.certInstalled) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {proxyStatus?.running && !isSelectedConnected && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleAdbClearProxy}
+                            className="px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            停止本地代理
                           </button>
                         )}
                         {selectedDevice?.currentProxy && (
@@ -910,23 +1306,23 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                               color: "var(--text-secondary)",
                             }}
                           >
-                            清除代理 / 恢复直连
+                            紧急恢复直连
                           </button>
                         )}
-                        {proxyStatus?.running && (
+                        {!deviceHealth?.certInstalled && !healthLoading && (
                           <button
+                            type="button"
                             disabled={busy}
-                            onClick={handleEnterLightweightMode}
-                            title="销毁界面释放 WebView2 内存，后台继续抓包"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                            onClick={handleAdbInstallCert}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
                             style={{
-                              background: "var(--accent-cyan-bg)",
-                              borderColor: "var(--accent-cyan-border)",
-                              color: "var(--accent-cyan)",
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
                             }}
                           >
-                            <Feather className="w-3.5 h-3.5 shrink-0" />
-                            进入轻量模式挂机
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            单独注入系统证书
                           </button>
                         )}
                       </div>
@@ -935,7 +1331,47 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 ) : (
                   <div className="space-y-2">
                     <div className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                      未检测到在线安卓模拟器（支持 MuMu / 雷电 / 夜神 / 蓝叠 / USB 真机）。启动模拟器后点右上角「刷新设备」，或展开下方手机同 Wi-Fi 手动连接。
+                      未检测到在线安卓模拟器（支持 MuMu / 雷电 / 夜神 / 蓝叠 / USB 真机）。请确认模拟器已开启「ADB 调试」后点右上角「刷新设备」，若模拟器装在非常规目录也可手动指定 adb.exe。
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handlePickCustomAdb}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                        style={{
+                          background: "var(--bg-control)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <Terminal className="w-3.5 h-3.5 shrink-0" />
+                        手动指定 adb.exe
+                      </button>
+                      {settings.customAdbPath && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleResetCustomAdb}
+                          className="px-2.5 py-1.5 rounded-lg text-xs border transition-colors duration-150 disabled:opacity-50 cursor-pointer"
+                          style={{
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          恢复自动检测
+                        </button>
+                      )}
+                      {adbInfo?.adbPath && (
+                        <span
+                          className="text-[11px] truncate max-w-full"
+                          style={{ color: "var(--text-muted)" }}
+                          title={adbInfo.adbPath}
+                        >
+                          当前 ADB：{adbInfo.adbPath}
+                        </span>
+                      )}
                     </div>
                     {proxyStatus?.running && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -997,7 +1433,44 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   </div>
                 )}
 
-                {proxyStatus?.tlsHandshakeFailed && (
+                {effectiveRestartPkgs.length > 0 && (
+                  <div
+                    className="rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border"
+                    style={{
+                      background: "var(--accent-gold-bg)",
+                      borderColor: "var(--accent-gold-border)",
+                    }}
+                  >
+                    <div
+                      className="text-xs flex items-start gap-2 font-medium leading-relaxed"
+                      style={{ color: "var(--accent-gold)" }}
+                    >
+                      <RotateCcw className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>
+                        系统证书已就绪，但 FGO 在证书注入前已启动（正在运行的进程不会加载新证书，会提示无法连接），重启游戏即可生效。
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {effectiveRestartPkgs.map((pkg) => (
+                        <button
+                          key={pkg}
+                          type="button"
+                          disabled={busy || !selectedSerial}
+                          onClick={() => handleRestartFgo(pkg)}
+                          className="px-3 py-1.5 rounded-lg font-semibold text-xs shrink-0 disabled:opacity-50 cursor-pointer"
+                          style={{
+                            background: "var(--accent-gold)",
+                            color: "var(--accent-gold-ink)",
+                          }}
+                        >
+                          一键重启 {formatFgoPackageLabel(pkg)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {proxyStatus?.tlsHandshakeFailed && effectiveRestartPkgs.length === 0 && (
                   <div
                     className="rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 border"
                     style={{
@@ -1007,15 +1480,19 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   >
                     <div className="text-xs flex items-center gap-2 font-medium" style={{ color: "var(--accent-gold)" }}>
                       <ShieldCheck className="w-4 h-4 shrink-0" />
-                      <span>首次抓包需信任本机证书（装一次永久有效）</span>
+                      <span>
+                        {deviceHealth?.certInstalled
+                          ? "证书已存在，若仍握手失败请完全关闭 FGO 后重新打开"
+                          : "检测到 HTTPS 握手失败：模拟器尚未信任本机系统证书"}
+                      </span>
                     </div>
                     <button
                       disabled={busy || !selectedSerial}
                       onClick={handleAdbInstallCert}
-                      className="px-3 py-1.5 rounded-lg font-semibold text-xs shrink-0 disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg font-semibold text-xs shrink-0 disabled:opacity-50 cursor-pointer"
                       style={{ background: "var(--accent-gold)", color: "var(--accent-gold-ink)" }}
                     >
-                      一键安装证书
+                      {deviceHealth?.certInstalled ? "重新注入证书并修复隧道" : "一键注入证书并恢复隧道"}
                     </button>
                   </div>
                 )}
@@ -1043,7 +1520,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                    提示：点击上方任意抓包模式时会自动检测并注入系统证书（重启模拟器后也会自动补装），本地模拟器优先走 adb reverse 本机隧道（切 Wi-Fi 不断线）；游戏内「个人空间 → 返回标题界面」即可触发完整同步，关闭本软件时自动撤销代理。
+                    提示：点击一键抓包时会自动检测并注入系统证书（兼容雷电 / MuMu / 夜神 / Android 14–15，系统盘只读时自动使用内存挂载），并先实测隧道连通再写入代理防止断网；游戏内「个人空间 → 返回标题界面」即可触发完整同步，关闭本软件时自动撤销代理。
                   </p>
                 </div>
               </div>
@@ -1057,13 +1534,60 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 >
                   <span className="inline-flex items-center gap-2">
                     <Smartphone className="w-3.5 h-3.5" style={{ color: "var(--accent-cyan)" }} />
-                    同 Wi-Fi 手机（iPhone）或手动配置端口
+                    同 Wi-Fi 手机（iPhone）、手动端口或指定 ADB 路径
                   </span>
                   {showManualGuide ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                 </button>
 
                 {showManualGuide && proxyStatus && (
                   <div className="px-4 pb-3.5 pt-2 border-t chaldea-divider space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b chaldea-divider">
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                        <Terminal className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
+                        <span style={{ color: "var(--text-secondary)" }} className="shrink-0">
+                          ADB 程序
+                        </span>
+                        <code
+                          className="px-1.5 py-0.5 rounded text-[11px] truncate max-w-[260px]"
+                          style={{ background: "var(--bg-control)", color: "var(--text-primary)" }}
+                          title={settings.customAdbPath || adbInfo?.adbPath || "未检测到 adb.exe"}
+                        >
+                          {settings.customAdbPath
+                            ? `手动：${settings.customAdbPath}`
+                            : adbInfo?.adbPath || "未检测到"}
+                        </code>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handlePickCustomAdb}
+                          className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer disabled:opacity-50"
+                          style={{
+                            background: "var(--bg-control)",
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          指定 adb.exe
+                        </button>
+                        {settings.customAdbPath && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleResetCustomAdb}
+                            className="px-2 py-1 rounded-lg border text-xs cursor-pointer disabled:opacity-50"
+                            style={{
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            自动
+                          </button>
+                        )}
+                      </div>
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span style={{ color: "var(--text-secondary)" }}>局域网地址</span>

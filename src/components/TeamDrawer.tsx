@@ -19,6 +19,8 @@ import {
   ChevronUp,
   UserMinus,
   Flame,
+  Wand2,
+  Undo2,
 } from "lucide-react";
 import {
   CeHolding,
@@ -40,10 +42,12 @@ import {
   normalizeServantId,
   normalizeTeamOwnCesToInventory,
   reconcileOwnSlotsAfterSupportChange,
+  stepBaseBondTier,
   swapTeamServantsOnly,
 } from "../utils/bondCalc";
 import { CePickerModal } from "./CePickerModal";
 import { QuestPickerModal } from "./QuestPickerModal";
+import { BondOptimizerModal } from "./BondOptimizerModal";
 import {
   ServantQuickPicker,
   ServantQuickPickerAnchor,
@@ -151,6 +155,11 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   const [teamName, setTeamName] = useState("");
   const [saving, setSaving] = useState(false);
   const [questPickerOpen, setQuestPickerOpen] = useState(false);
+  const [optimizerOpen, setOptimizerOpen] = useState(false);
+  const [optimizerUndoState, setOptimizerUndoState] = useState<{
+    prevSlots: CustomTeamSlot[];
+    appliedLabel: string;
+  } | null>(null);
   const [eventPickerOpen, setEventPickerOpen] = useState(false);
   const [eventSearch, setEventSearch] = useState("");
   const [eventLimit, setEventLimit] = useState(60);
@@ -952,19 +961,80 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   "选关卡"
                 )}
               </button>
-              <input
-                type="number"
-                min={0}
-                step={100}
-                value={baseBond}
-                onChange={(e) => {
-                  onChangeBaseBond(Math.max(0, Number(e.target.value) || 0));
-                }}
-                onBlur={() => onFlushBaseBond?.()}
-                title="关卡基础羁绊值（可手动修改或点左侧选关卡）"
-                className="w-18 rounded-lg chaldea-input px-1.5 py-0.5 font-semibold text-xs"
-                style={{ color: "var(--accent-gold)" }}
-              />
+              {(() => {
+                const nextUp = stepBaseBondTier(baseBond, 1);
+                const nextDown = stepBaseBondTier(baseBond, -1);
+                const applyStep = (dir: 1 | -1) => {
+                  const stepped = stepBaseBondTier(baseBond, dir);
+                  onChangeBaseBond(stepped.bond);
+                  // Flush after stepping so persisted setting stays in sync
+                  setTimeout(() => onFlushBaseBond?.(), 0);
+                };
+                return (
+                  <div
+                    className="inline-flex items-stretch rounded-lg chaldea-input overflow-hidden focus-within:border-[var(--accent-gold-border)]"
+                    title="关卡基础羁绊值（可直接手动输入，右侧上下箭头按 FGO 常见关卡档位切换）"
+                  >
+                    <input
+                      type="number"
+                      min={0}
+                      value={baseBond}
+                      onChange={(e) => {
+                        onChangeBaseBond(Math.max(0, Number(e.target.value) || 0));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          applyStep(1);
+                        } else if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          applyStep(-1);
+                        }
+                      }}
+                      onBlur={() => onFlushBaseBond?.()}
+                      className="no-native-spinner w-13 bg-transparent px-1.5 py-0.5 font-semibold text-xs tabular-nums focus:outline-none"
+                      style={{ color: "var(--accent-gold)" }}
+                    />
+                    <div
+                      className="flex flex-col border-l shrink-0"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => applyStep(1)}
+                        title={
+                          nextUp.label
+                            ? `升至下一档：${nextUp.bond}（${nextUp.label}）`
+                            : `增加至：${nextUp.bond}`
+                        }
+                        aria-label="升高基础羁绊档位"
+                        className="flex-1 px-1 flex items-center justify-center hover:bg-[var(--bg-subtle)] cursor-pointer leading-none transition-colors"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <ChevronUp className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={baseBond <= 0}
+                        onClick={() => applyStep(-1)}
+                        title={
+                          nextDown.label
+                            ? `降至上一档：${nextDown.bond}（${nextDown.label}）`
+                            : `降低至：${nextDown.bond}`
+                        }
+                        aria-label="降低基础羁绊档位"
+                        className="flex-1 px-1 flex items-center justify-center border-t hover:bg-[var(--bg-subtle)] cursor-pointer leading-none transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                        style={{
+                          color: "var(--text-secondary)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <ChevronDown className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Event Servant Bond Bonus Auto-Import Picker */}
@@ -1176,6 +1246,41 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     ? `已拟梦火 (${evalResult.simulatedDreamfireCount})`
                     : `全队拟梦火 (${cappedOwnSlotIndices.length})`}
                 </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setOptimizerOpen(true)}
+              title="根据当前自出从者、Cost 上限与库存自动求解羁绊最大化的自出礼装、可选站位优化及 2~3 套实用助战推荐"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer hover:brightness-110"
+              style={{
+                background: "var(--accent-cyan-bg)",
+                borderColor: "var(--accent-cyan-border)",
+                color: "var(--accent-cyan)",
+              }}
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>智能配礼装</span>
+            </button>
+
+            {optimizerUndoState && (
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeSlots(optimizerUndoState.prevSlots);
+                  setOptimizerUndoState(null);
+                }}
+                title={`点击撤销刚刚应用的「${optimizerUndoState.appliedLabel}」，恢复应用前的配队`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer hover:bg-[var(--bg-subtle)]"
+                style={{
+                  background: "var(--bg-control)",
+                  borderColor: "var(--accent-gold-border)",
+                  color: "var(--accent-gold)",
+                }}
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>撤回配装</span>
               </button>
             )}
           </div>
@@ -2695,6 +2800,32 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           onSelectQuest(bond, label, questId, questCategory);
         }}
         onClose={() => setQuestPickerOpen(false)}
+      />
+
+      <BondOptimizerModal
+        isOpen={optimizerOpen}
+        onClose={() => setOptimizerOpen(false)}
+        slots={slots}
+        baseBond={baseBond}
+        activityBonus={activityBonus}
+        costMax={costMax}
+        servantMap={servantMap}
+        equips={equips}
+        ceHoldingMap={ceHoldingMap}
+        selectedEvent={selectedEvent}
+        questContext={{
+          questId: selectedQuestId,
+          questCategory: selectedQuestCategory,
+          eventQuestScope,
+        }}
+        selectedQuestLabel={selectedQuestLabel}
+        onApplySlots={(nextSlots, label) => {
+          setOptimizerUndoState({
+            prevSlots: slots.map((s) => ({ ...s })),
+            appliedLabel: label,
+          });
+          onChangeSlots(nextSlots);
+        }}
       />
     </>
   );

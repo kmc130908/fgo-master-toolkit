@@ -13,12 +13,13 @@ use adb::{AdbProxyTracker, ManagedAdbProxyEntry};
 use db::Database;
 use img_cache::{ImageCacheManager, ImageCacheStats, OfflineDownloadProgress};
 use models::{
-    AccountSnapshotSummary, AdbDiscovery, AppSettings, AppSettingsPatch, CustomTeam,
-    ImportHistoryItem, MasterData, ParsedAccount, ProxyStatus, ServantDetail, WatcherStatus,
+    AccountSnapshotSummary, AdbCertInstallResult, AdbDeviceHealth, AdbDiscovery,
+    AdbSetProxyResult, AppSettings, AppSettingsPatch, CustomTeam, ImportHistoryItem, MasterData,
+    ParsedAccount, ProxyStatus, ServantDetail, WatcherStatus,
 };
 use proxy::ProxyManager;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use updater::{UpdateCheckResult, UpdateDownloadProgress, UpdateDownloader};
@@ -48,6 +49,8 @@ pub(crate) struct AppState {
     pub(crate) in_lightweight_mode: AtomicBool,
     /// Ensures exit-time proxy/ADB cleanup runs once across CloseRequested / tray Quit / RunEvent::Exit.
     exit_cleanup_done: AtomicBool,
+    /// Generation counter for the background `adb reverse` keepalive task so restarting proxy replaces old loops.
+    tunnel_keepalive_gen: AtomicU64,
 }
 
 fn persist_managed_adb_proxies(db: &Database, tracker: &AdbProxyTracker) {
@@ -71,10 +74,17 @@ fn load_managed_adb_proxies(db: &Database) -> Vec<ManagedAdbProxyEntry> {
 /// Verifies current device proxy before overwriting, keeps failed devices persisted for retry,
 /// and never wipes unresolved warnings when no restore attempt ran (R02).
 pub(crate) fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
+    let custom_adb = state
+        .db
+        .load_settings()
+        .ok()
+        .map(|s| s.custom_adb_path.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_ref = custom_adb.as_deref();
     let entries_snapshot = state.adb_tracker.entries();
     let (attempted, warnings) = state.adb_tracker.restore_all_verified_with(
-        |serial| adb::get_device_proxy(serial, None),
-        |serial, orig| adb::restore_device_proxy(serial, orig, None),
+        |serial| adb::get_device_proxy(serial, custom_ref),
+        |serial, orig| adb::restore_device_proxy(serial, orig, custom_ref),
     );
     for entry in entries_snapshot {
         if let Some(port) = entry
@@ -82,7 +92,7 @@ pub(crate) fn cleanup_all_adb_proxies(state: &AppState) -> Vec<String> {
             .strip_prefix("127.0.0.1:")
             .and_then(|p| p.parse::<u16>().ok())
         {
-            adb::remove_adb_reverse(&entry.serial, port, None);
+            adb::remove_adb_reverse(&entry.serial, port, custom_ref);
         }
     }
     persist_managed_adb_proxies(&state.db, &state.adb_tracker);
@@ -680,6 +690,10 @@ fn patch_settings(
             if let Some(cat) = patch.last_quest_category {
                 s.last_quest_category = cat;
             }
+            if let Some(adb_p) = patch.custom_adb_path {
+                s.custom_adb_path = adb_p.trim().to_string();
+                adb::invalidate_adb_path_cache();
+            }
         })
         .map_err(|e| e.to_string())
 }
@@ -810,6 +824,74 @@ fn get_proxy_status(state: State<AppState>) -> Result<ProxyStatus, String> {
     Ok(st)
 }
 
+#[cfg(desktop)]
+fn spawn_adb_reverse_keepalive(app: AppHandle, gen_id: u64) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            let (should_continue, port, targets, custom_adb) = {
+                let state = app.state::<AppState>();
+                if state.tunnel_keepalive_gen.load(Ordering::SeqCst) != gen_id
+                    || !state.proxy.is_running()
+                {
+                    (false, 0, Vec::new(), None)
+                } else {
+                    let port = state.proxy.current_port();
+                    let expected = format!("127.0.0.1:{}", port);
+                    let targets: Vec<String> = state
+                        .adb_tracker
+                        .entries()
+                        .into_iter()
+                        .filter(|e| {
+                            e.applied_proxy == expected && adb::is_local_emulator_serial(&e.serial)
+                        })
+                        .map(|e| e.serial)
+                        .collect();
+                    let custom_adb = state
+                        .db
+                        .load_settings()
+                        .ok()
+                        .map(|s| s.custom_adb_path.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (true, port, targets, custom_adb)
+                }
+            };
+            if !should_continue {
+                break;
+            }
+            if port == 0 || targets.is_empty() {
+                continue;
+            }
+            let healed = tokio::task::spawn_blocking(move || {
+                let mut restored = Vec::new();
+                for serial in targets {
+                    if let Ok(false) = adb::is_adb_reverse_active(&serial, port, custom_adb.as_deref()) {
+                        if adb::setup_adb_reverse(&serial, port, custom_adb.as_deref()).is_ok() {
+                            restored.push(serial);
+                        }
+                    }
+                }
+                restored
+            })
+            .await
+            .unwrap_or_default();
+
+            if !healed.is_empty() {
+                let state = app.state::<AppState>();
+                for serial in healed {
+                    state.proxy.log_external(
+                        format!(
+                            "检测到模拟器 {} 的本机隧道意外中断，已自动恢复 adb reverse (127.0.0.1:{})",
+                            serial, port
+                        ),
+                        &app,
+                    );
+                }
+            }
+        }
+    });
+}
+
 #[tauri::command]
 fn start_proxy(
     port: u16,
@@ -820,20 +902,31 @@ fn start_proxy(
         .proxy
         .start(port, state.app_data_dir.clone(), state.db.clone(), app.clone())
         .map_err(|e| e.to_string())?;
+    let gen_id = state.tunnel_keepalive_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(desktop)]
+    spawn_adb_reverse_keepalive(app.clone(), gen_id);
+    #[cfg(not(desktop))]
+    let _ = gen_id;
     st.managed_devices = state.adb_tracker.managed_serials();
     tray::refresh_tray_tooltip(&app);
     Ok(st)
 }
 
 #[tauri::command]
-fn stop_proxy(state: State<AppState>, app: AppHandle) -> Result<ProxyStatus, String> {
-    state.proxy.stop();
-    let warnings = cleanup_all_adb_proxies(&state);
-    let mut st = state.proxy.status();
-    st.restore_warnings = warnings;
-    st.managed_devices = state.adb_tracker.managed_serials();
-    tray::refresh_tray_tooltip(&app);
-    Ok(st)
+async fn stop_proxy(app: AppHandle) -> Result<ProxyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.tunnel_keepalive_gen.fetch_add(1, Ordering::SeqCst);
+        state.proxy.stop();
+        let warnings = cleanup_all_adb_proxies(&state);
+        let mut st = state.proxy.status();
+        st.restore_warnings = warnings;
+        st.managed_devices = state.adb_tracker.managed_serials();
+        tray::refresh_tray_tooltip(&app);
+        Ok(st)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {}", e))?
 }
 
 #[tauri::command]
@@ -854,135 +947,368 @@ fn export_ca_cert(dest_path: String, state: State<AppState>) -> Result<String, S
     Ok(dest_path)
 }
 
-#[tauri::command]
-fn adb_discover(custom_adb: Option<String>) -> AdbDiscovery {
-    adb::discover_devices(custom_adb.as_deref())
+fn resolve_custom_adb(state: &AppState, explicit: Option<String>) -> Option<String> {
+    if let Some(p) = explicit {
+        let trimmed = p.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    state
+        .db
+        .load_settings()
+        .ok()
+        .map(|s| s.custom_adb_path.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[tauri::command]
-fn adb_set_proxy(
+async fn adb_discover(custom_adb: Option<String>, app: AppHandle) -> Result<AdbDiscovery, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let eff_adb = resolve_custom_adb(&state, custom_adb);
+        adb::discover_devices(eff_adb.as_deref())
+    })
+    .await
+    .map_err(|e| format!("ADB 设备扫描任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn adb_set_proxy(
     serial: String,
     proxy_addr: String,
     custom_adb: Option<String>,
-    state: State<AppState>,
-) -> Result<String, String> {
-    // 1. Auto-verify & auto-inject CA system cert BEFORE touching device http_proxy,
-    //    so a rebooted Android 14/15 emulator (tmpfs cacerts) never loses internet!
-    let cert_path = state
-        .proxy
-        .ensure_ca(&state.app_data_dir)
-        .map_err(|e| e.to_string())?;
-    let mut cert_auto_installed = false;
-    match adb::is_system_cert_installed(&serial, &cert_path, custom_adb.as_deref()) {
-        Ok(true) => {}
-        Ok(false) => {
-            adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref()).map_err(|e| {
-                format!("自动注入系统证书失败（已中止代理设置，不会导致断网）：{}", e)
-            })?;
-            cert_auto_installed = true;
+    app: AppHandle,
+) -> Result<AdbSetProxyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        if !state.proxy.is_running() {
+            return Err("本地代理尚未启动，已中止写入模拟器代理以防断网".to_string());
         }
-        Err(e) => {
-            return Err(format!("检测模拟器证书状态失败（已中止代理设置）：{}", e));
-        }
-    }
 
-    // 2. For local emulators, prefer `adb reverse tcp:<port> tcp:<port>` + `127.0.0.1:<port>`
-    //    so switching Wi-Fi or LAN IP never breaks the game connection.
-    let parsed_port = proxy_addr
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse::<u16>().ok());
-    let mut effective_proxy_addr = proxy_addr.clone();
-    let mut used_reverse = false;
-    if adb::is_local_emulator_serial(&serial) {
-        if let Some(port) = parsed_port {
-            if adb::setup_adb_reverse(&serial, port, custom_adb.as_deref()).is_ok() {
-                effective_proxy_addr = format!("127.0.0.1:{}", port);
-                used_reverse = true;
+        // 1. Auto-verify & auto-inject CA system cert BEFORE touching device http_proxy,
+        //    so a rebooted Android 14/15 emulator or read-only LDPlayer never loses internet!
+        let cert_path = state
+            .proxy
+            .ensure_ca(&state.app_data_dir)
+            .map_err(|e| e.to_string())?;
+        let mut cert_auto_installed = false;
+        let mut cert_method: Option<String> = None;
+        match adb::is_system_cert_installed(&serial, &cert_path, custom_adb.as_deref()) {
+            Ok(true) => {}
+            Ok(false) => {
+                let outcome = adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref())
+                    .map_err(|e| {
+                        format!("自动注入系统证书失败（已中止代理设置，不会导致断网）：{}", e)
+                    })?;
+                cert_auto_installed = true;
+                cert_method = Some(outcome.method.clone());
+                state.proxy.log_external(&outcome.message, &app);
+            }
+            Err(e) => {
+                return Err(format!("检测模拟器证书状态失败（已中止代理设置）：{}", e));
             }
         }
-    }
 
-    let _res = state
-        .adb_tracker
-        .enable_proxy_with(
-            &serial,
-            &effective_proxy_addr,
-            |s| adb::get_device_proxy(s, custom_adb.as_deref()),
-            |s, p| adb::set_device_proxy(s, p, custom_adb.as_deref()),
-        )
-        .map_err(|e| e.to_string())?;
-    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
-    // Clear stale previous-session restore warnings once user actively reconnects cleanly
-    let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+        // 2. Establish transport channel & verify REAL end-to-end reachability BEFORE writing http_proxy!
+        //    Prefer `adb reverse tcp:<port>` + `127.0.0.1:<port>` for local emulators, with active probe.
+        let (lan_host, parsed_port) = match proxy_addr.rsplit_once(':') {
+            Some((h, p)) => (
+                h.trim().to_string(),
+                p.trim()
+                    .parse::<u16>()
+                    .unwrap_or_else(|_| state.proxy.current_port()),
+            ),
+            None => (proxy_addr.trim().to_string(), state.proxy.current_port()),
+        };
+        let port = if parsed_port > 0 {
+            parsed_port
+        } else {
+            state.proxy.current_port()
+        };
 
-    let mut notes: Vec<String> = Vec::new();
-    if cert_auto_installed {
-        notes.push("已自动注入系统证书".to_string());
-    }
-    if used_reverse {
-        notes.push(format!("已启用本机隧道 {}", effective_proxy_addr));
-    } else {
-        notes.push(format!("代理地址 {}", effective_proxy_addr));
-    }
-    Ok(notes.join("，"))
-}
+        let mut effective_proxy_addr = String::new();
+        let mut used_reverse = false;
+        let mut probe_verified = false;
+        let mut failure_reasons: Vec<String> = Vec::new();
 
-#[tauri::command]
-fn adb_clear_proxy(
-    serial: String,
-    custom_adb: Option<String>,
-    state: State<AppState>,
-) -> Result<String, String> {
-    let res = state
-        .adb_tracker
-        .restore_device_verified_with(
-            &serial,
-            |s| adb::get_device_proxy(s, custom_adb.as_deref()),
-            |s, orig| adb::restore_device_proxy(s, orig, custom_adb.as_deref()),
-        )
-        .map_err(|e| e.to_string())?;
-    let port = state.proxy.status().port;
-    if port > 0 {
-        adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
-    }
-    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
-    match res {
-        Some(msg) => Ok(msg),
-        None => Ok(format!("设备 {} 未由本工具接管代理，保持原状未作修改", serial)),
-    }
-}
+        if adb::is_local_emulator_serial(&serial) && port > 0 {
+            for attempt in 0..2 {
+                match adb::setup_adb_reverse(&serial, port, custom_adb.as_deref()) {
+                    Ok(()) => {
+                        match adb::verify_device_proxy_reachable(
+                            &serial,
+                            "127.0.0.1",
+                            port,
+                            true,
+                            custom_adb.as_deref(),
+                        ) {
+                            Ok(active_probe) => {
+                                effective_proxy_addr = format!("127.0.0.1:{}", port);
+                                used_reverse = true;
+                                probe_verified = active_probe;
+                                break;
+                            }
+                            Err(e) => {
+                                if attempt == 1 {
+                                    failure_reasons.push(format!("本机隧道探活失败：{}", e));
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(250));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if attempt == 1 {
+                            failure_reasons.push(format!("建立 adb reverse 隧道失败：{}", e));
+                        }
+                    }
+                }
+            }
+        }
 
-#[tauri::command]
-fn adb_force_clear_proxy(
-    serial: String,
-    custom_adb: Option<String>,
-    state: State<AppState>,
-) -> Result<String, String> {
-    let msg = adb::clear_device_proxy(&serial, custom_adb.as_deref()).map_err(|e| e.to_string())?;
-    let port = state.proxy.status().port;
-    if port > 0 {
-        adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
-    }
-    state.adb_tracker.remove_serial(&serial);
-    persist_managed_adb_proxies(&state.db, &state.adb_tracker);
-    if state.adb_tracker.managed_serials().is_empty() {
+        if effective_proxy_addr.is_empty() && !lan_host.is_empty() && port > 0 {
+            match adb::verify_device_proxy_reachable(
+                &serial,
+                &lan_host,
+                port,
+                false,
+                custom_adb.as_deref(),
+            ) {
+                Ok(active_probe) => {
+                    effective_proxy_addr = format!("{}:{}", lan_host, port);
+                    used_reverse = false;
+                    probe_verified = active_probe;
+                }
+                Err(e) => {
+                    failure_reasons
+                        .push(format!("局域网通道（{}:{}）不可达：{}", lan_host, port, e));
+                }
+            }
+        }
+
+        if effective_proxy_addr.is_empty() {
+            return Err(format!(
+                "连通性自检未通过，已中止写入模拟器代理（游戏保持直连不会断网）。原因：{}",
+                failure_reasons.join("；")
+            ));
+        }
+
+        let _res = state
+            .adb_tracker
+            .enable_proxy_with(
+                &serial,
+                &effective_proxy_addr,
+                |s| adb::get_device_proxy(s, custom_adb.as_deref()),
+                |s, p| adb::set_device_proxy(s, p, custom_adb.as_deref()),
+            )
+            .map_err(|e| e.to_string())?;
+        persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+        state.proxy.clear_tls_failed(&app);
+        // Clear stale previous-session restore warnings once user actively reconnects cleanly
         let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
-    }
-    Ok(msg)
+
+        let running_fgo_packages = adb::detect_running_fgo_packages(&serial, custom_adb.as_deref());
+
+        let mut notes: Vec<String> = Vec::new();
+        if cert_auto_installed {
+            if cert_method.as_deref() == Some("sys_tmpfs")
+                || cert_method.as_deref() == Some("apex_tmpfs")
+            {
+                notes.push("已通过内存挂载自动注入系统证书".to_string());
+            } else {
+                notes.push("已自动注入系统证书".to_string());
+            }
+        }
+        if used_reverse {
+            notes.push(if probe_verified {
+                format!("本机隧道 {} 实测畅通", effective_proxy_addr)
+            } else {
+                format!("已启用本机隧道 {}", effective_proxy_addr)
+            });
+        } else {
+            notes.push(if probe_verified {
+                format!("代理 {} 实测畅通", effective_proxy_addr)
+            } else {
+                format!("代理地址 {}", effective_proxy_addr)
+            });
+        }
+
+        let summary = notes.join("，");
+        state
+            .proxy
+            .log_external(format!("模拟器 {} 已就绪：{}", serial, summary), &app);
+
+        Ok(AdbSetProxyResult {
+            summary,
+            cert_auto_installed,
+            cert_method,
+            used_reverse,
+            proxy_addr: effective_proxy_addr,
+            probe_verified,
+            running_fgo_packages,
+        })
+    })
+    .await
+    .map_err(|e| format!("配置模拟器代理任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn adb_install_system_cert(
+async fn adb_clear_proxy(
     serial: String,
     custom_adb: Option<String>,
-    state: State<AppState>,
+    app: AppHandle,
 ) -> Result<String, String> {
-    let cert_path = state
-        .proxy
-        .ensure_ca(&state.app_data_dir)
-        .map_err(|e| e.to_string())?;
-    adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref()).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        let res = state
+            .adb_tracker
+            .restore_device_verified_with(
+                &serial,
+                |s| adb::get_device_proxy(s, custom_adb.as_deref()),
+                |s, orig| adb::restore_device_proxy(s, orig, custom_adb.as_deref()),
+            )
+            .map_err(|e| e.to_string())?;
+        let port = state.proxy.status().port;
+        if port > 0 {
+            adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
+        }
+        persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+        match res {
+            Some(msg) => Ok(msg),
+            None => Ok(format!("设备 {} 未由本工具接管代理，保持原状未作修改", serial)),
+        }
+    })
+    .await
+    .map_err(|e| format!("清理代理任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn adb_force_clear_proxy(
+    serial: String,
+    custom_adb: Option<String>,
+    app: AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        let msg =
+            adb::clear_device_proxy(&serial, custom_adb.as_deref()).map_err(|e| e.to_string())?;
+        let port = state.proxy.status().port;
+        if port > 0 {
+            adb::remove_adb_reverse(&serial, port, custom_adb.as_deref());
+        }
+        state.adb_tracker.remove_serial(&serial);
+        persist_managed_adb_proxies(&state.db, &state.adb_tracker);
+        if state.adb_tracker.managed_serials().is_empty() {
+            let _ = state.db.delete_kv(KV_PROXY_RESTORE_WARNINGS);
+        }
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| format!("强制清除代理任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn adb_install_system_cert(
+    serial: String,
+    custom_adb: Option<String>,
+    app: AppHandle,
+) -> Result<AdbCertInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        let cert_path = state
+            .proxy
+            .ensure_ca(&state.app_data_dir)
+            .map_err(|e| e.to_string())?;
+        let outcome = adb::install_system_cert(&serial, &cert_path, custom_adb.as_deref())
+            .map_err(|e| e.to_string())?;
+
+        // If proxy is already running for this local emulator (e.g. adbd restarted during cert install),
+        // immediately restore `adb reverse` so the emulator never loses internet!
+        let mut tunnel_restored = false;
+        let port = state.proxy.current_port();
+        if state.proxy.is_running() && port > 0 && adb::is_local_emulator_serial(&serial) {
+            let cur_proxy = adb::get_device_proxy(&serial, custom_adb.as_deref())
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let expected_local = format!("127.0.0.1:{}", port);
+            if cur_proxy == expected_local || outcome.restarted_adbd {
+                if adb::setup_adb_reverse(&serial, port, custom_adb.as_deref()).is_ok() {
+                    tunnel_restored = true;
+                }
+            }
+        }
+
+        state.proxy.clear_tls_failed(&app);
+        let running_fgo_packages = adb::detect_running_fgo_packages(&serial, custom_adb.as_deref());
+        let mut msg = outcome.message.clone();
+        if tunnel_restored {
+            msg.push_str("，并已自动恢复本机代理隧道");
+        }
+        if !running_fgo_packages.is_empty() {
+            msg.push_str("（检测到 FGO 正在运行，请重启 FGO 使新证书生效）");
+        }
+        state.proxy.log_external(&msg, &app);
+
+        Ok(AdbCertInstallResult {
+            message: msg,
+            method: outcome.method,
+            tunnel_restored,
+            running_fgo_packages,
+        })
+    })
+    .await
+    .map_err(|e| format!("证书注入任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn adb_check_device_health(
+    serial: String,
+    custom_adb: Option<String>,
+    app: AppHandle,
+) -> Result<AdbDeviceHealth, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        let cert_path = state
+            .proxy
+            .ensure_ca(&state.app_data_dir)
+            .map_err(|e| e.to_string())?;
+        let port = state.proxy.current_port();
+        Ok(adb::inspect_device_health(
+            &serial,
+            &cert_path,
+            port,
+            custom_adb.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("设备体检任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn adb_restart_fgo(
+    serial: String,
+    package_name: String,
+    custom_adb: Option<String>,
+    app: AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let custom_adb = resolve_custom_adb(&state, custom_adb);
+        let msg = adb::restart_fgo_app(&serial, &package_name, custom_adb.as_deref())
+            .map_err(|e| e.to_string())?;
+        state.proxy.clear_tls_failed(&app);
+        state.proxy.log_external(&msg, &app);
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| format!("重启 FGO 任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1248,6 +1574,7 @@ pub fn run() {
                 is_exiting: AtomicBool::new(false),
                 in_lightweight_mode: AtomicBool::new(false),
                 exit_cleanup_done: AtomicBool::new(false),
+                tunnel_keepalive_gen: AtomicU64::new(0),
             });
 
             // Since proxy is never running at startup, any persisted managed ADB proxies are guaranteed
@@ -1262,7 +1589,8 @@ pub fn run() {
                     if state.proxy.status().running {
                         return;
                     }
-                    adb::ensure_local_emulators_connected(None);
+                    let custom_adb = resolve_custom_adb(&state, None);
+                    adb::ensure_local_emulators_connected(custom_adb.as_deref());
                     let mut warnings = cleanup_all_adb_proxies(&state);
 
                     // Cross-restart serial alias fallback: if an orphan entry couldn't be reached under its
@@ -1270,7 +1598,7 @@ pub fn run() {
                     // current_proxy matches the exact applied_proxy we recorded.
                     let remaining = state.adb_tracker.entries();
                     if !remaining.is_empty() && !state.proxy.status().running {
-                        let discovered = adb::discover_devices(None).devices;
+                        let discovered = adb::discover_devices(custom_adb.as_deref()).devices;
                         let mut resolved_any = false;
                         for dev in discovered {
                             if dev.current_proxy.is_empty() {
@@ -1283,7 +1611,7 @@ pub fn run() {
                                 if adb::restore_device_proxy(
                                     &dev.serial,
                                     matched.original_proxy.as_deref(),
-                                    None,
+                                    custom_adb.as_deref(),
                                 )
                                 .is_ok()
                                 {
@@ -1407,6 +1735,8 @@ pub fn run() {
             adb_clear_proxy,
             adb_force_clear_proxy,
             adb_install_system_cert,
+            adb_check_device_health,
+            adb_restart_fgo,
             list_custom_teams,
             save_custom_team,
             delete_custom_team,

@@ -52,6 +52,7 @@ import {
   computeMaxSingleStageCeCount,
   countOwnedUniqueServants,
   enrichServants,
+  estimateCandidateServantBond,
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
@@ -1235,6 +1236,21 @@ export default function App() {
         showSyncToast("实时增量同步：羁绊与资源已更新", 3500);
       }
     );
+    // Silent background multi-account sync: refresh top-bar account list metadata WITHOUT switching active account
+    const unlistenProxyBgInc = listen<{
+      accountKey: string;
+      masterName: string;
+      importedAt: string;
+    }>("proxy-background-incremental", (ev) => {
+      refreshAccountsAndTeams();
+      setProxyErrorBanner(null);
+      if (ev.payload?.masterName) {
+        showSyncToast(
+          `后台静默同步：御主 ${ev.payload.masterName} 已更新`,
+          3200
+        );
+      }
+    });
     // Upstream proxy network error: surface immediately in a dismissible warning toast
     const unlistenProxyErr = listen<string>("proxy-error", (ev) => {
       if (ev.payload) {
@@ -1259,6 +1275,7 @@ export default function App() {
       unlistenCleared.then((fn) => fn());
       unlistenProxyCap.then((fn) => fn());
       unlistenProxyInc.then((fn) => fn());
+      unlistenProxyBgInc.then((fn) => fn());
       unlistenProxyErr.then((fn) => fn());
     };
   }, []);
@@ -1600,6 +1617,18 @@ export default function App() {
         .join(" / "),
     }));
 
+    const eventPersonalBonusMap = new Map<number, number>();
+    if (selectedEventPreset) {
+      for (const b of selectedEventPreset.bonuses) {
+        if (!b.isPartyAura && b.bonus > 0) {
+          eventPersonalBonusMap.set(
+            b.svtId,
+            (eventPersonalBonusMap.get(b.svtId) ?? 0) + b.bonus
+          );
+        }
+      }
+    }
+
     const out: {
       servant: EnrichedServant;
       matchedBuffs: EnrichedServant["master"]["buffTags"];
@@ -1608,6 +1637,9 @@ export default function App() {
       total20Count: number;
       selectedCeHitCount: number;
       effectivePerRunBond: number;
+      perRunBondFront?: number;
+      perRunBondBack?: number;
+      matchedTeamTraitCeNames?: string[];
       bondSource: PerRunBondSource;
     }[] = [];
 
@@ -1690,18 +1722,41 @@ export default function App() {
       if (!stageEval.matched) continue;
       const selectedCeHitCount = stageEval.selectedCeHitCount;
 
-      // Determine exact effective per-run bond for this servant (in-team slot exact > auto team avg > quest base, or manual)
+      // Determine exact effective per-run bond for this servant:
+      // manual override > in-team exact slot > live team CE/aura front & back estimate > quest base
       let effectivePerRunBond = perRunBond;
+      let perRunBondFront: number | undefined;
+      let perRunBondBack: number | undefined;
+      let matchedTeamTraitCeNames: string[] | undefined;
       let bondSource: PerRunBondSource = "quest_base";
+      const svtEventPersonal = eventPersonalBonusMap.get(s.master.id) ?? 0;
+
       if (perRunBondManual) {
         effectivePerRunBond = perRunBond;
         bondSource = "manual";
       } else if (inTeamBondBySvtId.has(s.master.id)) {
         effectivePerRunBond = inTeamBondBySvtId.get(s.master.id)!;
         bondSource = "team_slot";
-      } else if (teamBondEval.avgOwnBondPoints > 0) {
-        effectivePerRunBond = perRunBond;
-        bondSource = "team_avg";
+      } else if (
+        teamBaseBond > 0 &&
+        (teamBondEval.partyEnv.hasActiveTeamBonuses ||
+          teamActivityBonus > 0 ||
+          svtEventPersonal > 0)
+      ) {
+        const est = estimateCandidateServantBond(
+          s.master,
+          teamBondEval.partyEnv,
+          teamBaseBond,
+          teamActivityBonus,
+          svtEventPersonal
+        );
+        perRunBondFront = est.frontBond;
+        perRunBondBack = est.backBond;
+        matchedTeamTraitCeNames = est.matchedTraitCeNames;
+        effectivePerRunBond = est.backBond;
+        bondSource = teamBondEval.partyEnv.hasActiveTeamBonuses
+          ? "team_ce"
+          : "event_bonus";
       }
 
       // Buff Filter
@@ -1774,6 +1829,9 @@ export default function App() {
         total20Count,
         selectedCeHitCount,
         effectivePerRunBond,
+        perRunBondFront,
+        perRunBondBack,
+        matchedTeamTraitCeNames,
         bondSource,
       });
     }
@@ -1940,7 +1998,10 @@ export default function App() {
     perRunBond,
     perRunBondManual,
     inTeamBondBySvtId,
-    teamBondEval.avgOwnBondPoints,
+    teamBondEval.partyEnv,
+    teamBaseBond,
+    teamActivityBonus,
+    selectedEventPreset,
     allowedSources,
     allowedTargets,
     includeConditionalBuffs,
@@ -3211,6 +3272,9 @@ export default function App() {
                         active20Count,
                         total20Count,
                         effectivePerRunBond,
+                        perRunBondFront,
+                        perRunBondBack,
+                        matchedTeamTraitCeNames,
                         bondSource,
                       }) => (
                         <ServantCard
@@ -3223,6 +3287,9 @@ export default function App() {
                           hasAccount={Boolean(account)}
                           showBuffTags={showBuffTagsOnCards}
                           perRunBond={effectivePerRunBond}
+                          perRunBondFront={perRunBondFront}
+                          perRunBondBack={perRunBondBack}
+                          matchedTeamTraitCeNames={matchedTeamTraitCeNames}
                           bondSource={bondSource}
                           plannedRuns={plannedRuns}
                           inTeam={teamSvtIds.has(servant.master.id)}
@@ -3256,6 +3323,9 @@ export default function App() {
                         active20Count,
                         total20Count,
                         effectivePerRunBond,
+                        perRunBondFront,
+                        perRunBondBack,
+                        matchedTeamTraitCeNames,
                         bondSource,
                       }) => (
                         <ServantCard
@@ -3268,6 +3338,9 @@ export default function App() {
                           hasAccount={Boolean(account)}
                           showBuffTags={showBuffTagsOnCards}
                           perRunBond={effectivePerRunBond}
+                          perRunBondFront={perRunBondFront}
+                          perRunBondBack={perRunBondBack}
+                          matchedTeamTraitCeNames={matchedTeamTraitCeNames}
                           bondSource={bondSource}
                           plannedRuns={plannedRuns}
                           inTeam={teamSvtIds.has(servant.master.id)}
@@ -3316,6 +3389,9 @@ export default function App() {
                             active20Count,
                             total20Count,
                             effectivePerRunBond,
+                            perRunBondFront,
+                            perRunBondBack,
+                            matchedTeamTraitCeNames,
                             bondSource,
                           }) => (
                             <ServantCard
@@ -3328,6 +3404,9 @@ export default function App() {
                               hasAccount={Boolean(account)}
                               showBuffTags={showBuffTagsOnCards}
                               perRunBond={effectivePerRunBond}
+                              perRunBondFront={perRunBondFront}
+                              perRunBondBack={perRunBondBack}
+                              matchedTeamTraitCeNames={matchedTeamTraitCeNames}
                               bondSource={bondSource}
                               plannedRuns={plannedRuns}
                               inTeam={teamSvtIds.has(servant.master.id)}
