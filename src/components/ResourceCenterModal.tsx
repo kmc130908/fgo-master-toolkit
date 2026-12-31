@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import pkg from "../../package.json";
 import {
   CheckCircle2,
   Database,
@@ -386,7 +387,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      v{updateInfo?.currentVersion || "0.8.0"}
+                      v{updateInfo?.currentVersion || pkg.version}
                     </span>
                     {updateInfo?.hasUpdate && (
                       <span

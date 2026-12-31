@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import pkg from "../package.json";
 import {
   Database,
   Upload,
@@ -2412,7 +2413,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
-                  <span>v0.8.5</span>
+                  <span>v{pkg.version}</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
                       className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
