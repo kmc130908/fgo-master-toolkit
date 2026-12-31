@@ -348,6 +348,7 @@ fn restore_account_snapshot(
 #[tauri::command]
 async fn get_master_data(
     force_refresh: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<MasterData, String> {
     let details_rev = state
@@ -361,33 +362,88 @@ async fn get_master_data(
             .db
             .has_servant_details_for_revision(&details_rev)
             .unwrap_or(false);
+    let mut existing_local: Option<MasterData> = None;
     if !force_refresh && has_details {
         if let Some(cached) = state.master_cache.lock().unwrap().clone() {
             if cached.revision == details_rev {
-                return Ok(cached);
+                existing_local = Some(cached);
             }
         }
-        if let Ok(Some(disk)) =
-            master::load_cached_master_for_revision(&state.app_data_dir, &details_rev)
-        {
-            if !disk.revision.is_empty() && disk.revision == details_rev {
-                *state.master_cache.lock().unwrap() = Some(disk.clone());
-                return Ok(disk);
+        if existing_local.is_none() {
+            if let Ok(Some(disk)) =
+                master::load_cached_master_for_revision(&state.app_data_dir, &details_rev)
+            {
+                if !disk.revision.is_empty() && disk.revision == details_rev {
+                    existing_local = Some(disk);
+                }
             }
+        }
+        if let Some(ref local) = existing_local {
+            if !master::should_upgrade_from_embedded_seed(local) {
+                *state.master_cache.lock().unwrap() = Some(local.clone());
+                return Ok(local.clone());
+            }
+        }
+    }
+
+    // Offline-first initial seed hydration / newer-exe auto-upgrade: runs inside spawn_blocking so
+    // gzip decompression + 477-row SQLite transaction never block a Tokio async worker thread.
+    if !force_refresh {
+        let app_c = app.clone();
+        let seeded = tauri::async_runtime::spawn_blocking(move || -> Result<MasterData, String> {
+            let st = app_c.state::<AppState>();
+            let (seed_data, seed_details) =
+                master::load_embedded_master_seed().map_err(|e| format!("{:#}", e))?;
+            master::commit_master_update(&st.db, &st.app_data_dir, &seed_data, &seed_details)
+                .map_err(|e| format!("{:#}", e))?;
+            drop(seed_details);
+            *st.master_cache.lock().unwrap() = Some(seed_data.clone());
+            st.db.shrink_memory();
+            tray::trim_process_working_set();
+            Ok(seed_data)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+        if let Some(seed_data) = seeded {
+            return Ok(seed_data);
+        }
+        if let Some(local) = existing_local {
+            *state.master_cache.lock().unwrap() = Some(local.clone());
+            return Ok(local);
         }
     }
 
     let (data, details) = master::fetch_and_build_cn_master(&state.app_data_dir)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{:#}", e))?;
     // Stage versioned details -> write summary JSON -> switch active revision ONLY when both succeed (R06)
     master::commit_master_update(&state.db, &state.app_data_dir, &data, &details)
-        .map_err(|e| format!("更新国服图鉴缓存失败（已保留原版本）: {}", e))?;
+        .map_err(|e| format!("更新国服图鉴缓存失败（已保留原版本）: {:#}", e))?;
     drop(details);
     *state.master_cache.lock().unwrap() = Some(data.clone());
     state.db.shrink_memory();
     tray::trim_process_working_set();
     Ok(data)
+}
+
+#[tauri::command]
+async fn import_offline_image_pack(
+    zip_path: String,
+    app: AppHandle,
+) -> Result<img_cache::ImagePackImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let trimmed = zip_path.trim();
+        if trimmed.is_empty() {
+            return Err("未选择离线图片压缩包文件".to_string());
+        }
+        state
+            .img_cache
+            .import_zip_archive(std::path::Path::new(trimmed), Some(&app))
+    })
+    .await
+    .map_err(|e| format!("导入离线图片包任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -502,6 +558,9 @@ fn start_offline_download(
     state: State<AppState>,
     app: AppHandle,
 ) -> Result<OfflineDownloadProgress, String> {
+    if state.img_cache.is_busy_mutating() {
+        return Err("正在导入或迁移本地图片缓存，请稍候再开始在线下载".to_string());
+    }
     let master = state
         .master_cache
         .lock()
@@ -1708,6 +1767,7 @@ pub fn run() {
             list_account_snapshots,
             restore_account_snapshot,
             get_master_data,
+            import_offline_image_pack,
             get_servant_detail,
             get_image_cache_stats,
             get_offline_download_progress,

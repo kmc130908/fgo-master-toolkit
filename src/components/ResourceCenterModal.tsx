@@ -19,11 +19,14 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
   ImageCacheMigrateProgress,
   ImageCacheStats,
+  ImagePackImportProgress,
+  ImagePackImportResult,
   MasterData,
   OfflineDownloadProgress,
   UpdateCheckResult,
@@ -44,6 +47,7 @@ interface ResourceCenterModalProps {
   onClose: () => void;
   master: MasterData | null;
   masterLoading: boolean;
+  masterError?: string | null;
   onRefreshMaster: () => void;
   updateInfo: UpdateCheckResult | null;
   onUpdateInfoChange: (info: UpdateCheckResult | null) => void;
@@ -54,6 +58,7 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
   onClose,
   master,
   masterLoading,
+  masterError,
   onRefreshMaster,
   updateInfo,
   onUpdateInfoChange,
@@ -69,6 +74,10 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
     useState<ImageCacheMigrateProgress | null>(null);
   const [migrateNotice, setMigrateNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [importingImagePack, setImportingImagePack] = useState(false);
+  const [imagePackProg, setImagePackProg] =
+    useState<ImagePackImportProgress | null>(null);
+  const [imagePackNotice, setImagePackNotice] = useState<string | null>(null);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -135,10 +144,17 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
         setMigrateProg(ev.payload);
       }
     );
+    const unlistenImagePack = listen<ImagePackImportProgress>(
+      "image-pack-import-progress",
+      (ev) => {
+        setImagePackProg(ev.payload);
+      }
+    );
     return () => {
       unlistenImg.then((fn) => fn());
       unlistenUpd.then((fn) => fn());
       unlistenMig.then((fn) => fn());
+      unlistenImagePack.then((fn) => fn());
     };
   }, [isOpen]);
 
@@ -605,18 +621,30 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
               borderColor: "var(--border-subtle)",
             }}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
                 <Database
-                  className="w-4 h-4"
+                  className="w-4 h-4 shrink-0"
                   style={{ color: "var(--accent-cyan)" }}
                 />
-                <div>
+                <div className="min-w-0">
                   <div
-                    className="font-semibold"
+                    className="font-semibold flex items-center gap-1.5 flex-wrap"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    国服基础图鉴数据（技能 / 宝具 / 形态 / 礼装）
+                    <span>国 / 日服基础图鉴数据（技能 / 宝具 / 形态 / 礼装）</span>
+                    {master?.hasJpData && (
+                      <span
+                        className="px-1.5 py-0 rounded text-[10px] font-semibold"
+                        style={{
+                          background: "var(--status-safe-bg)",
+                          color: "var(--status-safe)",
+                          border: "1px solid var(--status-safe)",
+                        }}
+                      >
+                        含日服未来视
+                      </span>
+                    )}
                   </div>
                   <div
                     className="text-[11px] mt-0.5"
@@ -642,9 +670,22 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${masterLoading ? "animate-spin" : ""}`}
                 />
-                {masterLoading ? "同步中..." : "更新图鉴数据"}
+                {masterLoading ? "同步中..." : "在线更新图鉴"}
               </button>
             </div>
+
+            {masterError && (
+              <div
+                className="text-[11px] rounded-lg px-2.5 py-1.5 border break-all"
+                style={{
+                  background: "var(--status-danger-bg)",
+                  borderColor: "var(--status-danger)",
+                  color: "var(--status-danger)",
+                }}
+              >
+                {masterError}
+              </div>
+            )}
           </div>
 
           {/* 2. Local Disk Image Cache Section */}
@@ -655,13 +696,13 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
               borderColor: "var(--border-subtle)",
             }}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
                 <ImageIcon
-                  className="w-4 h-4"
+                  className="w-4 h-4 shrink-0"
                   style={{ color: "var(--accent-gold)" }}
                 />
-                <div>
+                <div className="min-w-0">
                   <div
                     className="font-semibold"
                     style={{ color: "var(--text-primary)" }}
@@ -680,26 +721,133 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                     <strong style={{ color: "var(--text-primary)" }}>
                       {formatBytes(stats.totalBytes)}
                     </strong>
-                    （已缓存图片 0ms 离线秒开，支持断点续传）
+                    （已缓存图片 0ms 离线秒开，支持增量合并与断点续传）
                   </div>
                 </div>
               </div>
-              {stats.cachedFiles > 0 && !progress?.running && !migrateProg?.running && (
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={handleClearCache}
-                  title="清空本地图片缓存目录"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] shrink-0 cursor-pointer hover:bg-[var(--status-danger-bg)]"
+                  disabled={
+                    importingImagePack ||
+                    progress?.running ||
+                    migrateProg?.running
+                  }
+                  onClick={async () => {
+                    setErrorMsg(null);
+                    setImagePackNotice(null);
+                    try {
+                      const selected = await open({
+                        title: "选择离线图片压缩包（.zip，可多次叠加导入）",
+                        multiple: false,
+                        filters: [
+                          {
+                            name: "离线图片压缩包",
+                            extensions: ["zip"],
+                          },
+                        ],
+                      });
+                      if (!selected || typeof selected !== "string") return;
+                      setImportingImagePack(true);
+                      setImagePackProg(null);
+                      const res = await invoke<ImagePackImportResult>(
+                        "import_offline_image_pack",
+                        { zipPath: selected }
+                      );
+                      setImagePackNotice(
+                        `图片包导入完成：新增 ${res.imported.toLocaleString()} 张（${formatBytes(res.importedBytes)}），跳过已有 ${res.skipped.toLocaleString()} 张；当前共缓存 ${res.totalCachedFiles.toLocaleString()} 张（若当前列表仍有裂图，切换页面或重开软件即可显示）`
+                      );
+                      await loadStats();
+                    } catch (e) {
+                      setErrorMsg(String(e));
+                    } finally {
+                      setImportingImagePack(false);
+                      setImagePackProg(null);
+                    }
+                  }}
+                  title="导入网盘下载的离线图片包（.zip），自动与现有缓存增量合并，不覆盖已有正常图片"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium shrink-0 disabled:opacity-50 cursor-pointer"
                   style={{
-                    borderColor: "var(--border-subtle)",
-                    color: "var(--status-danger)",
+                    background: "var(--accent-gold-bg)",
+                    borderColor: "var(--accent-gold-border)",
+                    color: "var(--accent-gold)",
                   }}
                 >
-                  <Trash2 className="w-3 h-3" />
-                  清空
+                  <Upload className="w-3 h-3" />
+                  {importingImagePack ? "导入中..." : "导入图片包 (.zip)"}
                 </button>
-              )}
+                {stats.cachedFiles > 0 &&
+                  !progress?.running &&
+                  !migrateProg?.running &&
+                  !importingImagePack && (
+                    <button
+                      type="button"
+                      onClick={handleClearCache}
+                      title="清空本地图片缓存目录"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] shrink-0 cursor-pointer hover:bg-[var(--status-danger-bg)]"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--status-danger)",
+                      }}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      清空
+                    </button>
+                  )}
+              </div>
             </div>
+
+            {importingImagePack && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] tabular-nums">
+                  <span style={{ color: "var(--accent-gold)" }}>
+                    正在解压导入离线图片包...{" "}
+                    {imagePackProg && imagePackProg.total > 0
+                      ? `${imagePackProg.done.toLocaleString()} / ${imagePackProg.total.toLocaleString()} (${Math.min(
+                          100,
+                          Math.round(
+                            (imagePackProg.done / imagePackProg.total) * 100
+                          )
+                        )}%) · 新增 ${imagePackProg.imported.toLocaleString()} · 跳过 ${imagePackProg.skipped.toLocaleString()}`
+                      : "读取压缩包目录中"}
+                  </span>
+                </div>
+                <div
+                  className="w-full h-1.5 rounded-full overflow-hidden"
+                  style={{ background: "var(--bg-card)" }}
+                >
+                  <div
+                    className="h-full transition-all duration-150"
+                    style={{
+                      width: `${
+                        imagePackProg && imagePackProg.total > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (imagePackProg.done / imagePackProg.total) * 100
+                              )
+                            )
+                          : 15
+                      }%`,
+                      background: "var(--accent-gold)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {imagePackNotice && (
+              <div
+                className="text-[11px] rounded-lg px-2.5 py-1.5 border break-all"
+                style={{
+                  background: "var(--status-safe-bg)",
+                  borderColor: "var(--status-safe)",
+                  color: "var(--status-safe)",
+                }}
+              >
+                {imagePackNotice}
+              </div>
+            )}
 
             {/* Cache Directory Location & Migration Bar (Desktop only — mobile uses app-private storage automatically) */}
             <div
@@ -729,7 +877,11 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  disabled={progress?.running || migrateProg?.running}
+                  disabled={
+                    progress?.running ||
+                    migrateProg?.running ||
+                    importingImagePack
+                  }
                   onClick={handleChangeCacheDir}
                   title="选择新的图片缓存文件夹，切换后将自动安全迁移现有缓存（支持跨盘符）"
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium cursor-pointer disabled:opacity-45 hover:border-[var(--accent-gold-border)]"
@@ -759,7 +911,11 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 {stats.isDefaultDir === false && (
                   <button
                     type="button"
-                    disabled={progress?.running || migrateProg?.running}
+                    disabled={
+                      progress?.running ||
+                      migrateProg?.running ||
+                      importingImagePack
+                    }
                     onClick={handleResetCacheDir}
                     title="迁回默认 AppData 目录"
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md border cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-subtle)]"
@@ -853,7 +1009,12 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 <button
                   key={item.scope}
                   type="button"
-                  disabled={progress?.running || migrateProg?.running || !master}
+                  disabled={
+                    progress?.running ||
+                    migrateProg?.running ||
+                    importingImagePack ||
+                    !master
+                  }
                   onClick={() => startDownload(item.scope)}
                   className="text-left rounded-xl p-2.5 border transition-colors hover:border-[var(--accent-gold-border)] disabled:opacity-50 cursor-pointer"
                   style={{

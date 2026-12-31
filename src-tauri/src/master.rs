@@ -7,15 +7,21 @@ use crate::models::{
 };
 use anyhow::Result;
 use chrono::Local;
+use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const TRAIT_NAMES_JSON: &str = include_str!("../data/trait_names.json");
 const SVT_TRUE_NAMES_JSON: &str = include_str!("../data/svt_true_names.json");
 const QUESTS_CN_JSON: &str = include_str!("../data/quests_cn.json");
 const JP_NAMES_JSON: &str = include_str!("../data/jp_names.json");
+/// Embedded gzip-compressed CN+JP master snapshot (~1 MB) so first launch works 100% offline without any proxy.
+const EMBEDDED_MASTER_SEED: &[u8] = include_bytes!("../data/master_bundle_seed.fgomaster.gz");
+/// Exact `updated_at` timestamp of `EMBEDDED_MASTER_SEED` (enforced by unit test to prevent drift).
+pub const EMBEDDED_MASTER_SEED_UPDATED_AT: &str = "2026-12-30 00:56:44";
 const ATLAS_CN_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_servant.json";
 const ATLAS_CN_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_equip.json";
 const ATLAS_CN_ITEMS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_item.json";
@@ -4338,13 +4344,73 @@ fn build_master_from_raw_with_jp_names(
     (data, servant_details)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineMasterBundle {
+    #[serde(default = "default_bundle_format_version")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    pub master: MasterData,
+    pub details: Vec<ServantDetail>,
+}
+
+fn default_bundle_format_version() -> u32 {
+    1
+}
+
+/// Parse an offline master bundle (auto-detects gzip `.fgomaster.gz` or plain `.json`).
+pub fn parse_offline_master_bundle(bytes: &[u8]) -> Result<(MasterData, Vec<ServantDetail>)> {
+    if bytes.is_empty() {
+        anyhow::bail!("离线图鉴包为空");
+    }
+    let decoded: Vec<u8> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut decoder = GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| anyhow::anyhow!("解压离线图鉴包失败（文件可能已损坏）: {}", e))?;
+        out
+    } else {
+        bytes.to_vec()
+    };
+
+    let mut bundle: OfflineMasterBundle = serde_json::from_slice(&decoded)
+        .map_err(|e| anyhow::anyhow!("解析离线图鉴包 JSON 失败（请确认是本工具导出的离线图鉴包）: {}", e))?;
+    if bundle.master.servants.is_empty() || bundle.master.equips.is_empty() {
+        anyhow::bail!("离线图鉴包缺少有效的从者或礼装数据");
+    }
+    if bundle.details.is_empty() {
+        anyhow::bail!("离线图鉴包缺少从者技能/宝具详情数据");
+    }
+    if bundle.master.revision.trim().is_empty() {
+        bundle.master.revision = format!("v11_offline_{}", Local::now().timestamp_millis());
+    }
+    if bundle.master.quests.is_empty() {
+        bundle.master.quests = load_embedded_quests();
+    }
+    Ok((bundle.master, bundle.details))
+}
+
+/// Decode the built-in CN+JP master snapshot embedded inside the executable.
+pub fn load_embedded_master_seed() -> Result<(MasterData, Vec<ServantDetail>)> {
+    parse_offline_master_bundle(EMBEDDED_MASTER_SEED)
+}
+
+/// Returns true when an existing local cache is strictly older than the embedded CN+JP seed
+/// (or is missing JP future-sight data), so upgrading to a newer `.exe` automatically refreshes
+/// offline/no-proxy users without ever downgrading a newer online-synced cache.
+pub fn should_upgrade_from_embedded_seed(cached: &MasterData) -> bool {
+    !cached.has_jp_data || cached.updated_at.as_str() < EMBEDDED_MASTER_SEED_UPDATED_AT
+}
+
 async fn fetch_required_json_with_retry<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     label: &str,
     err_ctx: &str,
 ) -> Result<T> {
-    let max_attempts = 2usize;
+    let max_attempts = 3usize;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=max_attempts {
         match client.get(url).send().await {
@@ -4376,7 +4442,8 @@ async fn fetch_required_json_with_retry<T: serde::de::DeserializeOwned>(
             }
         }
         if attempt < max_attempts {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let backoff_ms = 1000 * (attempt as u64);
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", err_ctx)))
@@ -4427,9 +4494,9 @@ pub async fn fetch_and_build_cn_master(
 ) -> Result<(MasterData, Vec<ServantDetail>)> {
     let client = reqwest::Client::builder()
         .user_agent("FGOBondTool/0.8")
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .timeout(std::time::Duration::from_secs(150))
+        .connect_timeout(std::time::Duration::from_secs(25))
+        .read_timeout(std::time::Duration::from_secs(75))
+        .timeout(std::time::Duration::from_secs(240))
         .build()?;
 
     // Wave 1: CN core endpoints + enums
@@ -4476,40 +4543,50 @@ pub async fn fetch_and_build_cn_master(
 
     #[cfg(not(target_os = "android"))]
     let (svt_resp, equip_resp, item_resp, cc_resp, enums_opt) = {
-        let svt_fut = fetch_required_json_with_retry::<Vec<Value>>(
-            &client,
-            ATLAS_CN_SERVANTS_URL,
-            "CN/nice_servant",
-            "拉取或解析国服从者数据失败",
+        // Gentle staged concurrency (at most 2 streams at a time) so weak domestic direct connections
+        // don't starve a 60MB `nice_servant.json` download into timing out.
+        let (svt_res, enums_opt) = tokio::join!(
+            fetch_required_json_with_retry::<Vec<Value>>(
+                &client,
+                ATLAS_CN_SERVANTS_URL,
+                "CN/nice_servant",
+                "拉取或解析国服从者数据失败",
+            ),
+            fetch_optional_json_with_retry::<Value>(
+                &client,
+                ATLAS_CN_ENUMS_URL,
+                "CN/nice_enums",
+                2,
+            ),
         );
-        let equip_fut = fetch_required_json_with_retry::<Vec<Value>>(
-            &client,
-            ATLAS_CN_EQUIPS_URL,
-            "CN/nice_equip",
-            "拉取或解析国服礼装数据失败",
+        let svt_resp = svt_res?;
+
+        let (equip_res, item_res) = tokio::join!(
+            fetch_required_json_with_retry::<Vec<Value>>(
+                &client,
+                ATLAS_CN_EQUIPS_URL,
+                "CN/nice_equip",
+                "拉取或解析国服礼装数据失败",
+            ),
+            fetch_required_json_with_retry::<Vec<Value>>(
+                &client,
+                ATLAS_CN_ITEMS_URL,
+                "CN/nice_item",
+                "拉取或解析国服道具数据失败",
+            ),
         );
-        let item_fut = fetch_required_json_with_retry::<Vec<Value>>(
-            &client,
-            ATLAS_CN_ITEMS_URL,
-            "CN/nice_item",
-            "拉取或解析国服道具数据失败",
-        );
-        let cc_fut = fetch_required_json_with_retry::<Vec<Value>>(
+        let equip_resp = equip_res?;
+        let item_resp = item_res?;
+
+        let cc_resp = fetch_required_json_with_retry::<Vec<Value>>(
             &client,
             ATLAS_CN_COMMAND_CODES_URL,
             "CN/nice_command_code",
             "拉取或解析国服指令纹章数据失败",
-        );
-        let enums_fut = fetch_optional_json_with_retry::<Value>(
-            &client,
-            ATLAS_CN_ENUMS_URL,
-            "CN/nice_enums",
-            2,
-        );
+        )
+        .await?;
 
-        let (svt_res, equip_res, item_res, cc_res, enums_opt) =
-            tokio::join!(svt_fut, equip_fut, item_fut, cc_fut, enums_fut);
-        (svt_res?, equip_res?, item_res?, cc_res?, enums_opt)
+        (svt_resp, equip_resp, item_resp, cc_resp, enums_opt)
     };
 
     // Wave 2: Auxiliary CN release timestamps + JP future-sight (graceful degradation with retries)
@@ -4582,12 +4659,16 @@ pub async fn fetch_and_build_cn_master(
             .flatten()
         };
 
-        tokio::join!(
-            wars_fut,
-            shops_fut,
-            jp_svt_fut,
-            jp_equip_fut,
-            remote_jp_names_fut
+        // Gentle 2-stage concurrency for Wave 2 as well so JP ~60MB servant JSON doesn't fight JP equips on slow links
+        let (jp_svt_opt, wars_opt) = tokio::join!(jp_svt_fut, wars_fut);
+        let (jp_equip_opt, shops_opt, remote_jp_names_opt) =
+            tokio::join!(jp_equip_fut, shops_fut, remote_jp_names_fut);
+        (
+            wars_opt,
+            shops_opt,
+            jp_svt_opt,
+            jp_equip_opt,
+            remote_jp_names_opt,
         )
     };
     let jp_names = load_jp_names_with_overlay(app_data_dir, remote_jp_names_opt);
@@ -5722,6 +5803,62 @@ mod tests {
             .iter()
             .any(|g| g.stage == "costume:106501" && g.label == "灵衣·星夜礼服"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_embedded_master_seed_parses_with_cn_and_jp_data() {
+        let (master, details) = load_embedded_master_seed().expect("decode embedded master seed");
+        assert!(
+            master.servants.len() >= 400,
+            "expected >=400 servants in seed, got {}",
+            master.servants.len()
+        );
+        assert!(
+            master.equips.len() >= 2000,
+            "expected >=2000 equips in seed, got {}",
+            master.equips.len()
+        );
+        assert_eq!(details.len(), master.servants.len());
+        assert!(master.has_jp_data, "embedded seed must include JP future-sight data");
+        assert!(master.jp_servant_count >= 10);
+        assert_eq!(
+            master.updated_at, EMBEDDED_MASTER_SEED_UPDATED_AT,
+            "update EMBEDDED_MASTER_SEED_UPDATED_AT whenever refreshing master_bundle_seed.fgomaster.gz"
+        );
+
+        // Upgrade policy checks: older or CN-only cache upgrades; same/newer CN+JP cache stays untouched
+        let mut older = master.clone();
+        older.updated_at = "2026-11-01 00:00:00".to_string();
+        assert!(should_upgrade_from_embedded_seed(&older));
+
+        let mut cn_only = master.clone();
+        cn_only.updated_at = "2027-01-15 12:00:00".to_string();
+        cn_only.has_jp_data = false;
+        assert!(should_upgrade_from_embedded_seed(&cn_only));
+
+        assert!(!should_upgrade_from_embedded_seed(&master));
+        let mut newer = master.clone();
+        newer.updated_at = "2027-01-15 12:00:00".to_string();
+        assert!(!should_upgrade_from_embedded_seed(&newer));
+    }
+
+    #[test]
+    fn test_offline_master_bundle_plain_json_and_error_guards() {
+        let (master, details) = load_embedded_master_seed().expect("decode embedded seed");
+        let plain_bundle = OfflineMasterBundle {
+            format_version: 1,
+            exported_at: "2026-12-31 20:00:00".to_string(),
+            master: master.clone(),
+            details: details.clone(),
+        };
+        let plain_bytes = serde_json::to_vec(&plain_bundle).unwrap();
+        let (m3, d3) = parse_offline_master_bundle(&plain_bytes).expect("decode plain json bundle");
+        assert_eq!(m3.servants.len(), master.servants.len());
+        assert_eq!(d3.len(), details.len());
+
+        // Reject invalid payloads cleanly
+        assert!(parse_offline_master_bundle(b"").is_err());
+        assert!(parse_offline_master_bundle(b"not valid json").is_err());
     }
 
     #[tokio::test]

@@ -3548,6 +3548,7 @@ export default function App() {
           onClose={() => setResourceModalOpen(false)}
           master={master}
           masterLoading={masterLoading}
+          masterError={masterError}
           onRefreshMaster={() => fetchMaster(true)}
           updateInfo={appUpdateInfo}
           onUpdateInfoChange={setAppUpdateInfo}

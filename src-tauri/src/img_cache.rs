@@ -16,6 +16,9 @@ const KNOWN_CACHE_TOP_DIRS: &[&str] = &[
     "Items",
     "Equip",
     "CommandCodes",
+    "CommandGraph",
+    "SkillIcons",
+    "Enemys",
     "Servants",
     "CharaFigure",
     "CharaIcon",
@@ -95,7 +98,10 @@ fn is_managed_cache_rel(rel_key: &str, manifest: &HashSet<String>) -> bool {
     if rel_key == MANIFEST_FILE_NAME {
         return false;
     }
-    if rel_key.contains(".tmp.") || rel_key.ends_with(".migrate.tmp") {
+    if rel_key.contains(".tmp.")
+        || rel_key.ends_with(".migrate.tmp")
+        || rel_key.ends_with(".import.tmp")
+    {
         return false;
     }
     manifest.contains(rel_key) || is_known_atlas_cache_rel(rel_key)
@@ -103,6 +109,66 @@ fn is_managed_cache_rel(rel_key: &str, manifest: &HashSet<String>) -> bool {
 
 const ATLAS_JP_STATIC: &str = "https://static.atlasacademy.io/JP";
 const ATLAS_CN_STATIC: &str = "https://static.atlasacademy.io/CN";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePackImportResult {
+    pub imported: u32,
+    pub skipped: u32,
+    pub ignored: u32,
+    pub imported_bytes: u64,
+    pub total_cached_files: u64,
+    pub total_cached_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePackImportProgress {
+    pub running: bool,
+    pub done: u32,
+    pub total: u32,
+    pub imported: u32,
+    pub skipped: u32,
+    pub ignored: u32,
+    pub finished: bool,
+}
+
+/// Normalize a zip entry name into a safe Atlas cache relative path (`Faces/...`, `Items/...`, etc.).
+/// Strips any optional top-level wrapper folder (e.g. `FGO基础图标离线包/Faces/f_1001000.png` -> `Faces/f_1001000.png`)
+/// and rejects path traversal (`..`, drive letters) or non-image / non-Atlas files.
+fn extract_atlas_rel_from_zip_entry(raw_name: &str) -> Option<String> {
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.ends_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.iter().any(|s| *s == "..") {
+        return None;
+    }
+    let start_idx = segments.iter().position(|seg| {
+        KNOWN_CACHE_TOP_DIRS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(seg))
+    })?;
+    if start_idx + 1 >= segments.len() {
+        return None;
+    }
+    let canonical_top = KNOWN_CACHE_TOP_DIRS
+        .iter()
+        .find(|k| k.eq_ignore_ascii_case(segments[start_idx]))?;
+    let mut rel_parts = Vec::with_capacity(segments.len() - start_idx);
+    rel_parts.push(*canonical_top);
+    rel_parts.extend_from_slice(&segments[start_idx + 1..]);
+    let rel_key = rel_parts.join("/");
+    if is_known_atlas_cache_rel(&rel_key) {
+        Some(rel_key)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +212,7 @@ pub struct ImageCacheManager {
     client: reqwest::Client,
     cancel_flag: Arc<AtomicBool>,
     migrating: Arc<AtomicBool>,
+    importing: Arc<AtomicBool>,
     progress: Arc<Mutex<OfflineDownloadProgress>>,
 }
 
@@ -343,6 +410,24 @@ fn remove_empty_managed_subdirs(root: &Path, cur: &Path) {
     }
 }
 
+/// Detect a portable co-located image cache next to the executable so a green zip bundle
+/// containing `FGO御主工具箱.exe` + `fgo_img_cache/` (or `Faces/` directly) works 0-config out of the box.
+fn detect_portable_sibling_cache_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let has_any_atlas_subdir = |dir: &Path| {
+        KNOWN_CACHE_TOP_DIRS
+            .iter()
+            .any(|sub| dir.join(sub).is_dir())
+    };
+    let dedicated = exe_dir.join(MANAGED_SUBDIR_NAME);
+    if dedicated.is_dir() && has_any_atlas_subdir(&dedicated) {
+        return Some(dedicated);
+    }
+    if exe_dir.join("Faces").is_dir() {
+        return Some(exe_dir.to_path_buf());
+    }
+    None
+}
+
 impl ImageCacheManager {
     #[allow(dead_code)]
     pub fn new(app_data_dir: &Path) -> Self {
@@ -355,6 +440,12 @@ impl ImageCacheManager {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .and_then(|exe_dir| detect_portable_sibling_cache_dir(&exe_dir))
+            })
             .unwrap_or_else(|| default_dir.clone());
         let _ = std::fs::create_dir_all(&active_dir);
         let client = reqwest::Client::builder()
@@ -369,8 +460,13 @@ impl ImageCacheManager {
             client,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             migrating: Arc::new(AtomicBool::new(false)),
+            importing: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(OfflineDownloadProgress::default())),
         }
+    }
+
+    pub fn is_busy_mutating(&self) -> bool {
+        self.migrating.load(Ordering::SeqCst) || self.importing.load(Ordering::SeqCst)
     }
 
     pub fn default_dir(&self) -> PathBuf {
@@ -413,6 +509,9 @@ impl ImageCacheManager {
     pub fn clear_cache(&self) -> Result<()> {
         if self.migrating.load(Ordering::SeqCst) {
             return Err(anyhow::anyhow!("正在迁移图片缓存目录，请稍后再清空"));
+        }
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("正在导入离线图片包，请稍后再清空"));
         }
         self.cancel_download();
         let dir = self.current_dir();
@@ -458,6 +557,9 @@ impl ImageCacheManager {
     ) -> Result<ImageCacheStats> {
         if self.progress.lock().unwrap().running {
             return Err(anyhow::anyhow!("正在进行离线图片下载，请先停止下载再更换目录"));
+        }
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("正在导入离线图片包，请等待导入完成后再更换目录"));
         }
         if self
             .migrating
@@ -837,6 +939,175 @@ impl ImageCacheManager {
 
         init
     }
+
+    /// Incrementally merge an offline image pack `.zip` into the active local image cache directory.
+    /// Existing non-empty images are skipped (never clobbered), non-Atlas/unsafe entries are ignored,
+    /// each image is extracted via a size-capped temp file + atomic rename so a corrupt zip never
+    /// leaves half-written PNGs behind, and all entries are recorded in `.fgo_cache_manifest.txt`.
+    pub fn import_zip_archive(
+        &self,
+        zip_path: &Path,
+        app: Option<&AppHandle>,
+    ) -> Result<ImagePackImportResult, String> {
+        const MAX_SINGLE_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+        if self.progress.lock().unwrap().running {
+            return Err("正在执行离线图片下载，请先取消或等待下载完成后再导入图片包".to_string());
+        }
+        if self.migrating.load(Ordering::SeqCst) {
+            return Err("正在迁移图片缓存目录，请等待迁移完成后再导入图片包".to_string());
+        }
+        if self
+            .importing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("已有图片压缩包正在导入中，请稍候".to_string());
+        }
+        struct ImportGuard(Arc<AtomicBool>);
+        impl Drop for ImportGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ImportGuard(Arc::clone(&self.importing));
+
+        let emit_prog = |running: bool, done: u32, total: u32, imported: u32, skipped: u32, ignored: u32, finished: bool| {
+            if let Some(handle) = app {
+                let _ = handle.emit(
+                    "image-pack-import-progress",
+                    &ImagePackImportProgress {
+                        running,
+                        done,
+                        total,
+                        imported,
+                        skipped,
+                        ignored,
+                        finished,
+                    },
+                );
+            }
+        };
+
+        let file = std::fs::File::open(zip_path)
+            .map_err(|e| format!("无法打开图片压缩包 {}: {}", zip_path.display(), e))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("解析 .zip 压缩包失败（请确认是有效的 zip 文件）: {}", e))?;
+
+        let cache_dir = self.current_dir();
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("创建图片缓存目录失败: {}", e))?;
+        let mut manifest = load_manifest(&cache_dir);
+
+        let total_entries = archive.len() as u32;
+        let mut imported: u32 = 0;
+        let mut skipped: u32 = 0;
+        let mut ignored: u32 = 0;
+        let mut imported_bytes: u64 = 0;
+        emit_prog(true, 0, total_entries, 0, 0, 0, false);
+
+        for idx in 0..archive.len() {
+            let entry = archive
+                .by_index(idx)
+                .map_err(|e| {
+                    emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                    format!("读取压缩包条目 #{} 失败: {}", idx, e)
+                })?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(rel_key) = extract_atlas_rel_from_zip_entry(entry.name()) else {
+                ignored += 1;
+                let done = (idx + 1) as u32;
+                if done % 25 == 0 || done == total_entries {
+                    emit_prog(true, done, total_entries, imported, skipped, ignored, false);
+                }
+                continue;
+            };
+
+            let target_path = cache_dir.join(&rel_key);
+            if is_valid_non_empty_file(&target_path) {
+                manifest.insert(rel_key);
+                skipped += 1;
+                let done = (idx + 1) as u32;
+                if done % 25 == 0 || done == total_entries {
+                    emit_prog(true, done, total_entries, imported, skipped, ignored, false);
+                }
+                continue;
+            }
+
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| {
+                        emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                        format!("创建子目录失败 {}: {}", parent.display(), e)
+                    })?;
+            }
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = target_path.with_extension(format!("tmp.{}.import.tmp", seq));
+            let mut out = std::fs::File::create(&tmp_path)
+                .map_err(|e| {
+                    emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                    format!("创建临时缓存图片失败 {}: {}", tmp_path.display(), e)
+                })?;
+            let mut limited = std::io::Read::take(entry, MAX_SINGLE_IMAGE_BYTES + 1);
+            let copy_res = std::io::copy(&mut limited, &mut out);
+            drop(out);
+
+            let written = match copy_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                    return Err(format!("解压图片失败 {}: {}", rel_key, e));
+                }
+            };
+            if written == 0 {
+                let _ = std::fs::remove_file(&tmp_path);
+                ignored += 1;
+                continue;
+            }
+            if written > MAX_SINGLE_IMAGE_BYTES {
+                let _ = std::fs::remove_file(&tmp_path);
+                emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                return Err(format!(
+                    "压缩包内单张图片 {} 超过 25 MB 安全上限，已中止导入",
+                    rel_key
+                ));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                emit_prog(false, idx as u32, total_entries, imported, skipped, ignored, false);
+                return Err(format!("落盘缓存图片失败 {}: {}", rel_key, e));
+            }
+            manifest.insert(rel_key);
+            imported += 1;
+            imported_bytes += written;
+            let done = (idx + 1) as u32;
+            if done % 25 == 0 || done == total_entries {
+                emit_prog(true, done, total_entries, imported, skipped, ignored, false);
+            }
+        }
+
+        if imported == 0 && skipped == 0 {
+            emit_prog(false, total_entries, total_entries, 0, 0, ignored, false);
+            return Err(
+                "压缩包内未找到有效的 FGO 图片缓存目录（Faces / Items / CommandCodes / SkillIcons / CharaGraph 等）"
+                    .to_string(),
+            );
+        }
+
+        save_manifest(&cache_dir, &manifest);
+        emit_prog(false, total_entries, total_entries, imported, skipped, ignored, true);
+        let st = self.stats();
+        Ok(ImagePackImportResult {
+            imported,
+            skipped,
+            ignored,
+            imported_bytes,
+            total_cached_files: st.cached_files,
+            total_cached_bytes: st.total_bytes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1272,107 @@ mod tests {
         legacy_mgr.migrate_cache_dir(legacy_mgr.default_dir(), None).unwrap();
         assert_eq!(std::fs::read(&demo_file).unwrap(), b"DO NOT DELETE");
         assert_eq!(std::fs::read(&nested_doc).unwrap(), b"KEEP ME");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_import_zip_archive_merges_safely_and_strips_wrapper() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "fgo_img_zip_import_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let app_dir = root.join("app_data");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let mgr = ImageCacheManager::new(&app_dir);
+
+        // Build zip #1 with wrapper directory, direct directory, zip-slip attempt, and non-image noise
+        let zip1_path = root.join("pack1.zip");
+        {
+            let f = std::fs::File::create(&zip1_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("FGO基础图标离线包/Faces/f_1001000.png", opts)
+                .unwrap();
+            zw.write_all(b"PNG_FACE_1").unwrap();
+            zw.start_file("Items/94000100.png", opts).unwrap();
+            zw.write_all(b"PNG_ITEM_1").unwrap();
+            zw.start_file("../../evil.png", opts).unwrap();
+            zw.write_all(b"EVIL").unwrap();
+            zw.start_file("FGO基础图标离线包/README.txt", opts).unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let res1 = mgr.import_zip_archive(&zip1_path, None).unwrap();
+        assert_eq!(res1.imported, 2);
+        assert_eq!(res1.skipped, 0);
+        assert_eq!(res1.ignored, 2);
+        assert_eq!(res1.total_cached_files, 2);
+        assert_eq!(
+            std::fs::read(mgr.local_path("Faces/f_1001000.png")).unwrap(),
+            b"PNG_FACE_1"
+        );
+        assert!(!root.join("evil.png").exists());
+
+        // Build zip #2 with 1 overlapping image (must skip & keep original) + 1 new image
+        let zip2_path = root.join("pack2.zip");
+        {
+            let f = std::fs::File::create(&zip2_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("Faces/f_1001000.png", opts).unwrap();
+            zw.write_all(b"SHOULD_NOT_OVERWRITE").unwrap();
+            zw.start_file("SkillIcons/skill_001.png", opts).unwrap();
+            zw.write_all(b"PNG_SKILL_1").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let res2 = mgr.import_zip_archive(&zip2_path, None).unwrap();
+        assert_eq!(res2.imported, 1);
+        assert_eq!(res2.skipped, 1);
+        assert_eq!(res2.total_cached_files, 3);
+        assert_eq!(
+            std::fs::read(mgr.local_path("Faces/f_1001000.png")).unwrap(),
+            b"PNG_FACE_1"
+        );
+
+        // Concurrent lock guard: while importing flag is set, clear/migrate/second import must all reject cleanly
+        mgr.importing.store(true, Ordering::SeqCst);
+        assert!(mgr.is_busy_mutating());
+        assert!(mgr.clear_cache().is_err());
+        assert!(mgr.migrate_cache_dir(root.join("other"), None).is_err());
+        assert!(mgr.import_zip_archive(&zip2_path, None).is_err());
+        mgr.importing.store(false, Ordering::SeqCst);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_detect_portable_sibling_cache_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "fgo_portable_cache_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(detect_portable_sibling_cache_dir(&empty_dir).is_none());
+
+        // Layout A: <exe_dir>/fgo_img_cache/Faces (preferred clean portable layout)
+        let dir_a = root.join("layout_a");
+        std::fs::create_dir_all(dir_a.join(MANAGED_SUBDIR_NAME).join("Faces")).unwrap();
+        assert_eq!(
+            detect_portable_sibling_cache_dir(&dir_a),
+            Some(dir_a.join(MANAGED_SUBDIR_NAME))
+        );
+
+        // Layout B: <exe_dir>/Faces directly next to exe
+        let dir_b = root.join("layout_b");
+        std::fs::create_dir_all(dir_b.join("Faces")).unwrap();
+        assert_eq!(detect_portable_sibling_cache_dir(&dir_b), Some(dir_b));
 
         let _ = std::fs::remove_dir_all(&root);
     }

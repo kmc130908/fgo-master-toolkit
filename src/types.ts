@@ -590,6 +590,25 @@ export interface AdbCertInstallResult {
   runningFgoPackages: string[];
 }
 
+export interface ImagePackImportResult {
+  imported: number;
+  skipped: number;
+  ignored: number;
+  importedBytes: number;
+  totalCachedFiles: number;
+  totalCachedBytes: number;
+}
+
+export interface ImagePackImportProgress {
+  running: boolean;
+  done: number;
+  total: number;
+  imported: number;
+  skipped: number;
+  ignored: number;
+  finished: boolean;
+}
+
 export interface ImportHistoryItem {
   id: number;
   sourceType: string;

@@ -1,6 +1,6 @@
 # FGO 御主工具箱 — 技术架构文档
 
-本文档记录 **FGO 御主工具箱（v0.8.6）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
+本文档记录 **FGO 御主工具箱（v0.8.7）** 的系统架构、模块职责、多账号与数据解析规范、本地图片缓存安全隔离与迁移机制、内置只读代理与脱敏抓包导出、托盘轻量模式及核心算法实现，便于后续维护与二次开发。
 
 ---
 
@@ -70,8 +70,8 @@ flowchart TB
 | `src/tray.rs` | Windows 系统托盘图标与右键菜单、关闭窗口行为持久化（`exit` / `tray` / `lightweight`）、销毁 WebView2 真轻量模式与重建主窗口、以及进入轻量模式时的 `master_cache` 释放 + SQLite `PRAGMA shrink_memory` + Win32 `SetProcessWorkingSetSize` 内存修剪 |
 | `src/models.rs` | 前后端共享数据结构（`ParsedAccount` 含 `account_key`/`bag_instances`/`present_box_entries`、`AccountSummary`、`RawPacketMeta`、`MasterData`、`MasterServant` 含 `server_status`/`jp_*` 影子字段、`ServantSkillDetail` 含 `form_label`、`MasterQuest` 含 `is_ended`、`CustomTeamSlot` 含 `cost_override`、`AppSettings` 含 `image_cache_dir` 等），均启用 `#[serde(rename_all = "camelCase")]` 与 `#[serde(default)]` |
 | `src/parser.rs` | `ac.php` 登录全量包解析（直出 JSON 与 Base64）、100..104 附加技能、按实例 ID 追踪礼装/种火/芙芙与按礼物 ID 追踪礼物箱的增量合并 `merge_ac_incremental`（含跨账号拦截与显式空礼物箱清空）；并提供 `sanitize_raw_ac_packet`（剔除登录凭证）与 `merge_raw_ac_incremental`（区分整表快照表与实体增量表，支持附加技能平行数组原地去重合并） |
-| `src/master.rs` | 两波并发拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`、精确累加同技能 `self + party` 充能、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容；摘要 JSON 按 revision 版本化落盘（`master_cn_v16_<rev>.json`），数据库激活成功后再清理旧版 JSON，保证失败时旧版 100% 离线可用 |
-| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；自定义目录自动落入应用专用子目录 `fgo_img_cache` 并维护写入清单 `.fgo_cache_manifest.txt`，清空与跨盘符迁移仅操作托管缓存文件，严格保护目录内用户原有无关文件 |
+| `src/master.rs` | 两波低并发（每阶段至多 2 路）+ 指数退避重试（`system-proxy` 自动走系统代理）拉取 Atlas CN/JP 数据：完整合并常驻 `traitAdd`、精确累加同技能 `self + party` 充能、精准区分技能强化本与灵基形态切换技能（`form_label`）、剥离国服预载未开放内容；内嵌约 0.97 MB 的国+日服压缩图鉴种子（`data/master_bundle_seed.fgomaster.gz`），支持首启 0 秒离线初始化与新版 `.exe` 自动静默升级旧缓存；摘要 JSON 按 revision 版本化落盘，保证失败时旧版 100% 离线可用 |
+| `src/img_cache.rs` | 本地磁盘图片缓存引擎：通过 `fgoimg://` 协议服务前端请求（优先 JP 无和谐回退 CN）；启动时自动识别 `.exe` 同目录便携 `fgo_img_cache/` 或 `Faces/` 实现解压即用；支持离线图片包（`.zip`）增量合并导入（含实时进度条、外层目录自动剥离、单图 25 MB 上限、原子临时文件落盘、路径穿越防护与导入/下载/迁移/清空四方并发互斥锁）；自定义目录落入专用子目录 `fgo_img_cache` 并维护 `.fgo_cache_manifest.txt` 严格保护用户无关文件 |
 | `src/db.rs` | `rusqlite`（bundled）本地数据库，管理多账号表 `accounts`（按 `friendCode` 自动识别、老库单账号无感迁移）、按账号隔离的 `account_snapshots`（每账号保留最近 3 份，单事务绑定 `payload + raw_packet + raw_packet_meta`，恢复旧版无原始包快照自动清空导出缓存）、`custom_teams`、`import_history`，以及全局共享的 `kv_store`（应用设置、关闭行为、常用礼装池 `favorite_ce_ids`）与版本化从者详情表 |
 | `src/proxy.rs` | 只读 HTTPS/HTTP 旁路代理：按域名缓存 365 天标准 `ServerAuth` 叶子证书、Win32 注册表直读上游系统代理自动串联（3s 超时 + 15s 失效熔断）、多账号并发后台静默增量同步（`proxy-background-incremental`）、放行流量诊断日志、超时与 Chunked/Keep-Alive 加固、0 阻塞后台解析 |
 | `src/adb.rs` | 全异步 ADB 自动化（不阻塞主线程）：Win32 进程路径自动定位任意自定义安装目录模拟器（支持手动指定 `adb.exe`）、雷电/MuMu 双开共存与 `android_id` 去重、优先 `adb reverse` 本机隧道 + 8 秒后台保活 + 写代理前真实端到端连通探测、POSIX LF 脚本与 `tmpfs` 内存挂载兼容只读 `/system` 及 Android 14/15 Conscrypt APEX 证书注入、国服 `com.bilibili.fatego` 检测与一键重启 |
