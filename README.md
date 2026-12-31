@@ -22,6 +22,12 @@
 
 ---
 
+## 其他说明-人类作者的说明
+- 虽然做了多账号，但是实际上我并没有多账号，如果哪位大佬真的有，还请自行辨别效果。
+- 如果还有什么问题，首先推荐自己用WorkBuddy或者豆包的工作模式，选deepseek v4.1flash/minimax m4，把仓库地址发给它，让它clone一下自己修，因为本人也是菜鸡，你问我我也不一定能整明白（狗头保命）。
+
+---
+
 ## 技术栈
 
 Tauri v2（Rust）· React 18 · TypeScript · Vite 6 · Tailwind CSS v4 · SQLite（`rusqlite`）· `tokio-rustls` / `rcgen` · [Atlas Academy API](https://api.atlasacademy.io/)
