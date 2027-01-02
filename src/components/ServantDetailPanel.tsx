@@ -12,6 +12,7 @@ import {
   Crosshair,
   Crown,
   Download,
+  Gem,
   Gift,
   Maximize2,
   Plus,
@@ -32,8 +33,12 @@ import { hasJapaneseKana, translateFgoJpEffect } from "../utils/fgoJpTranslate";
 import {
   CharaGraphEntry,
   EnrichedServant,
+  IdCountLocations,
+  MasterCommandCode,
   MasterEquip,
+  MasterItem,
   NpCardType,
+  ParsedAccount,
   ServerProgressMode,
   ServantDetail,
   ServantFormProfile,
@@ -41,14 +46,22 @@ import {
   ServantSkillDetail,
 } from "../types";
 import {
+  AppendScope,
+  MaterialsCategoryTab,
+  ServantMaterialsSection,
+  SkillScope,
+} from "./ServantMaterialsSection";
+import {
   ATTRIBUTE_CN_MAP,
   GENDER_CN_MAP,
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
   evaluateServantTraitMatch,
+  formatCeDetailText,
   getClassFullLabel,
   sqRewardForNextRank,
 } from "../utils/bondCalc";
+import { calcPalingenesisCost } from "../utils/servantGrowth";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
 import { npCardStyle } from "./ServantCard";
@@ -84,6 +97,9 @@ export function clearServantDetailCache() {
 interface ServantDetailPanelProps {
   servant: EnrichedServant;
   hasAccount: boolean;
+  account?: ParsedAccount | null;
+  items?: MasterItem[];
+  commandCodes?: MasterCommandCode[];
   masterRevision?: string;
   serverMode?: ServerProgressMode;
   clearedQuestIds?: Set<number>;
@@ -157,6 +173,9 @@ function cardLabelAndColor(card: string): { label: string; bg: string; border: s
 export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
   servant,
   hasAccount,
+  account = null,
+  items = [],
+  commandCodes = [],
   masterRevision = "",
   serverMode = "cn",
   clearedQuestIds,
@@ -174,6 +193,65 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
 }) => {
   const { master } = servant;
   const { openContextMenu, showMenuToast } = useContextMenu();
+
+  // Map 0..4 card index -> engraved MasterCommandCode for this servant
+  const engravedCcByCardIndex = useMemo(() => {
+    const out = new Map<number, MasterCommandCode>();
+    if (!account?.commandCodeEngravings || commandCodes.length === 0) return out;
+    const ccById = new Map<number, MasterCommandCode>();
+    for (const cc of commandCodes) ccById.set(cc.id, cc);
+    for (const [ccIdStr, list] of Object.entries(account.commandCodeEngravings)) {
+      const ccId = Number(ccIdStr);
+      const cc = ccById.get(ccId);
+      if (!cc) continue;
+      for (const eng of list) {
+        if (eng.svtId === master.id && eng.cardIndex >= 0 && eng.cardIndex < 5) {
+          out.set(eng.cardIndex, cc);
+        }
+      }
+    }
+    return out;
+  }, [account?.commandCodeEngravings, commandCodes, master.id]);
+
+  const currentCoins = account?.servantCoins?.[String(master.id)] ?? 0;
+
+  // Material master lookup & account item inventory map for ServantMaterialsSection
+  const itemMap = useMemo(() => {
+    const m = new Map<number, MasterItem>();
+    for (const it of items) m.set(it.id, it);
+    return m;
+  }, [items]);
+
+  const inventoryMap = useMemo(() => {
+    const m = new Map<number, IdCountLocations>();
+    for (const it of account?.items ?? []) m.set(it.id, it);
+    return m;
+  }, [account?.items]);
+
+  const materialsSectionRef = useRef<HTMLDivElement | null>(null);
+  const [materialsTab, setMaterialsTab] = useState<MaterialsCategoryTab>("skill");
+  const [materialsSkillScope, setMaterialsSkillScope] = useState<SkillScope>("all");
+  const [materialsAppendScope, setMaterialsAppendScope] = useState<AppendScope>("all");
+  const [materialsPulseKey, setMaterialsPulseKey] = useState(0);
+
+  const jumpToMaterials = (
+    tab: MaterialsCategoryTab,
+    scope?: SkillScope | AppendScope
+  ) => {
+    setMaterialsTab(tab);
+    if (tab === "skill" && scope !== undefined) {
+      setMaterialsSkillScope(scope as SkillScope);
+    } else if (tab === "append" && scope !== undefined) {
+      setMaterialsAppendScope(scope as AppendScope);
+    }
+    setMaterialsPulseKey((k) => k + 1);
+    requestAnimationFrame(() => {
+      materialsSectionRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+  };
   const isJpOnlyServant = master.serverStatus === "jp_only";
   const cacheKey = `${masterRevision}:${master.id}`;
   const [detail, setDetail] = useState<ServantDetail | null>(
@@ -229,6 +307,9 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
     setSelectedFormIdx(0);
     setSelectedNpIdx(0);
     setSkillVersionIdx({});
+    setMaterialsTab("skill");
+    setMaterialsSkillScope("all");
+    setMaterialsAppendScope("all");
     setLoadedGraphUrls({});
     setFailedGraphUrls({});
     setLightboxOpen(false);
@@ -1552,6 +1633,22 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   画师：{detail.illustrator}
                 </span>
               )}
+              {(!hasAccount || (isJpOnlyServant && !servant.owned)) && (
+                <button
+                  type="button"
+                  onClick={() => jumpToMaterials("ascension")}
+                  data-tooltip="跳转到下方「灵基再临 & 升级」查看再临素材、经验与 QP 估算"
+                  className="chaldea-lift-sm inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-semibold cursor-pointer"
+                  style={{
+                    background: "var(--accent-gold-bg)",
+                    borderColor: "var(--accent-gold-border)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <Gem className="w-3 h-3" />
+                  再临&升级
+                </button>
+              )}
             </div>
 
             {/* Personal Account Status Box */}
@@ -1637,7 +1734,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
 
                   <div
-                    className="flex items-center gap-2.5 text-xs"
+                    className="flex items-center gap-2 text-xs"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     {(servant.coinCount ?? 0) > 0 && (
@@ -1649,6 +1746,20 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                         硬币 {servant.coinCount}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => jumpToMaterials("ascension")}
+                      data-tooltip="跳转到下方「灵基再临 & 升级」查看再临素材、经验与 QP 估算"
+                      className="chaldea-lift-sm inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors"
+                      style={{
+                        background: "var(--accent-gold-bg)",
+                        borderColor: "var(--accent-gold-border)",
+                        color: "var(--accent-gold)",
+                      }}
+                    >
+                      <Gem className="w-3 h-3" />
+                      再临&升级
+                    </button>
                   </div>
                 </div>
 
@@ -1734,7 +1845,213 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                       }}
                     />
                   </div>
+
+                  {/* SVG Bond 6 -> 15 Milestone Track (includes pre-10 SQ/Apple + Bond 10 CE + 11~15 +30 SQ) (#B10) */}
+                  <div className="pt-1.5">
+                    <svg
+                      viewBox="0 0 460 40"
+                      className="w-full h-10 overflow-visible"
+                      aria-label="羁绊6至15奖励里程碑轨道"
+                    >
+                      {(() => {
+                        const ranks = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                        const startX = 20;
+                        const stepX = 46.6;
+                        const xs = ranks.map((_, i) => startX + i * stepX);
+                        const y = 13;
+                        const frac =
+                          servant.bondRank < 6
+                            ? 0
+                            : servant.bondRank >= 15
+                            ? 1
+                            : (servant.bondRank - 6 + servant.rankProgress) / 9;
+                        const fillX = xs[0] + (xs[xs.length - 1] - xs[0]) * frac;
+                        return (
+                          <>
+                            <line
+                              x1={xs[0]}
+                              y1={y}
+                              x2={xs[xs.length - 1]}
+                              y2={y}
+                              stroke="var(--border-strong)"
+                              strokeWidth={2.8}
+                              strokeLinecap="round"
+                            />
+                            {frac > 0 && (
+                              <line
+                                x1={xs[0]}
+                                y1={y}
+                                x2={fillX}
+                                y2={y}
+                                stroke="var(--accent-gold)"
+                                strokeWidth={3.2}
+                                strokeLinecap="round"
+                              />
+                            )}
+                            {ranks.map((rk, i) => {
+                              const cx = xs[i];
+                              const reached = servant.bondRank >= rk;
+                              const unlockedCap = servant.bondCap >= rk;
+                              const sq = sqRewardForNextRank(master.rarity, rk - 1);
+                              const subLabel =
+                                rk === 10
+                                  ? "绊礼"
+                                  : sq > 0
+                                  ? `+${sq}石`
+                                  : "苹果";
+                              const isMajor = rk >= 10;
+                              return (
+                                <g key={rk}>
+                                  <title>
+                                    绊 {rk}：{rk === 10 ? "解锁专属10绊礼装" : sq > 0 ? `奖励 ${sq} 圣晶石` : "奖励黄金果实"}
+                                  </title>
+                                  <circle
+                                    cx={cx}
+                                    cy={y}
+                                    r={reached ? (isMajor ? 5 : 4.2) : isMajor ? 4.2 : 3.5}
+                                    fill={
+                                      reached
+                                        ? rk >= 11
+                                          ? "var(--accent-gold)"
+                                          : "var(--accent-cyan)"
+                                        : unlockedCap
+                                        ? "var(--bg-panel-solid)"
+                                        : "var(--bg-control)"
+                                    }
+                                    stroke={
+                                      reached
+                                        ? rk >= 11
+                                          ? "var(--accent-gold-strong)"
+                                          : "var(--accent-cyan)"
+                                        : unlockedCap
+                                        ? "var(--accent-cyan)"
+                                        : "var(--border-strong)"
+                                    }
+                                    strokeWidth={reached ? 2 : 1.4}
+                                  />
+                                  <text
+                                    x={cx}
+                                    y={27}
+                                    textAnchor="middle"
+                                    fontSize="8.5"
+                                    fontWeight={reached ? "700" : "500"}
+                                    fill={
+                                      reached
+                                        ? rk >= 11
+                                          ? "var(--accent-gold)"
+                                          : "var(--accent-cyan)"
+                                        : "var(--text-secondary)"
+                                    }
+                                  >
+                                    绊{rk}
+                                  </text>
+                                  <text
+                                    x={cx}
+                                    y={37}
+                                    textAnchor="middle"
+                                    fontSize="7.8"
+                                    fontWeight={rk >= 11 && reached ? "700" : "500"}
+                                    fill={
+                                      rk >= 11
+                                        ? reached
+                                          ? "var(--accent-gold)"
+                                          : "var(--text-muted)"
+                                        : "var(--text-muted)"
+                                    }
+                                  >
+                                    {subLabel}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </>
+                        );
+                      })()}
+                    </svg>
+                  </div>
                 </div>
+
+                {/* Servant Coin & Lv.120 / Append Skill Planner */}
+                {servant.owned && (() => {
+                  const lv = servant.bestOwned?.lv ?? 0;
+                  const exceedCount = servant.bestOwned?.exceedCount ?? 0;
+                  const effectiveRarity =
+                    master.id === 800100 && (lv > 80 || exceedCount > 0)
+                      ? 5
+                      : master.rarity;
+                  const unlockedAppends = playerAppendLvs.filter((l) => l > 0).length;
+                  const canUnlockMoreAppends = Math.floor(currentCoins / 120);
+                  const coinsNeededFor120 = calcPalingenesisCost(
+                    effectiveRarity,
+                    lv,
+                    120,
+                    exceedCount
+                  ).coins;
+                  const coinsGapFor120 = Math.max(0, coinsNeededFor120 - currentCoins);
+                  const coinPct =
+                    coinsNeededFor120 > 0
+                      ? Math.min(100, Math.round((currentCoins / coinsNeededFor120) * 100))
+                      : 100;
+                  return (
+                    <div className="pt-2 border-t chaldea-divider space-y-1.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className="inline-flex items-center gap-1.5 font-medium"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          <Coins className="w-3.5 h-3.5" style={{ color: "var(--accent-gold)" }} />
+                          从者硬币：
+                          <strong className="tabular-nums" style={{ color: "var(--accent-gold)" }}>
+                            {currentCoins.toLocaleString()}
+                          </strong>{" "}
+                          枚
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+                          <span style={{ color: "var(--text-secondary)" }}>
+                            被动已开 {unlockedAppends}/5 · 现可再开{" "}
+                            <strong style={{ color: "var(--accent-cyan)" }}>
+                              {Math.min(5 - unlockedAppends, canUnlockMoreAppends)}
+                            </strong>{" "}
+                            个
+                          </span>
+                          <span style={{ color: "var(--border-strong)" }}>|</span>
+                          {lv >= 120 ? (
+                            <span className="font-semibold" style={{ color: "var(--accent-gold)" }}>
+                              已达成 Lv.120
+                            </span>
+                          ) : coinsNeededFor120 === 0 ? (
+                            <span className="font-semibold" style={{ color: "var(--status-safe)" }}>
+                              Lv.120 上限已解锁（需 0 枚）
+                            </span>
+                          ) : coinsGapFor120 === 0 ? (
+                            <span className="font-semibold" style={{ color: "var(--status-safe)" }}>
+                              硬币已够冲 Lv.120（需 {coinsNeededFor120} 枚）
+                            </span>
+                          ) : (
+                            <span style={{ color: "var(--status-warn)" }}>
+                              距 Lv.120 还差 <strong>{coinsGapFor120}</strong> 枚（共需 {coinsNeededFor120}）
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{ background: "var(--bg-card)" }}
+                      >
+                        <div
+                          className="h-full transition-all"
+                          style={{
+                            width: `${coinPct}%`,
+                            background:
+                              lv >= 120 || coinsGapFor120 === 0
+                                ? "var(--accent-gold)"
+                                : "var(--status-warn)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
               )
             )}
@@ -1743,7 +2060,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
             <div className="rounded-xl chaldea-card p-3 space-y-2.5">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[0.8125rem]">
                 <div
-                  className="rounded-lg p-2 border"
+                  className="chaldea-lift-sm rounded-lg p-2 border"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -1764,7 +2081,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
                 </div>
                 <div
-                  className="rounded-lg p-2 border"
+                  className="chaldea-lift-sm rounded-lg p-2 border"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -1785,7 +2102,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
                 </div>
                 <div
-                  className="rounded-lg p-2 border"
+                  className="chaldea-lift-sm rounded-lg p-2 border"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -1806,7 +2123,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   </div>
                 </div>
                 <div
-                  className="rounded-lg p-2 border"
+                  className="chaldea-lift-sm rounded-lg p-2 border"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -1828,29 +2145,55 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 </div>
               </div>
 
-              {/* Command Cards + Hits + NP Rate */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t chaldea-divider text-xs">
-                <div className="flex items-center gap-1">
+              {/* Official Bundled FGO Command Card Icons + Engraved Command Code Overlay (#B9) */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t chaldea-divider text-xs">
+                <div className="flex items-center gap-1.5">
                   <span
-                    className="text-xs mr-1"
+                    className="text-xs mr-0.5 shrink-0"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     配卡
                   </span>
                   {(detail?.cards ?? master.cards ?? []).map((c, idx) => {
-                    const st = cardLabelAndColor(c);
+                    const isB = c === "buster";
+                    const isA = c === "arts";
+                    const cc = engravedCcByCardIndex.get(idx);
+                    const iconSrc = isB
+                      ? "/fgo-icons/card_buster.png"
+                      : isA
+                      ? "/fgo-icons/card_arts.png"
+                      : "/fgo-icons/card_quick.png";
+                    const labelTxt = isB ? "Buster" : isA ? "Arts" : "Quick";
+                    const cardTitle = cc
+                      ? `第 ${idx + 1} 张指令卡（${labelTxt}）\n已刻印纹章：${cc.name}\n${cc.detail || ""}`
+                      : `第 ${idx + 1} 张指令卡（${labelTxt}）`;
                     return (
-                      <span
+                      <div
                         key={idx}
-                        style={{
-                          background: st.bg,
-                          borderColor: st.border,
-                          color: st.text,
-                        }}
-                        className="px-1.5 py-0.5 rounded border text-[0.6875rem] font-bold"
+                        title={cardTitle}
+                        className="relative w-10 h-10 shrink-0 select-none"
                       >
-                        {c === "buster" ? "红" : c === "arts" ? "蓝" : "绿"}
-                      </span>
+                        <img
+                          src={iconSrc}
+                          alt={labelTxt}
+                          draggable={false}
+                          className="w-10 h-10 object-contain drop-shadow-sm"
+                        />
+                        {cc && (
+                          <div
+                            className="absolute -top-1 -right-1 w-5 h-5 rounded-md overflow-hidden border shadow-md bg-slate-900"
+                            style={{ borderColor: "var(--accent-gold)" }}
+                          >
+                            {cc.face && (
+                              <img
+                                src={resolveFgoImageUrl(cc.face)}
+                                alt={cc.name}
+                                className="w-full h-full object-cover"
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
@@ -1910,7 +2253,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                           ? `\n⚠ 仅【${item.stageHint}】形态生效`
                           : ""
                       }`}
-                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs ${
+                      className={`chaldea-lift-sm inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs ${
                         hasAccount && !item.owned ? "opacity-55" : ""
                       }`}
                       style={{
@@ -2391,7 +2734,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                 return (
                   <div
                     key={`${num}-${sk.id}`}
-                    className="rounded-xl border p-3 space-y-2"
+                    className="chaldea-lift-sm rounded-xl border p-3 space-y-2"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
@@ -2506,6 +2849,14 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                                 当前 Lv.{myLv}
                               </span>
                             )}
+                            {cdStart !== undefined && (
+                              <span
+                                className="text-xs tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                CD {cdStart} → {cdEnd}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2592,14 +2943,22 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                             })()}
                           </div>
                         )}
-                        {cdStart !== undefined && (
-                          <span
-                            className="text-xs tabular-nums"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            CD {cdStart} → {cdEnd}
-                          </span>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            jumpToMaterials("skill", num as 1 | 2 | 3)
+                          }
+                          data-tooltip={`跳转到下方「主动技能」查看技能 ${num} 升级材料与库存`}
+                          className="chaldea-lift-sm inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors"
+                          style={{
+                            background: "var(--accent-cyan-bg)",
+                            borderColor: "var(--accent-cyan-border)",
+                            color: "var(--accent-cyan)",
+                          }}
+                        >
+                          <Gem className="w-3 h-3" />
+                          升级材料
+                        </button>
                       </div>
                     </div>
 
@@ -2722,7 +3081,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                     {detail.classPassives.map((p) => (
                       <div
                         key={p.id}
-                        className="flex items-start gap-2 rounded-lg p-2 border text-xs"
+                        className="chaldea-lift-sm flex items-start gap-2 rounded-lg p-2 border text-xs"
                         style={{
                           background: "var(--bg-control)",
                           borderColor: "var(--border-subtle)",
@@ -2771,7 +3130,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                       return (
                         <div
                           key={`${ap.id}-${i}`}
-                          className="flex items-start gap-2 rounded-lg p-2 border text-xs"
+                          className="chaldea-lift-sm flex items-start gap-2 rounded-lg p-2 border text-xs"
                           style={{
                             background: unlocked
                               ? "var(--accent-gold-bg)"
@@ -2796,41 +3155,61 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                               >
                                 A{i + 1} · {ap.name}
                               </span>
-                              {hasAccount && servant.owned && (
-                                <span
-                                  className="shrink-0 px-1.5 py-0.2 rounded text-[0.6875rem] font-bold border tabular-nums"
-                                  style={
-                                    !hasAppendDataSynced
-                                      ? {
-                                          background: "var(--status-warn-bg)",
-                                          borderColor: "var(--status-warn)",
-                                          color: "var(--status-warn)",
-                                        }
+                              <div className="flex items-center gap-1 shrink-0">
+                                {hasAccount && servant.owned && (
+                                  <span
+                                    className="px-1.5 py-0.2 rounded text-[0.6875rem] font-bold border tabular-nums"
+                                    style={
+                                      !hasAppendDataSynced
+                                        ? {
+                                            background: "var(--status-warn-bg)",
+                                            borderColor: "var(--status-warn)",
+                                            color: "var(--status-warn)",
+                                          }
+                                        : unlocked
+                                        ? {
+                                            background: "var(--status-safe-bg)",
+                                            borderColor: "var(--status-safe)",
+                                            color: "var(--status-safe)",
+                                          }
+                                        : {
+                                            background: "var(--bg-card)",
+                                            borderColor: "var(--border-subtle)",
+                                            color: "var(--text-muted)",
+                                          }
+                                    }
+                                    title={
+                                      !hasAppendDataSynced
+                                        ? "当前为旧版账号快照，不含附加技能数据，请重新抓包/导入一次 ac.php"
+                                        : undefined
+                                    }
+                                  >
+                                    {!hasAppendDataSynced
+                                      ? "请重新同步"
                                       : unlocked
-                                      ? {
-                                          background: "var(--status-safe-bg)",
-                                          borderColor: "var(--status-safe)",
-                                          color: "var(--status-safe)",
-                                        }
-                                      : {
-                                          background: "var(--bg-card)",
-                                          borderColor: "var(--border-subtle)",
-                                          color: "var(--text-muted)",
-                                        }
+                                      ? `Lv.${apLv}`
+                                      : "未开启"}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    jumpToMaterials(
+                                      "append",
+                                      (i + 1) as 1 | 2 | 3 | 4 | 5
+                                    )
                                   }
-                                  title={
-                                    !hasAppendDataSynced
-                                      ? "当前为旧版账号快照，不含附加技能数据，请重新抓包/导入一次 ac.php"
-                                      : undefined
-                                  }
+                                  data-tooltip={`跳转到下方「附加技能」查看 A${i + 1} 解锁硬币与升级材料`}
+                                  className="px-1.5 py-0.2 rounded border text-[0.6875rem] font-semibold cursor-pointer hover:brightness-110 transition-colors"
+                                  style={{
+                                    background: "var(--accent-gold-bg)",
+                                    borderColor: "var(--accent-gold-border)",
+                                    color: "var(--accent-gold)",
+                                  }}
                                 >
-                                  {!hasAppendDataSynced
-                                    ? "请重新同步"
-                                    : unlocked
-                                    ? `Lv.${apLv}`
-                                    : "未开启"}
-                                </span>
-                              )}
+                                  材料
+                                </button>
+                              </div>
                             </div>
                             <div
                               className="text-xs leading-snug mt-0.5"
@@ -2852,6 +3231,25 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
               )}
             </div>
           )}
+
+        {/* Servant Upgrade Materials, Ascension & Level-Up EXP/QP Estimator */}
+        <div ref={materialsSectionRef} className="scroll-mt-3">
+          <ServantMaterialsSection
+            servant={servant}
+            detail={detail}
+            hasAccount={hasAccount}
+            account={account}
+            itemMap={itemMap}
+            inventoryMap={inventoryMap}
+            activeTab={materialsTab}
+            onTabChange={setMaterialsTab}
+            skillScope={materialsSkillScope}
+            onSkillScopeChange={setMaterialsSkillScope}
+            appendScope={materialsAppendScope}
+            onAppendScopeChange={setMaterialsAppendScope}
+            highlightPulseKey={materialsPulseKey}
+          />
+        </div>
 
         {/* Skill Special Targets (if any) */}
         {(master.skillSpecialTargets?.length ?? 0) > 0 && (
@@ -2962,7 +3360,7 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
 
         {/* Bond 10 Exclusive CE + Collapsible Bond 1~15 Growth Table */}
         {master.bondEquipId && (
-          <section className="rounded-xl chaldea-card p-3 space-y-2">
+          <section className="chaldea-lift-sm rounded-xl chaldea-card p-3 space-y-2">
             <div
               className="text-xs font-bold flex items-center justify-between"
               style={{ color: "var(--status-bond)" }}
@@ -3001,7 +3399,12 @@ export const ServantDetailPanel: React.FC<ServantDetailPanelProps> = ({
                   className="text-xs leading-relaxed"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  {formatEffectText(master.bondEquipDetail)}
+                  {formatEffectText(
+                    formatCeDetailText(
+                      master.bondEquipDetail,
+                      new Map([[master.id, servant]])
+                    )
+                  )}
                 </p>
               </div>
             </div>

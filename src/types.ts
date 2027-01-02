@@ -87,6 +87,8 @@ export interface ParsedAccount {
   inGameDecks: InGameDeck[];
   ownedCeIds: number[];
   grandSvtIds: number[];
+  grandByGraph?: Record<string, number>;
+  classBoardSquares?: Record<string, number[]>;
   clearedQuestIds?: number[];
   ceHoldings?: CeHolding[];
   expCards?: IdCountLocations[];
@@ -247,6 +249,16 @@ export interface OfflineDownloadProgress {
   cancelled: boolean;
 }
 
+export interface MaterialCostItem {
+  id: number;
+  amount: number;
+}
+
+export interface MaterialStageCost {
+  qp: number;
+  items: MaterialCostItem[];
+}
+
 export interface ServantDetail {
   id: number;
   atkBase: number;
@@ -277,6 +289,9 @@ export interface ServantDetail {
   noblePhantasms: ServantNpDetail[];
   classPassives: ServantPassiveDetail[];
   appendPassives: ServantPassiveDetail[];
+  skillMaterials?: MaterialStageCost[];
+  appendSkillMaterials?: MaterialStageCost[];
+  ascensionMaterials?: MaterialStageCost[];
 }
 
 export interface MasterServant {
@@ -509,6 +524,108 @@ export interface WatcherStatus {
   running: boolean;
   activeDir: string | null;
   lastError: string | null;
+}
+
+export interface ClassBoardCostItem {
+  itemId: number;
+  name: string;
+  icon: string;
+  amount: number;
+}
+
+export interface ClassBoardSquare {
+  id: number;
+  posX: number;
+  posY: number;
+  icon: string;
+  skillType: string; // "passive" | "commandSpell" | "none"
+  isStart: boolean;
+  isLock: boolean;
+  isBlank?: boolean;
+  name: string;
+  detail: string;
+  items: ClassBoardCostItem[];
+  condType?: string;
+  condNum?: number;
+}
+
+export interface ClassBoardLine {
+  id: number;
+  prevSquareId: number;
+  nextSquareId: number;
+}
+
+export interface ClassBoardData {
+  id: number;
+  parentId?: number | null;
+  isGrand: boolean;
+  name: string;
+  icon: string;
+  classes: string[];
+  squares: ClassBoardSquare[];
+  lines: ClassBoardLine[];
+}
+
+export interface ClassBoardBundle {
+  region: string;
+  updatedAt: string;
+  boards: ClassBoardData[];
+}
+
+export interface GachaBannerInfo {
+  id: number;
+  name: string;
+  rawName?: string;
+  gachaType: string;
+  openedAt: number;
+  closedAt: number;
+  featuredSvtIds: number[];
+}
+
+export interface GachaBannerBundle {
+  region: string;
+  updatedAt: string;
+  banners: GachaBannerInfo[];
+}
+
+export interface GachaPoolCount {
+  gachaId: number;
+  num: number;
+  createdAt?: number;
+  updatedAt: number;
+}
+
+export interface ServantAcquisitionRecord {
+  svtId: number;
+  getNum: number;
+  firstObtainedAt: number;
+  copyTimestamps?: number[];
+}
+
+export interface GachaSnapshotData {
+  hasRawPacket: boolean;
+  poolCounts: GachaPoolCount[];
+  servantAcquisitions: ServantAcquisitionRecord[];
+}
+
+export interface GachaDrawRecord {
+  drawKey: string;
+  batchId: string;
+  gachaId: number;
+  gachaSubId: number;
+  drawnAt: number;
+  seqInBatch: number;
+  batchSize: number;
+  objectId: number;
+  isServant: boolean;
+  isNew: boolean;
+}
+
+export interface GachaAnalysisPayload {
+  accountKey: string;
+  dataVersion?: number;
+  snapshot: GachaSnapshotData;
+  liveDraws: GachaDrawRecord[];
 }
 
 export interface UpdateCheckResult {

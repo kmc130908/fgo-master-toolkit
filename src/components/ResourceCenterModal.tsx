@@ -1002,8 +1002,8 @@ export const ResourceCenterModal: React.FC<ResourceCenterModalProps> = ({
                 },
                 {
                   scope: "all",
-                  title: "全部离线资源（含礼装大图）",
-                  desc: "一次性全量离线化，断网也能完整浏览",
+                  title: "全部离线资源（含礼装/纹章大图）",
+                  desc: "一次性全量离线化（已缓存在本地的会自动跳过），断网也能完整浏览",
                 },
               ].map((item) => (
                 <button

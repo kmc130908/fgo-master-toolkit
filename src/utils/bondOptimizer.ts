@@ -115,8 +115,13 @@ interface OwnCeCandidate {
   ce: MasterEquip;
   isMlb: boolean;
   cost: number;
-  /** Whether this CE only benefits the equipper (`target === "self"`) or requires specific equipperTraits. */
-  equipperTraits: string[];
+  /** Per-active-rule equipper trait groups (`[]` means unconditional rule). A slot is eligible if ANY group matches (R09). */
+  activeRuleEquipperGroups: string[][];
+  /** Non-empty equipper trait sets from active rules (used to prefer ideal equippers like Mash when present). */
+  preferredEquipperTraitSets: string[][];
+  /** True if ANY active rule targets "self" (wearer choice affects effective bond, R10). */
+  hasSelfRule: boolean;
+  /** True if ALL active rules target "self" (no party-wide bonus). */
   isSelfOnly: boolean;
   /** Fast heuristic score used purely for search ordering & pruning. */
   heuristicGain: number;
@@ -160,6 +165,16 @@ function computeEffectiveBondStats(
     overflowBondPoints += ovf;
   }
   return { effectiveBondPoints, overflowBondPoints };
+}
+
+function getSlotRemainingToCap(
+  slot: CustomTeamSlot,
+  svt: EnrichedServant
+): number {
+  if (Boolean(slot.simulateDreamfire) && svt.bondCategory === "capped") {
+    return svt.needCurrentCap > 0 ? svt.needCurrentCap : 1_000_000;
+  }
+  return Math.max(0, svt.needCurrentCap);
 }
 
 /** Check whether a CE grants any active bond bonus in the current quest/event context (for an own slot). */
@@ -480,11 +495,12 @@ function buildOwnCandidatePool(
         for (let i = 0; i < Math.min(ownedMlb, maxCopies); i++) {
           copiesMlb.push(true);
         }
-        for (
-          let i = 0;
-          i < Math.min(ownedLoose, maxCopies - copiesMlb.length);
-          i++
-        ) {
+        // R08: compute remaining loose copy cap ONCE before pushing (do not shrink upper bound inside loop)
+        const looseLimit = Math.min(
+          ownedLoose,
+          Math.max(0, maxCopies - copiesMlb.length)
+        );
+        for (let i = 0; i < looseLimit; i++) {
           copiesMlb.push(false);
         }
       }
@@ -497,35 +513,44 @@ function buildOwnCandidatePool(
 
     if (copiesMlb.length === 0) continue;
 
-    // Check equipper constraints & self-only nature
-    const equipperTraits: string[] = [];
+    // R09: Evaluate equipper constraints PER RULE (matching `evaluateTeamBond`), so a CE with
+    // a Mash-only party aura + an unconditional self bonus still remains usable without Mash.
+    const activeRules = rules.filter((r) => {
+      if (r.equipperTraits && r.equipperTraits.length > 0) {
+        return ownServants.some(({ svt }) =>
+          r.equipperTraits!.every((t) => svt.master.traits.includes(t))
+        );
+      }
+      return true;
+    });
+    if (activeRules.length === 0) continue;
+
+    const activeRuleEquipperGroups: string[][] = [];
+    const preferredEquipperTraitSets: string[][] = [];
+    const seenPrefKeys = new Set<string>();
     let hasPartyRule = false;
     let hasSelfRule = false;
-    for (const r of rules) {
+    for (const r of activeRules) {
       const flat = r.mlbFlatBonus;
       const isPermPartyFlat = !r.isEventLimited && flat > 0;
       const target = isPermPartyFlat ? "pt_all" : r.target;
       if (target === "self") hasSelfRule = true;
       else hasPartyRule = true;
-      if (r.equipperTraits && r.equipperTraits.length > 0) {
-        for (const t of r.equipperTraits) {
-          if (!equipperTraits.includes(t)) equipperTraits.push(t);
+      const reqTraits = r.equipperTraits ? [...r.equipperTraits] : [];
+      activeRuleEquipperGroups.push(reqTraits);
+      if (reqTraits.length > 0) {
+        const prefKey = [...reqTraits].sort().join("|");
+        if (!seenPrefKeys.has(prefKey)) {
+          seenPrefKeys.add(prefKey);
+          preferredEquipperTraitSets.push(reqTraits);
         }
       }
     }
 
-    // Verify equipper constraint can be satisfied by at least one own servant
-    if (equipperTraits.length > 0) {
-      const hasEligibleEquipper = ownServants.some(({ svt }) =>
-        equipperTraits.every((t) => svt.master.traits.includes(t))
-      );
-      if (!hasEligibleEquipper) continue;
-    }
-
-    // Estimate marginal bond value for each copy & skip zero-gain CEs
+    // Estimate marginal bond value for each copy using ONLY activatable rules & skip zero-gain CEs
     copiesMlb.forEach((isMlb, copyIdx) => {
       let estGain = 0;
-      for (const r of rules) {
+      for (const r of activeRules) {
         const rate = isMlb ? r.mlbValue : r.baseValue;
         const flat = isMlb ? r.mlbFlatBonus : r.baseFlatBonus;
         if (rate <= 0 && flat <= 0) continue;
@@ -574,7 +599,9 @@ function buildOwnCandidatePool(
         ce,
         isMlb,
         cost: ce.cost,
-        equipperTraits,
+        activeRuleEquipperGroups,
+        preferredEquipperTraitSets,
+        hasSelfRule,
         isSelfOnly: hasSelfRule && !hasPartyRule,
         heuristicGain: estGain,
         isStaple,
@@ -591,14 +618,15 @@ function buildOwnCandidatePool(
       a.ce.id - b.ce.id
   );
 
-  // Lossless dominance pruning: among pure universal party % CEs (no traits, no flat, no equipper restriction, not self-only)
+  // Lossless dominance pruning: among pure universal party % CEs (no traits, no flat, no equipper restriction, not self-targeting)
   // of the same cost, we never need more than `openSlotCount` copies total!
   const kept: OwnCeCandidate[] = [];
   const universalByCost = new Map<number, number>();
   for (const c of candidates) {
     const isPureUniversal =
+      !c.hasSelfRule &&
       !c.isSelfOnly &&
-      c.equipperTraits.length === 0 &&
+      c.preferredEquipperTraitSets.length === 0 &&
       (c.ce.triggerTraitGroups?.length ?? 0) === 0 &&
       c.ce.flatBonus === 0 &&
       c.ce.baseFlatBonus === 0;
@@ -620,94 +648,151 @@ interface OpenSlotDescriptor {
   isFreeCost: boolean;
   svt: EnrichedServant;
   earning: boolean;
+  remainingCap: number;
 }
 
 /**
- * Place a chosen set of candidates into open own CE slots, assigning highest-cost CEs to 0-Cost Grand `ce2` slots
- * and respecting equipperTraits / self-only constraints. Returns null if placement is impossible or exceeds costMax.
+ * Generate valid placements of `chosen` into open own CE slots (R09 + R10):
+ * - For wearer-sensitive CEs (self-bonus or equipper-trait-restricted rules), explores distinct eligible
+ *   wearers prioritized by trait match, earning status, and remaining bond headroom so near-cap servants
+ *   do not steal self-bonus CEs from servants with ample headroom (even without servant repositioning).
+ * - For generic party CEs, assigns highest-cost CEs to remaining 0-Cost Grand `ce2` slots first.
  */
-function placeCandidatesIntoLayout(
+function generateCandidatePlacements(
   layoutSlots: CustomTeamSlot[],
   openSlots: OpenSlotDescriptor[],
   chosen: OwnCeCandidate[],
   fixedCost: number,
-  costMax: number
-): CustomTeamSlot[] | null {
-  if (chosen.length > openSlots.length) return null;
+  costMax: number,
+  avoidOverflow: boolean
+): CustomTeamSlot[][] {
+  if (chosen.length > openSlots.length) return [];
 
+  const isSlotEligibleFor = (os: OpenSlotDescriptor, cand: OwnCeCandidate): boolean => {
+    if (cand.isSelfOnly && !os.earning) return false;
+    return cand.activeRuleEquipperGroups.some((grp) =>
+      grp.every((t) => os.svt.master.traits.includes(t))
+    );
+  };
+
+  const countPreferredMatches = (os: OpenSlotDescriptor, cand: OwnCeCandidate): number => {
+    let hits = 0;
+    for (const grp of cand.preferredEquipperTraitSets) {
+      if (grp.every((t) => os.svt.master.traits.includes(t))) hits++;
+    }
+    return hits;
+  };
+
+  const wearerSensitive = chosen
+    .filter((c) => c.hasSelfRule || c.preferredEquipperTraitSets.length > 0)
+    .sort(
+      (a, b) =>
+        b.preferredEquipperTraitSets.length - a.preferredEquipperTraitSets.length ||
+        b.cost - a.cost
+    );
+  const generic = chosen
+    .filter((c) => !c.hasSelfRule && c.preferredEquipperTraitSets.length === 0)
+    .sort((a, b) => b.cost - a.cost);
+
+  const MAX_PLACEMENTS = 16;
+  const results: CustomTeamSlot[][] = [];
   const assigned = new Map<OpenSlotDescriptor, OwnCeCandidate>();
   const usedSlots = new Set<OpenSlotDescriptor>();
 
-  // 1. Place restricted / self-only candidates first onto best eligible slot (prefer 0-cost Grand ce2, then earning front)
-  const restricted = chosen
-    .filter((c) => c.equipperTraits.length > 0 || c.isSelfOnly)
-    .sort((a, b) => b.cost - a.cost);
-  const generic = chosen
-    .filter((c) => c.equipperTraits.length === 0 && !c.isSelfOnly)
-    .sort((a, b) => b.cost - a.cost);
-
-  for (const cand of restricted) {
-    const eligible = openSlots
-      .filter((os) => {
-        if (usedSlots.has(os)) return false;
-        if (
-          cand.equipperTraits.length > 0 &&
-          !cand.equipperTraits.every((t) => os.svt.master.traits.includes(t))
-        ) {
-          return false;
-        }
-        if (cand.isSelfOnly && !os.earning) return false;
-        return true;
-      })
+  const finalizeWithGeneric = () => {
+    const remainingSlots = openSlots
+      .filter((os) => !usedSlots.has(os))
       .sort(
         (a, b) =>
           (b.isFreeCost ? 1 : 0) - (a.isFreeCost ? 1 : 0) ||
-          (b.slotPos < 3 ? 1 : 0) - (a.slotPos < 3 ? 1 : 0) ||
           a.slotPos - b.slotPos
       );
-    if (eligible.length === 0) return null;
-    usedSlots.add(eligible[0]);
-    assigned.set(eligible[0], cand);
-  }
+    if (generic.length > remainingSlots.length) return;
 
-  // 2. Place remaining generic party candidates: highest Cost into remaining 0-Cost Grand ce2 slots first!
-  const remainingSlots = openSlots
-    .filter((os) => !usedSlots.has(os))
-    .sort(
-      (a, b) =>
-        (b.isFreeCost ? 1 : 0) - (a.isFreeCost ? 1 : 0) ||
-        a.slotPos - b.slotPos
-    );
-
-  if (generic.length > remainingSlots.length) return null;
-  for (let i = 0; i < generic.length; i++) {
-    assigned.set(remainingSlots[i], generic[i]);
-  }
-
-  // 3. Verify total Cost constraint strictly
-  let addedPaidCost = 0;
-  for (const [os, cand] of assigned.entries()) {
-    if (!os.isFreeCost) {
-      addedPaidCost += cand.cost;
+    let addedPaidCost = 0;
+    for (const [os, cand] of assigned.entries()) {
+      if (!os.isFreeCost) addedPaidCost += cand.cost;
     }
-  }
-  if (fixedCost + addedPaidCost > costMax) {
-    // Allow 0-Cost-only placements even if base team itself was already over Cost
-    if (addedPaidCost > 0) return null;
-  }
-
-  const out = layoutSlots.map((s) => ({ ...s }));
-  for (const [os, cand] of assigned.entries()) {
-    const slot = out[os.slotPos];
-    if (os.which === "ce1") {
-      slot.ceId = cand.ce.id;
-      slot.ceMlb = cand.isMlb;
-    } else {
-      slot.secondCeId = cand.ce.id;
-      slot.secondCeMlb = cand.isMlb;
+    for (let i = 0; i < generic.length; i++) {
+      if (!remainingSlots[i].isFreeCost) {
+        addedPaidCost += generic[i].cost;
+      }
     }
-  }
-  return out;
+    if (fixedCost + addedPaidCost > costMax && addedPaidCost > 0) {
+      return;
+    }
+
+    const out = layoutSlots.map((s) => ({ ...s }));
+    for (const [os, cand] of assigned.entries()) {
+      const slot = out[os.slotPos];
+      if (os.which === "ce1") {
+        slot.ceId = cand.ce.id;
+        slot.ceMlb = cand.isMlb;
+      } else {
+        slot.secondCeId = cand.ce.id;
+        slot.secondCeMlb = cand.isMlb;
+      }
+    }
+    for (let i = 0; i < generic.length; i++) {
+      const os = remainingSlots[i];
+      const cand = generic[i];
+      const slot = out[os.slotPos];
+      if (os.which === "ce1") {
+        slot.ceId = cand.ce.id;
+        slot.ceMlb = cand.isMlb;
+      } else {
+        slot.secondCeId = cand.ce.id;
+        slot.secondCeMlb = cand.isMlb;
+      }
+    }
+    results.push(out);
+  };
+
+  const assignSensitive = (idx: number) => {
+    if (results.length >= MAX_PLACEMENTS) return;
+    if (idx >= wearerSensitive.length) {
+      finalizeWithGeneric();
+      return;
+    }
+    const cand = wearerSensitive[idx];
+    const eligible = openSlots
+      .filter((os) => !usedSlots.has(os) && isSlotEligibleFor(os, cand))
+      .sort((a, b) => {
+        const prefDiff =
+          countPreferredMatches(b, cand) - countPreferredMatches(a, cand);
+        if (prefDiff !== 0) return prefDiff;
+        const earnDiff = (b.earning ? 1 : 0) - (a.earning ? 1 : 0);
+        if (earnDiff !== 0) return earnDiff;
+        if (avoidOverflow && cand.hasSelfRule) {
+          const capDiff = b.remainingCap - a.remainingCap;
+          if (capDiff !== 0) return capDiff;
+        }
+        const freeDiff = (b.isFreeCost ? 1 : 0) - (a.isFreeCost ? 1 : 0);
+        if (freeDiff !== 0) return freeDiff;
+        const frontDiff = (b.slotPos < 3 ? 1 : 0) - (a.slotPos < 3 ? 1 : 0);
+        if (frontDiff !== 0) return frontDiff;
+        return a.slotPos - b.slotPos;
+      });
+    if (eligible.length === 0) return;
+
+    // Deduplicate identical servant positions when both ce1 & ce2 are open on the same Grand servant
+    // (the free ce2 slot is already sorted ahead of ce1 for that servant)
+    const triedServantPos = new Set<number>();
+    for (const os of eligible) {
+      if (results.length >= MAX_PLACEMENTS) break;
+      if (triedServantPos.has(os.slotPos)) continue;
+      triedServantPos.add(os.slotPos);
+
+      usedSlots.add(os);
+      assigned.set(os, cand);
+      assignSensitive(idx + 1);
+      assigned.delete(os);
+      usedSlots.delete(os);
+    }
+  };
+
+  assignSensitive(0);
+  return results;
 }
 
 /** Build the MLB support CE candidate pool (ignores support servant traits; respects event/quest validity). */
@@ -1088,6 +1173,7 @@ export function optimizeTeamBondCes(
       const svt = sid ? options.servantMap.get(sid) : undefined;
       if (!svt) continue;
       const earning = isOwnServantEarningBond(s, svt);
+      const remainingCap = getSlotRemainingToCap(s, svt);
       if (!s.ceId) {
         openSlots.push({
           slotPos: s.position,
@@ -1095,6 +1181,7 @@ export function optimizeTeamBondCes(
           isFreeCost: false,
           svt,
           earning,
+          remainingCap,
         });
       }
       if (s.isGrand && !s.secondCeId) {
@@ -1104,6 +1191,7 @@ export function optimizeTeamBondCes(
           isFreeCost: true,
           svt,
           earning,
+          remainingCap,
         });
       }
     }
@@ -1200,14 +1288,15 @@ export function optimizeTeamBondCes(
       const slotsLeft = maxSlots - chosen.length;
       if (slotsLeft === 0 || idx >= n) {
         if (chosen.length > 0) {
-          const placed = placeCandidatesIntoLayout(
+          const placements = generateCandidatePlacements(
             layout.slots,
             openSlots,
             chosen,
             fixedCostUsed,
-            options.costMax
+            options.costMax,
+            avoidOverflow
           );
-          if (placed) {
+          for (const placed of placements) {
             considerCandidateSlots(placed, chosen.length);
           }
         }
@@ -1233,14 +1322,15 @@ export function optimizeTeamBondCes(
       const paidCost = minPaidCostOf(chosen);
       if (paidCost <= remainingCostBudget) {
         // Also evaluate partial subsets at every valid node (in case adding more CEs doesn't fit Cost)
-        const placed = placeCandidatesIntoLayout(
+        const placements = generateCandidatePlacements(
           layout.slots,
           openSlots,
           chosen,
           fixedCostUsed,
-          options.costMax
+          options.costMax,
+          avoidOverflow
         );
-        if (placed) {
+        for (const placed of placements) {
           considerCandidateSlots(placed, chosen.length);
         }
         dfs(idx + 1, accHeuristic + cand.heuristicGain * 1.25 + 15);

@@ -110,6 +110,277 @@ pub fn refresh_tray_tooltip(app: &AppHandle) {
 #[cfg(not(desktop))]
 pub fn refresh_tray_tooltip(_app: &AppHandle) {}
 
+#[cfg(windows)]
+fn windows_build_number() -> u32 {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let h_ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        if h_ntdll.is_null() {
+            return 0;
+        }
+        let p_ver = GetProcAddress(h_ntdll, b"RtlGetVersion\0".as_ptr());
+        if p_ver.is_null() {
+            return 0;
+        }
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(p_ver);
+        let mut info = OsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        if rtl_get_version(&mut info) == 0 && info.dw_major_version >= 10 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    })
+}
+
+/// Force Windows 10/11 native titlebar (DWM caption bar) to repaint IMMEDIATELY on theme toggle,
+/// eliminating the multi-second black-on-black / white-on-white DWM cache lag.
+#[cfg(windows)]
+fn sync_windows_titlebar_dwm(hwnd: *mut std::ffi::c_void, is_dark: bool) {
+    use std::ffi::c_void;
+
+    if hwnd.is_null() {
+        return;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn GetActiveWindow() -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn RedrawWindow(
+            hwnd: *mut c_void,
+            lprc_update: *const c_void,
+            hrgn_update: *mut c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let build = windows_build_number();
+    let use_dark: i32 = if is_dark { 1 } else { 0 };
+
+    unsafe {
+        if build >= 18985 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &use_dark as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        } else if build >= 17763 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
+                &use_dark as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        // Windows 11 (build >= 22000): set exact caption bg + text COLORREF (0x00BBGGRR) matching
+        // Chaldea Dark (#0b1222 / #eef4fc) and Chaldea Light (#f6f9fe / #10203a).
+        // DWM updates explicit caption colors on the very next compositor frame with zero lag.
+        if build >= 22000 {
+            let caption_color: u32 = if is_dark { 0x0022_120B } else { 0x00FE_F9F6 };
+            let text_color: u32 = if is_dark { 0x00FC_F4EE } else { 0x003A_2010 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                &text_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+
+        // Flush non-client frame immediately when the window is visible (fixes Win10 & Win11 glyph lag)
+        if IsWindowVisible(hwnd) != 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            if GetActiveWindow() == hwnd {
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+            } else {
+                let _ = SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            }
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+            );
+        }
+    }
+}
+
+/// Synchronize Windows native popup menu (system tray right-click menu) and window titlebar
+/// with the app's chosen light/dark theme (zero extra WebView RAM, preserves true Lightweight Mode).
+/// Guarded by Windows build >= 18362 (1903+), initialized once via OnceLock (no LoadLibrary leak),
+/// and executed on the main UI thread (R15).
+#[cfg(windows)]
+fn apply_windows_uxtheme_menu_mode(is_dark: bool) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    struct UxThemeFns {
+        set_preferred_app_mode: Option<SetPreferredAppModeFn>,
+        flush_menu_themes: Option<FlushMenuThemesFn>,
+    }
+    // Function pointers into system DLLs live for the entire process lifetime.
+    unsafe impl Send for UxThemeFns {}
+    unsafe impl Sync for UxThemeFns {}
+
+    static UXTHEME_FNS: OnceLock<UxThemeFns> = OnceLock::new();
+    let fns = UXTHEME_FNS.get_or_init(|| unsafe {
+        // Verify Windows 10 1903+ (build >= 18362) where ordinal 135 is SetPreferredAppMode(i32).
+        // Earlier builds (17763..18361) use boolean AllowDarkModeForApp — skip and rely on Tauri fallback.
+        if windows_build_number() < 18362 {
+            return UxThemeFns {
+                set_preferred_app_mode: None,
+                flush_menu_themes: None,
+            };
+        }
+
+        let hmod = LoadLibraryA(b"uxtheme.dll\0".as_ptr());
+        if hmod.is_null() {
+            return UxThemeFns {
+                set_preferred_app_mode: None,
+                flush_menu_themes: None,
+            };
+        }
+        let p_set = GetProcAddress(hmod, 135usize as *const u8);
+        let p_flush = GetProcAddress(hmod, 136usize as *const u8);
+        UxThemeFns {
+            set_preferred_app_mode: if p_set.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(p_set))
+            },
+            flush_menu_themes: if p_flush.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(p_flush))
+            },
+        }
+    });
+
+    unsafe {
+        if let Some(set_mode) = fns.set_preferred_app_mode {
+            // PreferredAppMode: ForceDark = 2, ForceLight = 3
+            let _ = set_mode(if is_dark { 2 } else { 3 });
+        }
+        if let Some(flush) = fns.flush_menu_themes {
+            flush();
+        }
+    }
+}
+
+#[cfg(desktop)]
+pub fn apply_native_app_theme(app: &AppHandle, theme_str: &str) {
+    let is_light = theme_str.trim().eq_ignore_ascii_case("light");
+    let tauri_theme = if is_light {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    };
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(windows)]
+        apply_windows_uxtheme_menu_mode(!is_light);
+        app_handle.set_theme(Some(tauri_theme));
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.set_theme(Some(tauri_theme));
+            #[cfg(windows)]
+            if let Ok(hwnd) = win.hwnd() {
+                sync_windows_titlebar_dwm(hwnd.0 as *mut std::ffi::c_void, !is_light);
+            }
+        }
+    });
+}
+
+#[cfg(not(desktop))]
+pub fn apply_native_app_theme(_app: &AppHandle, _theme_str: &str) {}
+
 /// Release process Working Set pages back to the OS on Windows after large JSON parses or WebView2 teardown.
 #[cfg(windows)]
 pub fn trim_process_working_set() {
@@ -255,6 +526,7 @@ pub fn show_or_recreate_main_window(app: &AppHandle) -> Result<(), String> {
         }
     }
 
+    apply_native_app_theme(app, &settings.theme);
     refresh_tray_tooltip(app);
 
     // Safety fallback: ensure recreated window always becomes visible within 1.5s even if frontend fails to notify (R01)

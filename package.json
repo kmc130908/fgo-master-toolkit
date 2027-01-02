@@ -1,12 +1,12 @@
 {
   "name": "fgo-master-toolkit",
   "private": true,
-  "version": "0.8.7",
+  "version": "0.9.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test src/utils/bondCalc.test.mjs",
+    "test": "node --test src/utils/bondCalc.test.mjs src/utils/servantGrowth.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

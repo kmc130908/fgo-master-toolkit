@@ -28,6 +28,7 @@ const UPSTREAM_PROXY_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_PROXY_COOLDOWN_SECS: u64 = 15;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_AC_BODY_LEN: usize = 64;
+const MAX_HTTP_BODY_BYTES: usize = 40 * 1024 * 1024;
 const SYS_PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static WINDOWS_SYS_PROXY_CACHE: OnceLock<Mutex<Option<(Instant, Option<(String, String)>)>>> =
@@ -381,16 +382,32 @@ fn load_or_create_ca(app_data_dir: &PathBuf) -> Result<CaIdentity> {
     })
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .map(|prefix| prefix.ends_with('.'))
+            .unwrap_or(false)
+}
+
 /// Match FGO game API hosts across CN Official, CN Channel/Union, CN iOS, JP, US, and TW servers
-/// (without intercepting unrelated Bilibili telemetry/SDK hosts like `line1-log.biligame.net`).
+/// (without intercepting unrelated Bilibili telemetry/logging/SDK/crash hosts).
 pub fn is_fgo_game_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
+    if h.contains("-log")
+        || h.contains("log2")
+        || h.contains("report")
+        || h.contains("sdk")
+        || h.contains("crash")
+    {
+        return false;
+    }
     (h.starts_with("gameinfo") && h.ends_with(".biligame.net"))
         || (h.contains("fate") && (h.ends_with(".bilibiligame.net") || h.ends_with(".biligame.net")))
         || (h.contains("game-box-api") && h.ends_with(".biligame.com"))
-        || h.contains("game.fate-go.jp")
-        || h.contains("game.fate-go.us")
-        || h.contains("fate-go.com.tw")
+        || host_matches_domain(&h, "game.fate-go.jp")
+        || host_matches_domain(&h, "game.fate-go.us")
+        || host_matches_domain(&h, "fate-go.com.tw")
         || (h.contains("fgo") && h.ends_with(".komoejoy.com"))
 }
 
@@ -1107,7 +1124,18 @@ where
     for line in header_str.lines().skip(1) {
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
-            content_length = v.trim().parse::<usize>().ok();
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow!("无效的 HTTP Content-Length: {}", v.trim()))?;
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(anyhow!(
+                    "HTTP Content-Length 超出上限 ({} > {} bytes)",
+                    parsed,
+                    MAX_HTTP_BODY_BYTES
+                ));
+            }
+            content_length = Some(parsed);
         } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             is_chunked = true;
         } else if lower.starts_with("expect:") && lower.contains("100-continue") {
@@ -1132,7 +1160,10 @@ where
     // Handle HTTP/1.1 `Expect: 100-continue` (Unity/Android POST requests wait for 100 Continue before sending body!)
     if expect_100 && !read_until_eof_if_no_len {
         if let Some(cl) = content_length {
-            if read_buf.len() < header_end + cl {
+            let Some(msg_end) = header_end.checked_add(cl) else {
+                return Err(anyhow!("HTTP Content-Length 溢出"));
+            };
+            if read_buf.len() < msg_end {
                 stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                 stream.flush().await?;
             }
@@ -1141,7 +1172,16 @@ where
 
     // Read full Content-Length body first (after sending 100 Continue if requested)
     if let Some(cl) = content_length {
-        let msg_end = header_end + cl;
+        if cl > MAX_HTTP_BODY_BYTES {
+            return Err(anyhow!(
+                "HTTP Content-Length 超出上限 ({} > {} bytes)",
+                cl,
+                MAX_HTTP_BODY_BYTES
+            ));
+        }
+        let Some(msg_end) = header_end.checked_add(cl) else {
+            return Err(anyhow!("HTTP Content-Length 溢出"));
+        };
         while read_buf.len() < msg_end {
             match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
                 Ok(Ok(0)) => break,
@@ -1172,11 +1212,12 @@ where
         }
         Ok(Some((raw, header_str, body)))
     } else if is_chunked {
+        let max_total = header_end.saturating_add(MAX_HTTP_BODY_BYTES);
         let chunk_consumed = loop {
             if let Some(end_offset) = chunked_end_offset(&read_buf[header_end..]) {
                 break Some(end_offset);
             }
-            if read_buf.len() > 40 * 1024 * 1024 {
+            if read_buf.len() > max_total {
                 break None;
             }
             match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
@@ -1192,14 +1233,16 @@ where
             }
         };
         let msg_end = chunk_consumed
-            .map(|c| header_end + c)
+            .and_then(|c| header_end.checked_add(c))
+            .map(|e| e.min(read_buf.len()))
             .unwrap_or_else(|| read_buf.len());
         let raw: Vec<u8> = read_buf.drain(..msg_end).collect();
         let decoded_body = decode_chunked(&raw[header_end..]);
         Ok(Some((raw, header_str, decoded_body)))
     } else if read_until_eof_if_no_len {
+        let max_total = header_end.saturating_add(MAX_HTTP_BODY_BYTES);
         loop {
-            if read_buf.len() > 40 * 1024 * 1024 {
+            if read_buf.len() > max_total {
                 break;
             }
             match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
@@ -1276,12 +1319,15 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
             break;
         }
         let start = pos + 2;
-        if start + size > data.len() {
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > data.len() {
             out.extend_from_slice(&data[start..]);
             break;
         }
-        out.extend_from_slice(&data[start..start + size]);
-        data = &data[start + size..];
+        out.extend_from_slice(&data[start..end]);
+        data = &data[end..];
         if data.starts_with(b"\r\n") {
             data = &data[2..];
         }
@@ -1372,25 +1418,106 @@ fn try_import_ac_body(host: &str, resp_head: &str, resp_body: &[u8], ctx: &Proxy
             }
             Err(full_err) => {
                 let _guard = ctx.import_lock.lock().unwrap();
-                let hints = crate::parser::extract_incremental_account_hints(&text)
-                    .unwrap_or((None, None));
+                let hints = match crate::parser::extract_incremental_account_hints(&text) {
+                    Ok(h) => h,
+                    Err(conflict_err) => {
+                        ctx.logger.log(format!(
+                            "跳过多账号身份冲突的抓包 ({}): {}",
+                            host, conflict_err
+                        ));
+                        return;
+                    }
+                };
                 let target_opt = if hints.0.is_some() || hints.1.is_some() {
                     match ctx
                         .db
                         .find_account_by_identity(hints.0.as_deref(), hints.1.as_deref())
                     {
                         Ok(found) => found,
-                        Err(_) => None,
+                        Err(conflict_err) => {
+                            ctx.logger.log(format!(
+                                "跳过账号身份冲突的增量/抽卡包 ({}): {}",
+                                host, conflict_err
+                            ));
+                            return;
+                        }
                     }
                 } else {
-                    ctx.db
-                        .load_account()
-                        .ok()
-                        .flatten()
-                        .map(|acc| (acc, true))
+                    // Multi-account safety guard (R01): when a packet has NO owner identity hints,
+                    // only fall back to the active account if there is strictly 1 stored account.
+                    let total_accounts = ctx.db.account_count().unwrap_or(0);
+                    if total_accounts > 1 {
+                        ctx.logger.log(format!(
+                            "跳过无法确认归属账号的增量/抽卡包 ({})：当前存在 {} 个本地账号",
+                            host, total_accounts
+                        ));
+                        None
+                    } else {
+                        ctx.db
+                            .load_account()
+                            .ok()
+                            .flatten()
+                            .map(|acc| (acc, true))
+                    }
                 };
 
-                if let Some((existing, _)) = target_opt {
+                if let Some((existing, is_active_target)) = target_opt {
+                    // Double-check account identity match BEFORE recording live gacha draws (R01)
+                    let existing_fc: String = existing
+                        .user_info
+                        .friend_code
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect();
+                    let existing_uid = existing.user_info.user_id.trim();
+                    let fc_mismatch = hints
+                        .0
+                        .as_deref()
+                        .map(|h| !existing_fc.is_empty() && !h.is_empty() && existing_fc != h)
+                        .unwrap_or(false);
+                    let uid_mismatch = hints
+                        .1
+                        .as_deref()
+                        .map(|h| !existing_uid.is_empty() && !h.is_empty() && h != "0" && existing_uid != h)
+                        .unwrap_or(false);
+                    if fc_mismatch || uid_mismatch {
+                        ctx.logger.log(format!(
+                            "拦截跨账号抽卡/增量包 ({}): 与目标账号 {} 不匹配",
+                            host, existing.user_info.name
+                        ));
+                        return;
+                    }
+
+                    // Live Track-2 Gacha Draw Logger: capture per-pull results silently (<1ms) even in Lightweight Mode
+                    if let Ok(Some(draws)) = crate::parser::parse_gacha_draw_response(&text) {
+                        match ctx.db.insert_gacha_draws(&existing.account_key, &draws) {
+                            Ok(added) if added > 0 => {
+                                let gacha_id = draws.first().map(|d| d.gacha_id).unwrap_or(0);
+                                ctx.logger.log(format!(
+                                    "自动记录抽卡流水: 卡池 #{}，新增 {} 抽（御主 {}）",
+                                    gacha_id, added, existing.user_info.name
+                                ));
+                                let _ = ctx.app.emit(
+                                    "gacha-draws-recorded",
+                                    serde_json::json!({
+                                        "accountKey": existing.account_key,
+                                        "masterName": existing.user_info.name,
+                                        "gachaId": gacha_id,
+                                        "addedCount": added,
+                                        "isActive": is_active_target,
+                                    }),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                ctx.logger.log(format!(
+                                    "写入实时抽卡流水失败（御主 {}）: {}",
+                                    existing.user_info.name, err
+                                ));
+                            }
+                        }
+                    }
+
                     match merge_ac_incremental(&existing, &text, &label) {
                         Ok(Some(merged)) => {
                             match ctx.db.save_incremental_account_silent_with_raw(&merged, &text) {
@@ -1530,6 +1657,39 @@ mod tests {
 
         // Payload containing "\r\n0\r\n\r\n" inside a larger chunk must NOT false-positive
         assert!(!is_chunked_complete(b"20\r\nabc\r\n0\r\n\r\n"));
+
+        // Huge hex chunk sizes must never overflow or panic
+        assert!(!is_chunked_complete(b"ffffffffffffffff\r\nhello\r\n"));
+        assert!(chunked_end_offset(b"ffffffffffffffff\r\nhello\r\n").is_none());
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nhello\r\n"), b"");
+        assert_eq!(decode_chunked(b"fffffffffffffffe\r\nhello\r\n"), b"");
+    }
+
+    #[tokio::test]
+    async fn test_read_http_message_rejects_huge_content_length_without_panic() {
+        // 1) Content-Length == usize::MAX
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let max_cl_msg = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        writer.write_all(max_cl_msg.as_bytes()).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        let res = read_one_http_message(&mut reader, &mut buf, true).await;
+        assert!(res.is_err(), "usize::MAX Content-Length must be rejected cleanly");
+
+        // 2) Content-Length > MAX_HTTP_BODY_BYTES (40 MiB + 1)
+        let (mut writer2, mut reader2) = tokio::io::duplex(4096);
+        let over_limit_msg = format!(
+            "POST /ac.php HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        writer2.write_all(over_limit_msg.as_bytes()).await.unwrap();
+        writer2.shutdown().await.unwrap();
+        let mut buf2 = Vec::new();
+        let res2 = read_one_http_message(&mut reader2, &mut buf2, false).await;
+        assert!(res2.is_err(), "Content-Length > 40 MiB must be rejected cleanly");
     }
 
     #[tokio::test]
@@ -1596,12 +1756,27 @@ mod tests {
         assert!(is_fgo_game_host("line2-s1-ly-fate.bilibiligame.net"));
         assert!(is_fgo_game_host("gameinfo-bili.biligame.net"));
         assert!(is_fgo_game_host("game.fate-go.jp"));
+        assert!(is_fgo_game_host("s1.game.fate-go.jp"));
         assert!(is_fgo_game_host("game.fate-go.us"));
         assert!(is_fgo_game_host("line1-s1-tw-fate.fate-go.com.tw"));
+        assert!(is_fgo_game_host("fate-go.com.tw"));
         assert!(is_fgo_game_host("api-fgo.komoejoy.com"));
-        // Must NOT intercept unrelated Bilibili analytics/SDK domains
+        // Anchored suffix checks: must reject lookalike domains & spoofed prefixes
+        assert!(!is_fgo_game_host("game.fate-go.jp.example.com"));
+        assert!(!is_fgo_game_host("evilgame.fate-go.jp"));
+        assert!(!is_fgo_game_host("game.fate-go.us.example.com"));
+        assert!(!is_fgo_game_host("fate-go.com.tw.example.com"));
+        assert!(!is_fgo_game_host("evil-fate-go.com.tw"));
+        // Must NOT intercept unrelated Bilibili analytics/telemetry/SDK/crash domains
         assert!(!is_fgo_game_host("line1-log.biligame.net"));
         assert!(!is_fgo_game_host("line1-sdk-center-login-sh.biligame.net"));
+        assert!(!is_fgo_game_host("le3-prod-all-log2billions-fate.bilibiligame.net"));
+        assert!(!is_fgo_game_host("LE3-PROD-ALL-LOG2BILLIONS-FATE.BILIBILIGAME.NET"));
+        assert!(!is_fgo_game_host("line1-fate-log.bilibiligame.net"));
+        assert!(!is_fgo_game_host("fate-report.bilibiligame.net"));
+        assert!(!is_fgo_game_host("fate-sdk-api.bilibiligame.net"));
+        assert!(!is_fgo_game_host("fate-crash-collector.biligame.net"));
+        assert!(!is_fgo_game_host("gameinfo-report.biligame.net"));
         assert!(!is_fgo_game_host("www.baidu.com"));
     }
 

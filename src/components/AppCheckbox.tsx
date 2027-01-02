@@ -124,10 +124,10 @@ export const AppCheckbox: React.FC<AppCheckboxProps> = ({
   return (
     <label
       title={title}
-      className={`inline-flex items-center justify-center gap-1 border select-none transition-colors duration-150 ${padCls} ${
+      className={`inline-flex items-center justify-center gap-1 border select-none ${padCls} ${
         disabled
-          ? "opacity-50 cursor-not-allowed"
-          : "cursor-pointer hover:brightness-105"
+          ? "opacity-50 cursor-not-allowed transition-colors duration-150"
+          : "chaldea-lift-sm active:scale-[0.98] cursor-pointer hover:brightness-105"
       } ${className}`}
       style={
         checked

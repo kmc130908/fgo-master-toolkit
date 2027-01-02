@@ -15,6 +15,19 @@ import type {
   ServerProgressMode,
 } from "../types";
 
+/** Undo restores every slot field. Compare all of them regardless of property insertion order. */
+export function teamSlotsFingerprint(slots: readonly CustomTeamSlot[]): string {
+  return JSON.stringify(
+    slots.map((slot) => {
+      // Legacy null/undefined MLB is distinct from an explicitly non-MLB copy.
+      const fields = { ...slot, ceMlb: slot.ceMlb ?? null, secondCeMlb: slot.secondCeMlb ?? null };
+      return Object.entries(fields)
+        .filter(([, value]) => value !== undefined)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    })
+  );
+}
+
 /**
  * Project a MasterServant for the selected server progress mode.
  * - "cn": returns the servant as-is (strictly CN currently-open traits, buffs, NPs, and charge).
@@ -955,6 +968,97 @@ export function getGrandQuestClasses(quest: {
   return null;
 }
 
+export interface GrandTeamCleanResult {
+  nextSlots: CustomTeamSlot[];
+  removedServants: number;
+  removedCes: number;
+  changed: boolean;
+}
+
+/**
+ * Automatically remove servants outside the Grand Battle eligible classes and
+ * trait-restricted bond CEs that match <= 1 servant in the entire eligible class pool
+ * (e.g. off-class +20% CEs across CN/JP, Chaldea's People in EX1 [0] or EX2 [1: Solomon]).
+ */
+export function cleanTeamSlotsForGrandClasses(
+  slots: CustomTeamSlot[],
+  grandClasses: string[],
+  allServants: MasterServant[],
+  ceMap: Map<number, MasterEquip>
+): GrandTeamCleanResult {
+  if (!grandClasses || grandClasses.length === 0) {
+    return { nextSlots: slots, removedServants: 0, removedCes: 0, changed: false };
+  }
+  const classSet = new Set(grandClasses);
+  const svtById = new Map<number, MasterServant>();
+  const eligibleServants: MasterServant[] = [];
+  for (const s of allServants) {
+    svtById.set(s.id, s);
+    if (classSet.has(getClassFilterKey(s.className))) {
+      eligibleServants.push(s);
+    }
+  }
+
+  const ceIneffectiveCache = new Map<number, boolean>();
+  const isIneffectiveTraitCe = (ceId: number | null | undefined): boolean => {
+    if (ceId == null) return false;
+    const cached = ceIneffectiveCache.get(ceId);
+    if (cached !== undefined) return cached;
+    const ce = ceMap.get(ceId);
+    if (!ce || !ce.isBondCe || !ce.triggerTraitGroups || ce.triggerTraitGroups.length === 0) {
+      ceIneffectiveCache.set(ceId, false);
+      return false;
+    }
+    let hits = 0;
+    for (const svt of eligibleServants) {
+      if (evaluateServantTraitMatch(svt, ce.triggerTraitGroups).matched) {
+        hits += 1;
+        if (hits >= 2) break;
+      }
+    }
+    const ineffective = hits <= 1;
+    ceIneffectiveCache.set(ceId, ineffective);
+    return ineffective;
+  };
+
+  let removedServants = 0;
+  let removedCes = 0;
+  const nextSlots = slots.map((slot) => {
+    let next = slot;
+    let slotDirty = false;
+    if (slot.svtId != null) {
+      const svt = svtById.get(normalizeServantId(slot.svtId) ?? slot.svtId);
+      if (svt && !classSet.has(getClassFilterKey(svt.className))) {
+        next = {
+          ...next,
+          svtId: null,
+          grandBondCeMode: "none",
+        };
+        removedServants += 1;
+        slotDirty = true;
+      }
+    }
+    if (isIneffectiveTraitCe(next.ceId)) {
+      next = { ...next, ceId: null, ceMlb: undefined };
+      removedCes += 1;
+      slotDirty = true;
+    }
+    if (isIneffectiveTraitCe(next.secondCeId)) {
+      next = { ...next, secondCeId: null, secondCeMlb: undefined };
+      removedCes += 1;
+      slotDirty = true;
+    }
+    return slotDirty ? next : slot;
+  });
+
+  return {
+    nextSlots,
+    removedServants,
+    removedCes,
+    changed: removedServants > 0 || removedCes > 0,
+  };
+}
+
 /** Display badge label for any Atlas Academy className (handles Beast & UnBeast/OlgaMarie). */
 export function getClassDisplayLabel(className: string): string {
   const low = (className || "").toLowerCase();
@@ -1126,7 +1230,7 @@ export function sqRewardForNextRank(rarity: number, currentRank: number): number
   if (nextRank >= 11 && nextRank <= 15) return 30;
   if (nextRank >= 6 && nextRank <= 9) {
     if (rarity >= 5) return 3;
-    if (rarity === 4) return 2;
+    if (rarity === 4 || rarity === 0) return 2;
     if (rarity === 3) return 1;
   }
   return 0;
@@ -1379,6 +1483,40 @@ export function evaluateServantStageConstraints(
     selectedCeHitCount: Math.max(0, bestHitCount),
     matchedStageLabels,
   };
+}
+
+/**
+ * Determine which candidate 20% trait bond CEs can coexist on AT LEAST ONE single real form
+ * alongside ALL active locked/optional CE constraints and custom include/exclude traits (R14).
+ * Prevents mutually exclusive ascension forms (e.g. Miyu 306000 Stage 0-2 vs Stage 3) from
+ * inflating live filter counts for incompatible CEs.
+ */
+export function getCoexistingTraitCeIdsForServant(
+  servant: MasterServant,
+  candidateCes: MasterEquip[],
+  lockedCes: MasterEquip[],
+  optionalCes: MasterEquip[],
+  optionalCeMin: number,
+  includeTraits: string[],
+  traitMode: "AND" | "OR",
+  excludeTraits: string[]
+): number[] {
+  const compatibleIds: number[] = [];
+  for (const ce of candidateCes) {
+    const coEval = evaluateServantStageConstraints(
+      servant,
+      [...lockedCes, ce],
+      optionalCes,
+      optionalCeMin,
+      includeTraits,
+      traitMode,
+      excludeTraits
+    );
+    if (coEval.matched) {
+      compatibleIds.push(ce.id);
+    }
+  }
+  return compatibleIds;
 }
 
 /** Extract normalized bond rules for a CE (falls back cleanly for pre-v10 cached CEs). */

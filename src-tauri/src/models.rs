@@ -140,11 +140,17 @@ pub struct CommandCodeEngraving {
     pub card_index: u8,
 }
 
+// v2 could mark partial command-code maps as complete after a background update.
+// v3 rebuilds them once from the account's own merged packet.
+pub const CURRENT_ACCOUNT_SCHEMA_VERSION: u32 = 3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedAccount {
     #[serde(default)]
     pub account_key: String,
+    #[serde(default)]
+    pub schema_version: u32,
     pub user_info: MasterUserInfo,
     pub owned_servants: Vec<OwnedServant>,
     pub bond_records: HashMap<u32, BondRecord>,
@@ -152,6 +158,12 @@ pub struct ParsedAccount {
     pub owned_ce_ids: Vec<u32>,
     #[serde(default)]
     pub grand_svt_ids: Vec<u32>,
+    /// Map of `grandGraphId -> svtId` from `userSvtGrand` (9 classes Grand Servant selection).
+    #[serde(default)]
+    pub grand_by_graph: HashMap<u32, u32>,
+    /// Map of `classBoardBaseId -> sorted unlocked squareIds` from `userClassBoardSquare` (1..9 & 10001..10009).
+    #[serde(default)]
+    pub class_board_squares: HashMap<u32, Vec<u32>>,
     #[serde(default)]
     pub cleared_quest_ids: Vec<u32>,
     #[serde(default)]
@@ -173,6 +185,10 @@ pub struct ParsedAccount {
     /// Internal `userCommandCode.id -> commandCodeId` table persisted for incremental `userSvtCommandCode` merges.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub user_cc_id_map: HashMap<String, u32>,
+    /// Internal `svtId -> [slot0..slot4 userCommandCodeId]` table persisted for exact incremental
+    /// engraving delete & partial-update parity with raw packet re-parse (R06).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub svt_cc_slots: HashMap<u32, Vec<String>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bag_instances: HashMap<String, BagItemInstance>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -326,6 +342,20 @@ pub struct ServantFormProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MaterialCostItem {
+    pub id: u32,
+    pub amount: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterialStageCost {
+    pub qp: u64,
+    pub items: Vec<MaterialCostItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServantDetail {
     pub id: u32,
     pub atk_base: u32,
@@ -357,6 +387,12 @@ pub struct ServantDetail {
     pub noble_phantasms: Vec<ServantNpDetail>,
     pub class_passives: Vec<ServantPassiveDetail>,
     pub append_passives: Vec<ServantPassiveDetail>,
+    #[serde(default)]
+    pub skill_materials: Vec<MaterialStageCost>,
+    #[serde(default)]
+    pub append_skill_materials: Vec<MaterialStageCost>,
+    #[serde(default)]
+    pub ascension_materials: Vec<MaterialStageCost>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,4 +880,139 @@ pub struct RawPacketMeta {
     pub servant_count: u32,
     pub incremental_updates: u32,
     pub size_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassBoardCostItem {
+    pub item_id: u32,
+    pub name: String,
+    pub icon: String,
+    pub amount: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassBoardSquare {
+    pub id: u32,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub icon: String,
+    /// "passive" | "commandSpell" | "none"
+    pub skill_type: String,
+    pub is_start: bool,
+    pub is_lock: bool,
+    #[serde(default)]
+    pub is_blank: bool,
+    pub name: String,
+    pub detail: String,
+    pub items: Vec<ClassBoardCostItem>,
+    #[serde(default)]
+    pub cond_type: String,
+    #[serde(default)]
+    pub cond_num: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassBoardLine {
+    pub id: u32,
+    pub prev_square_id: u32,
+    pub next_square_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassBoardData {
+    pub id: u32,
+    pub parent_id: Option<u32>,
+    pub is_grand: bool,
+    pub name: String,
+    pub icon: String,
+    pub classes: Vec<String>,
+    pub squares: Vec<ClassBoardSquare>,
+    pub lines: Vec<ClassBoardLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassBoardBundle {
+    pub region: String,
+    pub updated_at: String,
+    pub boards: Vec<ClassBoardData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaBannerInfo {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub raw_name: String,
+    pub gacha_type: String,
+    pub opened_at: u64,
+    pub closed_at: u64,
+    #[serde(default)]
+    pub featured_svt_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaBannerBundle {
+    pub region: String,
+    pub updated_at: String,
+    pub banners: Vec<GachaBannerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaPoolCount {
+    pub gacha_id: u32,
+    pub num: u32,
+    #[serde(default)]
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServantAcquisitionRecord {
+    pub svt_id: u32,
+    pub get_num: u32,
+    pub first_obtained_at: u64,
+    #[serde(default)]
+    pub copy_timestamps: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaSnapshotData {
+    pub has_raw_packet: bool,
+    pub pool_counts: Vec<GachaPoolCount>,
+    pub servant_acquisitions: Vec<ServantAcquisitionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaDrawRecord {
+    pub draw_key: String,
+    pub batch_id: String,
+    pub gacha_id: u32,
+    pub gacha_sub_id: u32,
+    pub drawn_at: u64,
+    pub seq_in_batch: u32,
+    pub batch_size: u32,
+    pub object_id: u32,
+    pub is_servant: bool,
+    pub is_new: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GachaAnalysisPayload {
+    pub account_key: String,
+    #[serde(default)]
+    pub data_version: u64,
+    pub snapshot: GachaSnapshotData,
+    pub live_draws: Vec<GachaDrawRecord>,
 }

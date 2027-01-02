@@ -1,8 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Award,
+  Ban,
   BookOpen,
-  ChevronDown,
   ChevronRight,
   Crosshair,
   Filter,
@@ -74,64 +74,83 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
   onToggle,
   rightSlot,
   children,
-}) => (
-  <div className="border-b chaldea-divider">
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onToggle}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onToggle();
-        }
-      }}
-      className="w-full px-3 py-2 flex items-center justify-between gap-1.5 cursor-pointer select-none hover:bg-[var(--bg-subtle)] transition-colors"
-    >
-      <div className="flex items-center gap-1.5 min-w-0">
-        {open ? (
-          <ChevronDown
-            className="w-3.5 h-3.5 shrink-0"
-            style={{ color: "var(--text-muted)" }}
-          />
-        ) : (
+}) => {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (contentRef.current) {
+      contentRef.current.inert = !open;
+    }
+  }, [open]);
+
+  return (
+    <div className="border-b chaldea-divider">
+      <div
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        onClick={onToggle}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggle();
+          }
+        }}
+        className="chaldea-accordion-trigger w-full h-9 px-3 flex items-center justify-between gap-1.5 cursor-pointer select-none hover:bg-[var(--bg-subtle)] transition-colors"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
           <ChevronRight
-            className="w-3.5 h-3.5 shrink-0"
+            className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ease-out ${
+              open ? "rotate-90" : ""
+            }`}
             style={{ color: "var(--text-muted)" }}
           />
-        )}
-        {icon}
-        <span
-          className="text-[0.8125rem] font-semibold truncate"
-          style={{ color: accentColor }}
-        >
-          {title}
-        </span>
-        {badgeCount > 0 && (
+          {icon && (
+            <span className="chaldea-accordion-icon inline-flex items-center shrink-0">
+              {icon}
+            </span>
+          )}
           <span
-            className="px-1.5 py-0 rounded-full text-[0.6875rem] font-bold leading-tight tabular-nums"
-            style={{
-              background: "var(--accent-gold-bg)",
-              color: "var(--accent-gold)",
-              border: "1px solid var(--accent-gold-border)",
-            }}
+            className="text-[0.8125rem] font-semibold truncate"
+            style={{ color: accentColor }}
           >
-            {badgeCount}
+            {title}
           </span>
+          {badgeCount > 0 && (
+            <span
+              className="px-1.5 py-0 rounded-full text-[0.6875rem] font-bold leading-tight tabular-nums shrink-0"
+              style={{
+                background: "var(--accent-gold-bg)",
+                color: "var(--accent-gold)",
+                border: "1px solid var(--accent-gold-border)",
+              }}
+            >
+              {badgeCount}
+            </span>
+          )}
+        </div>
+        {rightSlot && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="shrink-0 flex items-center gap-1"
+          >
+            {rightSlot}
+          </div>
         )}
       </div>
-      {rightSlot && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="shrink-0 flex items-center gap-1"
-        >
-          {rightSlot}
+      <div
+        ref={contentRef}
+        className="chaldea-accordion-grid"
+        data-open={open ? "true" : "false"}
+        aria-hidden={!open}
+      >
+        <div className="chaldea-accordion-inner">
+          <div className="px-3 pb-3 pt-1 space-y-2">{children}</div>
         </div>
-      )}
+      </div>
     </div>
-    {open && <div className="px-3 pb-3 pt-1 space-y-2">{children}</div>}
-  </div>
-);
+  );
+};
 
 export type ServantPageMode = "bond" | "codex";
 export type OwnFilterMode = "all" | "owned" | "unowned";
@@ -172,6 +191,10 @@ export interface ServantFilterSidebarProps {
 
   // 20% Trait Bond CEs
   traitBondCes: MasterEquip[];
+  traitCeCounts: Record<number, number>;
+  noTraitCeCount: number;
+  noTraitCeOnly: boolean;
+  toggleNoTraitCeOnly: () => void;
   lockedCeIds: number[];
   optionalCeIds: number[];
   optionalCeMin: number;
@@ -285,7 +308,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
   }, [props.allTraitOptions, traitQuery]);
 
   const totalSelectedCeCount =
-    props.lockedCeIds.length + props.optionalCeIds.length;
+    props.lockedCeIds.length +
+    props.optionalCeIds.length +
+    (props.noTraitCeOnly ? 1 : 0);
   const totalSelectedBuffCount =
     props.lockedBuffCats.length + props.optionalBuffCats.length;
   const npBadgeCount =
@@ -300,7 +325,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
 
   return (
     <aside
-      className="w-full md:w-[21.25rem] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
+      className="w-full md:w-[var(--sidebar-w)] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
       style={{ background: "var(--bg-panel)" }}
     >
       {/* Top Sticky Search + Collapse Header */}
@@ -308,9 +333,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
         className="p-2.5 border-b chaldea-divider space-y-2 shrink-0"
         style={{ background: "var(--bg-header)" }}
       >
-        <div className="flex items-center justify-between gap-1.5">
+        <div className="h-7 flex items-center justify-between gap-1.5">
           <div
-            className="flex items-center gap-1.5 text-[0.8125rem] font-bold"
+            className="icon-anim-pop flex items-center gap-1.5 text-[0.8125rem] font-bold"
             style={{ color: "var(--accent-gold)" }}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -333,7 +358,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 type="button"
                 onClick={props.onResetAll}
                 title="清空全部筛选条件"
-                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)]"
+                className="icon-anim-spin active:scale-[0.96] inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)] transition-transform"
                 style={{
                   background: "var(--bg-control)",
                   borderColor: "var(--border-subtle)",
@@ -348,7 +373,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               type="button"
               onClick={props.onCollapse}
               title="收起左侧筛选栏，释放更宽结果区"
-              className="p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer"
+              className="icon-anim-pop active:scale-[0.95] p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer transition-transform"
               style={{
                 background: "var(--bg-control)",
                 borderColor: "var(--border-subtle)",
@@ -369,7 +394,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           <button
             type="button"
             onClick={() => props.onSwitchServantMode("bond")}
-            className="inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-colors cursor-pointer"
+            className="icon-anim-sparkles active:scale-[0.98] inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-[color,background-color,transform] cursor-pointer"
             style={
               props.servantMode === "bond"
                 ? {
@@ -387,7 +412,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
           <button
             type="button"
             onClick={() => props.onSwitchServantMode("codex")}
-            className="inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-colors cursor-pointer"
+            className="icon-anim-pop active:scale-[0.98] inline-flex items-center justify-center gap-1 py-1 rounded-md font-medium transition-[color,background-color,transform] cursor-pointer"
             style={
               props.servantMode === "codex"
                 ? {
@@ -461,7 +486,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                     key={k}
                     type="button"
                     onClick={() => props.setOwnFilter(k)}
-                    className="py-1 font-medium cursor-pointer border-r chaldea-divider last:border-r-0 transition-colors"
+                    className="py-1 font-medium cursor-pointer border-r chaldea-divider last:border-r-0 transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.96]"
                     style={
                       props.ownFilter === k
                         ? {
@@ -529,7 +554,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               type="button"
               onClick={props.onToggleOnlyJpDiff}
               title="仅显示日服未实装从者及含日服新强化/灵衣的国服从者"
-              className="w-full py-1 px-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
+              className="chaldea-lift-sm active:scale-[0.98] w-full py-1 px-2 rounded-lg border text-xs font-semibold cursor-pointer"
               style={
                 props.onlyJpDiff
                   ? {
@@ -578,8 +603,20 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
         >
           {/* Fixed-height slot prevents vertical layout shift when toggling locked/optional CEs */}
           <div className="h-7 flex items-center gap-1.5 flex-nowrap overflow-hidden">
-            {props.lockedCeIds.length === 0 &&
-            props.optionalCeIds.length === 0 ? (
+            {props.noTraitCeOnly ? (
+              <span
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0"
+                style={{
+                  background: "var(--accent-gold-bg)",
+                  borderColor: "var(--accent-gold-border)",
+                  color: "var(--accent-gold)",
+                }}
+              >
+                <Ban className="w-3 h-3" />
+                仅看无 20% 特性从者（{props.noTraitCeCount} 人）
+              </span>
+            ) : props.lockedCeIds.length === 0 &&
+              props.optionalCeIds.length === 0 ? (
               <span
                 className="text-[0.6875rem] truncate"
                 style={{ color: "var(--text-muted)" }}
@@ -623,8 +660,21 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               {props.traitBondCes.map((ce) => {
                   const isLocked = props.lockedCeIds.includes(ce.id);
                   const isOpt = props.optionalCeIds.includes(ce.id);
+                  const matchCount = props.traitCeCounts[ce.id] ?? 0;
                   const traitHint = ce.triggerTraitGroups
                     .map((g) => g.map(props.formatTraitLabel).join("且"))
+                    .join(" / ");
+                  // Compact display label strips redundant "属性:" / "副属性:" / "性别:" / "职阶:" prefixes (#B3)
+                  const compactTraitHint = ce.triggerTraitGroups
+                    .map((g) =>
+                      g
+                        .map((t) =>
+                          props
+                            .formatTraitLabel(t)
+                            .replace(/^(?:副属性|属性|性别|职阶)\s*[:：]\s*/, "")
+                        )
+                        .join("且")
+                    )
                     .join(" / ");
                   return (
                     <div
@@ -636,8 +686,12 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       }}
                       role="button"
                       tabIndex={0}
-                      title={`${ce.name}\n适用：${traitHint}\n左键备选｜右键/点锁必选`}
-                      className="relative flex items-center gap-1.5 p-1 rounded-lg border text-left cursor-pointer select-none transition-colors"
+                      title={`${ce.name}（当前筛选下符合：${matchCount} 人）\n适用：${traitHint}\n左键备选｜右键/点锁必选`}
+                      className={`chaldea-lift-sm active:scale-[0.985] relative flex items-center gap-1.5 p-1 rounded-lg border text-left cursor-pointer select-none ${
+                        matchCount === 0 && !isLocked && !isOpt
+                          ? "opacity-55 hover:opacity-85"
+                          : ""
+                      }`}
                       style={
                         isLocked
                           ? {
@@ -663,9 +717,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           style={{ borderColor: "var(--rarity-5)" }}
                         />
                       )}
-                      <div className="min-w-0 flex-1 pr-3.5">
+                      <div className="min-w-0 flex-1">
                         <div
-                          className="text-xs font-medium truncate leading-tight"
+                          className="text-xs font-medium truncate leading-tight pr-4"
                           style={{
                             color: isLocked
                               ? "var(--accent-gold)"
@@ -676,11 +730,34 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         >
                           {ce.name}
                         </div>
-                        <div
-                          className="text-[0.6875rem] truncate mt-0.5 leading-tight"
-                          style={{ color: "var(--status-safe)" }}
-                        >
-                          {traitHint}
+                        <div className="flex items-center justify-between gap-1 mt-0.5 leading-tight">
+                          <span
+                            className="text-[0.6875rem] truncate min-w-0"
+                            style={{ color: "var(--status-safe)" }}
+                          >
+                            {compactTraitHint}
+                          </span>
+                          <span
+                            className="text-[0.625rem] font-semibold tabular-nums shrink-0 px-1 rounded"
+                            style={
+                              matchCount > 0
+                                ? {
+                                    background: isLocked
+                                      ? "var(--accent-gold-bg)"
+                                      : isOpt
+                                      ? "var(--accent-cyan-bg)"
+                                      : "var(--bg-subtle)",
+                                    color: isLocked
+                                      ? "var(--accent-gold)"
+                                      : isOpt
+                                      ? "var(--accent-cyan)"
+                                      : "var(--text-secondary)",
+                                  }
+                                : { color: "var(--text-muted)" }
+                            }
+                          >
+                            {matchCount}
+                          </span>
                         </div>
                       </div>
                       <button
@@ -690,7 +767,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.toggleCeLocked(ce.id);
                         }}
                         title={isLocked ? "取消必选" : "锁定为必选"}
-                        className="absolute top-0.5 right-0.5 p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        className="chaldea-lock-btn absolute top-0.5 right-0.5 p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                         style={{
                           color: isLocked
                             ? "var(--accent-gold)"
@@ -699,7 +776,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         }}
                       >
                         {isLocked ? (
-                          <Lock className="w-2.5 h-2.5" />
+                          <span key="locked" className="chaldea-lock-snap">
+                            <Lock className="w-2.5 h-2.5" />
+                          </span>
                         ) : (
                           <Unlock className="w-2.5 h-2.5" />
                         )}
@@ -707,6 +786,91 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                     </div>
                   );
                 })}
+
+              {/* 10th placeholder card: servants matching ZERO 20% trait bond CEs */}
+              <div
+                onClick={props.toggleNoTraitCeOnly}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    props.toggleNoTraitCeOnly();
+                  }
+                }}
+                title={`仅筛选不符合任何 20% 特性羁绊礼装的从者（当前筛选下：${props.noTraitCeCount} 人）\n与具体 20% 礼装筛选互斥`}
+                className={`chaldea-lift-sm active:scale-[0.985] relative flex items-center gap-1.5 p-1 rounded-lg border text-left cursor-pointer select-none ${
+                  props.noTraitCeCount === 0 && !props.noTraitCeOnly
+                    ? "opacity-55 hover:opacity-85"
+                    : ""
+                }`}
+                style={
+                  props.noTraitCeOnly
+                    ? {
+                        background: "var(--accent-gold-bg)",
+                        borderColor: "var(--accent-gold-border)",
+                      }
+                    : {
+                        background: "var(--bg-control)",
+                        borderColor: "var(--border-subtle)",
+                        borderStyle: "dashed",
+                      }
+                }
+              >
+                <div
+                  className="w-8 h-8 rounded border border-dashed flex items-center justify-center shrink-0"
+                  style={{
+                    borderColor: props.noTraitCeOnly
+                      ? "var(--accent-gold-border)"
+                      : "var(--border-strong)",
+                    background: props.noTraitCeOnly
+                      ? "var(--accent-gold-bg)"
+                      : "var(--bg-subtle)",
+                    color: props.noTraitCeOnly
+                      ? "var(--accent-gold)"
+                      : "var(--text-muted)",
+                  }}
+                >
+                  <Ban className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className="text-xs font-medium truncate leading-tight"
+                    style={{
+                      color: props.noTraitCeOnly
+                        ? "var(--accent-gold)"
+                        : "var(--text-primary)",
+                    }}
+                  >
+                    无 20% 特性
+                  </div>
+                  <div className="flex items-center justify-between gap-1 mt-0.5 leading-tight">
+                    <span
+                      className="text-[0.6875rem] truncate min-w-0"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      不命中任何20%
+                    </span>
+                    <span
+                      className="text-[0.625rem] font-semibold tabular-nums shrink-0 px-1 rounded"
+                      style={
+                        props.noTraitCeCount > 0
+                          ? {
+                              background: props.noTraitCeOnly
+                                ? "var(--accent-gold-bg)"
+                                : "var(--bg-subtle)",
+                              color: props.noTraitCeOnly
+                                ? "var(--accent-gold)"
+                                : "var(--text-secondary)",
+                            }
+                          : { color: "var(--text-muted)" }
+                      }
+                    >
+                      {props.noTraitCeCount}
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </AccordionSection>
@@ -759,7 +923,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       props.setSelectedRarities
                     )
                   }
-                  className="py-1 border-r chaldea-divider last:border-r-0 cursor-pointer"
+                  className="py-1 border-r chaldea-divider last:border-r-0 cursor-pointer transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.95]"
                   style={
                     active
                       ? {
@@ -796,7 +960,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       ? "兽 / 反兽（含奥尔加玛丽、德拉科、兽艾蕾等）"
                       : CLASS_CN_MAP[cls]
                   }
-                  className="inline-flex items-center justify-center gap-0.5 py-1 rounded-lg text-xs border cursor-pointer transition-colors"
+                  className="group chaldea-lift-sm active:scale-[0.96] inline-flex items-center justify-center gap-0.5 py-1 rounded-lg text-xs border cursor-pointer"
                   style={
                     active
                       ? {
@@ -812,11 +976,13 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         }
                   }
                 >
-                  <FgoClassIcon
-                    classNameName={cls}
-                    size="w-4 h-4"
-                    alt={CLASS_CN_MAP[cls]}
-                  />
+                  <span className="inline-flex transition-transform duration-150 group-hover:scale-110">
+                    <FgoClassIcon
+                      classNameName={cls}
+                      size="w-4 h-4"
+                      alt={CLASS_CN_MAP[cls]}
+                    />
+                  </span>
                   <span>{cls === "beast" ? "兽" : CLASS_CN_MAP[cls]}</span>
                 </button>
               );
@@ -857,9 +1023,9 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
               <span
                 className="text-[0.6875rem] truncate"
                 style={{ color: "var(--text-muted)" }}
-                title="左键加入备选池 · 右键设为必选"
+                title="左键加入备选池 · 右键/点锁设为必选"
               >
-                左键备选 · 右键设为必选
+                左键备选 · 右键/点锁设为必选
               </span>
             ) : (
               <>
@@ -903,8 +1069,8 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   }}
                   role="button"
                   tabIndex={0}
-                  title={label}
-                  className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] border cursor-pointer select-none min-w-0"
+                  title={`${label}\n左键备选｜右键/点锁必选`}
+                  className="chaldea-lift-sm active:scale-[0.97] flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg text-[11px] border cursor-pointer select-none min-w-0"
                   style={
                     isLocked
                       ? {
@@ -929,7 +1095,29 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                 >
                   <BuffCategoryIcon category={cat} className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate flex-1">{shortLabel}</span>
-                  {isLocked && <Lock className="w-2.5 h-2.5 shrink-0" />}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      props.toggleBuffLocked(cat);
+                    }}
+                    title={isLocked ? "取消必选" : "锁定为必选"}
+                    className="chaldea-lock-btn p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
+                    style={{
+                      color: isLocked
+                        ? "var(--accent-gold)"
+                        : "var(--text-muted)",
+                      opacity: isLocked ? 1 : 0.45,
+                    }}
+                  >
+                    {isLocked ? (
+                      <span key="locked" className="chaldea-lock-snap">
+                        <Lock className="w-2.5 h-2.5" />
+                      </span>
+                    ) : (
+                      <Unlock className="w-2.5 h-2.5" />
+                    )}
+                  </button>
                 </div>
               );
             })}
@@ -952,7 +1140,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.setAllowedSources
                         )
                       }
-                      className="px-1.5 py-0.5 rounded border cursor-pointer"
+                      className="chaldea-lift-sm active:scale-[0.96] px-1.5 py-0.5 rounded border cursor-pointer"
                       style={
                         active
                           ? {
@@ -999,7 +1187,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         props.setAllowedTargets
                       )
                     }
-                    className="px-1.5 py-0.5 rounded border cursor-pointer whitespace-nowrap"
+                    className="chaldea-lift-sm active:scale-[0.96] px-1.5 py-0.5 rounded border cursor-pointer whitespace-nowrap"
                     style={
                       active
                         ? {
@@ -1106,7 +1294,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         props.setSelectedNpCards
                       )
                     }
-                    className="py-1 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
+                    className="chaldea-lift-sm active:scale-[0.97] py-1 rounded-lg border text-xs font-semibold cursor-pointer"
                     style={
                       active
                         ? {
@@ -1150,7 +1338,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                         props.setSelectedNpTypes
                       )
                     }
-                    className="py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors"
+                    className="chaldea-lift-sm active:scale-[0.97] py-1 rounded-lg border text-xs font-medium cursor-pointer"
                     style={
                       active
                         ? {
@@ -1211,7 +1399,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.setSelectedNpLevels
                         )
                       }
-                      className="py-1 rounded-lg border text-xs cursor-pointer"
+                      className="chaldea-lift-sm active:scale-[0.96] py-1 rounded-lg border text-xs cursor-pointer"
                       style={
                         active
                           ? {
@@ -1272,7 +1460,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                     key={v}
                     type="button"
                     onClick={() => props.setMinSelfCharge(v)}
-                    className="py-0.5 rounded border cursor-pointer tabular-nums"
+                    className="chaldea-lift-sm active:scale-[0.96] py-0.5 rounded border cursor-pointer tabular-nums"
                     style={
                       active
                         ? {
@@ -1345,7 +1533,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   key={m}
                   type="button"
                   onClick={() => props.setSpecialAtkMode(m)}
-                  className="py-1.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-colors"
+                  className="py-1.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.96]"
                   style={
                     active
                       ? m === "has"
@@ -1410,7 +1598,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                       type="button"
                       title={tip}
                       onClick={() => props.setSpecialTargetMode(m)}
-                      className="px-2.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-colors"
+                      className="px-2.5 border-r chaldea-divider last:border-r-0 cursor-pointer transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.95]"
                       style={
                         active
                           ? {
@@ -1525,7 +1713,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                           props.setSelectedSpecialKeys
                         );
                       }}
-                      className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border text-[11px] cursor-pointer transition-colors min-w-0 hover:bg-[var(--bg-control-hover)]"
+                      className="chaldea-lift-sm active:scale-[0.97] flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border text-[11px] cursor-pointer min-w-0 hover:bg-[var(--bg-control-hover)]"
                       style={
                         active
                           ? {
@@ -1559,7 +1747,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   <button
                     type="button"
                     onClick={() => setShowAllSpecialTargets((v) => !v)}
-                    className="w-full py-1 rounded-lg border border-dashed text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+                    className="chaldea-lift-sm active:scale-[0.98] w-full py-1 rounded-lg border border-dashed text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-subtle)]"
                     style={{
                       borderColor: "var(--border-subtle)",
                       color: "var(--text-muted)",
@@ -1616,7 +1804,7 @@ export const ServantFilterSidebar: React.FC<ServantFilterSidebarProps> = (
                   key={m}
                   type="button"
                   onClick={() => props.setTraitMode(m)}
-                  className="px-1.5 py-1 cursor-pointer"
+                  className="px-1.5 py-1 cursor-pointer transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.95]"
                   style={
                     props.traitMode === m
                       ? {

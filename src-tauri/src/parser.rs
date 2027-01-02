@@ -1,6 +1,7 @@
 use crate::models::{
-    BagItemInstance, BondRecord, CeHolding, IdCountLocations, InGameDeck, InGameDeckSlot,
-    MasterUserInfo, OwnedServant, ParsedAccount, PresentBoxEntry,
+    BagItemInstance, BondRecord, CeHolding, GachaDrawRecord, GachaPoolCount, GachaSnapshotData,
+    IdCountLocations, InGameDeck, InGameDeckSlot, MasterUserInfo, OwnedServant, ParsedAccount,
+    PresentBoxEntry, ServantAcquisitionRecord,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -90,10 +91,451 @@ const TRACKED_INCREMENTAL_TABLES: &[&str] = &[
     "userSvtAppendPassiveSkillLv",
     "userSvtCoin",
     "userSvtGrand",
+    "userClassBoardSquare",
+    "userClassBoard",
     "userCommandCode",
     "userSvtCommandCode",
     "userPresentBox",
+    "userGacha",
+    "userGachaExtraCount",
+    "userGachaPickupCollateral",
+    "userGachaDrawLog",
+    "userGachaHistory",
 ];
+
+/// Extract unlocked Class Score & Grand Score square IDs from `userClassBoardSquare` / `userClassBoard`.
+/// Supports both array rows `{ classBoardBaseId, squareIds: [...] }` and single rows `{ classBoardBaseId, squareId }`.
+fn apply_class_board_section(
+    target: &mut HashMap<u32, Vec<u32>>,
+    section: Option<&Value>,
+    merge_incremental: bool,
+) {
+    let Some(sec) = section else {
+        return;
+    };
+    let mut parsed_boards: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut saw_table = false;
+    for table in ["userClassBoardSquare", "userClassBoard"] {
+        if let Some(arr) = sec.get(table).and_then(|v| v.as_array()) {
+            saw_table = true;
+            for row in arr {
+                let board_id = val_to_u32(
+                    row.get("classBoardBaseId")
+                        .or_else(|| row.get("boardId"))
+                        .or_else(|| row.get("id")),
+                );
+                if board_id == 0 {
+                    continue;
+                }
+                let set = parsed_boards.entry(board_id).or_default();
+                for arr_key in [
+                    "classBoardSquareIds",
+                    "classBoardUnlockSquareIds",
+                    "squareIds",
+                    "openSquareIds",
+                    "squares",
+                ] {
+                    if let Some(sq_arr) = row.get(arr_key).and_then(|v| v.as_array()) {
+                        for sq in sq_arr {
+                            let sid = val_to_u32(Some(sq));
+                            if sid > 0 {
+                                set.insert(sid);
+                            }
+                        }
+                    }
+                }
+                let single_sq = val_to_u32(row.get("squareId").or_else(|| row.get("classBoardSquareId")));
+                if single_sq > 0 {
+                    set.insert(single_sq);
+                }
+            }
+        }
+    }
+    if !saw_table {
+        return;
+    }
+    if !merge_incremental && !parsed_boards.is_empty() {
+        target.clear();
+    }
+    for (board_id, sq_set) in parsed_boards {
+        let entry = target.entry(board_id).or_default();
+        let mut combined: HashSet<u32> = entry.iter().copied().collect();
+        combined.extend(sq_set);
+        let mut sorted: Vec<u32> = combined.into_iter().collect();
+        sorted.sort_unstable();
+        *entry = sorted;
+    }
+}
+
+/// Hydrate newer fields (`class_board_squares`, `grand_by_graph`, and Command Code instance map /
+/// per-servant card slots / engravings for legacy pre-v0.8.5 accounts, R07) on an already-saved
+/// `ParsedAccount` directly from its persisted sanitized `raw_packet` JSON without requiring a fresh capture.
+pub fn hydrate_account_from_raw_packet(acc: &mut ParsedAccount, raw_json: &str) -> bool {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    let Some(replaced) = root.get("cache").and_then(|c| c.get("replaced")) else {
+        return false;
+    };
+    let mut changed = false;
+    if acc.class_board_squares.is_empty() {
+        let mut boards = HashMap::new();
+        apply_class_board_section(&mut boards, Some(replaced), false);
+        if !boards.is_empty() {
+            acc.class_board_squares = boards;
+            changed = true;
+        }
+    }
+    if acc.grand_by_graph.is_empty() {
+        if let Some(arr) = replaced.get("userSvtGrand").and_then(|v| v.as_array()) {
+            for g in arr {
+                let gid = val_to_u32(g.get("grandGraphId"));
+                let sid = val_to_u32(g.get("svtId"));
+                if gid > 0 && sid > 0 {
+                    acc.grand_by_graph.insert(gid, sid);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if acc.schema_version < crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION {
+        // An earlier incremental update may have populated just a subset of each map.
+        // Rebuild from the account's own merged packet, including explicitly empty tables.
+        if let Some(arr) = replaced.get("userCommandCode").and_then(Value::as_array) {
+            (acc.command_codes, acc.user_cc_id_map) = parse_command_code_instances(arr);
+        }
+        if let Some(arr) = replaced.get("userSvtCommandCode").and_then(Value::as_array) {
+            acc.svt_cc_slots.clear();
+            apply_svt_command_code_rows_to_slots(arr, &mut acc.svt_cc_slots);
+        }
+        acc.command_code_engravings =
+            rebuild_engravings_from_slots(&acc.svt_cc_slots, &acc.user_cc_id_map);
+        acc.schema_version = crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION;
+        changed = true;
+    }
+    changed
+}
+
+fn parse_command_code_instances(rows: &[Value]) -> (HashMap<u32, u32>, HashMap<String, u32>) {
+    let mut counts = HashMap::new();
+    let mut instances = HashMap::new();
+    for cc in rows {
+        let ccid = val_to_u32(cc.get("commandCodeId"));
+        if ccid > 0 {
+            *counts.entry(ccid).or_insert(0) += 1;
+            let uid = val_to_string(cc.get("id"));
+            if !uid.is_empty() && uid != "0" {
+                instances.insert(uid, ccid);
+            }
+        }
+    }
+    (counts, instances)
+}
+
+/// Extract historical gacha pool roll counts and servant lifetime acquisitions from a persisted `raw_packet` JSON.
+pub fn extract_gacha_snapshot_from_raw(raw_json: &str) -> GachaSnapshotData {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return GachaSnapshotData::default();
+    };
+    let Some(replaced) = root.get("cache").and_then(|c| c.get("replaced")) else {
+        return GachaSnapshotData::default();
+    };
+
+    // 1. Historical cumulative draw counts per gachaId across FGO gacha tables
+    // Value tuple: (max_num, min_created_at, max_updated_at)
+    let mut pool_map: HashMap<u32, (u32, u64, u64)> = HashMap::new();
+    for table in [
+        "userGacha",
+        "userGachaExtraCount",
+        "userGachaHistory",
+        "tblUserGachaHistory",
+        "userGachaDrawLog",
+    ] {
+        if let Some(arr) = replaced.get(table).and_then(|v| v.as_array()) {
+            for row in arr {
+                let gacha_id = val_to_u32(row.get("gachaId").or_else(|| row.get("id")));
+                if gacha_id == 0 || gacha_id == 1 {
+                    // gachaId 1 is permanent Friend Point gacha
+                    continue;
+                }
+                let num = val_to_u32(
+                    row.get("num")
+                        .or_else(|| row.get("drawNum"))
+                        .or_else(|| row.get("count"))
+                        .or_else(|| row.get("totalNum")),
+                );
+                if num == 0 {
+                    continue;
+                }
+                let crt = val_to_u64(row.get("createdAt").or_else(|| row.get("drawAt")));
+                let upd = val_to_u64(
+                    row.get("updatedAt")
+                        .or_else(|| row.get("createdAt"))
+                        .or_else(|| row.get("drawAt")),
+                );
+                let entry = pool_map.entry(gacha_id).or_insert((0, 0, 0));
+                if num > entry.0 {
+                    entry.0 = num;
+                }
+                if crt > 0 && (entry.1 == 0 || crt < entry.1) {
+                    entry.1 = crt;
+                }
+                if upd > entry.2 {
+                    entry.2 = upd;
+                }
+            }
+        }
+    }
+    let mut pool_counts: Vec<GachaPoolCount> = pool_map
+        .into_iter()
+        .map(|(gacha_id, (num, created_at, updated_at))| GachaPoolCount {
+            gacha_id,
+            num,
+            created_at: if created_at > 0 { created_at } else { updated_at },
+            updated_at,
+        })
+        .collect();
+    pool_counts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.gacha_id.cmp(&a.gacha_id)));
+
+    // 1b. Collect independent unmerged copy timestamps from userSvt, userSvtStorage, and userPresentBox
+    let mut live_copy_ts_by_svt: HashMap<u32, Vec<u64>> = HashMap::new();
+    for table in ["userSvt", "userSvtStorage"] {
+        if let Some(arr) = replaced.get(table).and_then(|v| v.as_array()) {
+            for row in arr {
+                let svt_id = val_to_u32(row.get("svtId"));
+                if svt_id == 0 || svt_id >= 9_000_000 {
+                    continue;
+                }
+                let ts = val_to_u64(row.get("createdAt"));
+                if ts > 0 {
+                    live_copy_ts_by_svt.entry(svt_id).or_default().push(ts);
+                }
+            }
+        }
+    }
+    if let Some(arr) = replaced.get("userPresentBox").and_then(|v| v.as_array()) {
+        for row in arr {
+            let gift_type = val_to_u32(row.get("giftType"));
+            if gift_type != 1 {
+                continue;
+            }
+            let svt_id = val_to_u32(row.get("objectId"));
+            if svt_id == 0 || svt_id >= 9_000_000 {
+                continue;
+            }
+            let ts = val_to_u64(row.get("createdAt"));
+            if ts > 0 {
+                live_copy_ts_by_svt.entry(svt_id).or_default().push(ts);
+            }
+        }
+    }
+
+    // 2. Lifetime servant acquisition counts & observable timestamps from userSvtCollection + live copies
+    let mut servant_acquisitions: Vec<ServantAcquisitionRecord> = Vec::new();
+    if let Some(arr) = replaced.get("userSvtCollection").and_then(|v| v.as_array()) {
+        for row in arr {
+            let svt_id = val_to_u32(row.get("svtId"));
+            if svt_id == 0 || svt_id >= 9_000_000 {
+                continue;
+            }
+            let status = val_to_u32(row.get("status"));
+            let get_num = val_to_u32(row.get("getNum").or_else(|| row.get("num")));
+            let created_at = val_to_u64(row.get("createdAt"));
+            // status == 2 means obtained in FGO; fallback to get_num > 0
+            if status == 2 || get_num > 0 {
+                let mut copy_timestamps = live_copy_ts_by_svt.remove(&svt_id).unwrap_or_default();
+                copy_timestamps.sort_unstable();
+                if created_at > 0 {
+                    let has_first = copy_timestamps
+                        .iter()
+                        .any(|&t| t.abs_diff(created_at) <= 5);
+                    if !has_first {
+                        copy_timestamps.insert(0, created_at);
+                    }
+                }
+                let max_len = get_num.max(1) as usize;
+                if copy_timestamps.len() > max_len {
+                    copy_timestamps.truncate(max_len);
+                }
+                servant_acquisitions.push(ServantAcquisitionRecord {
+                    svt_id,
+                    get_num: get_num.max(1),
+                    first_obtained_at: created_at,
+                    copy_timestamps,
+                });
+            }
+        }
+    }
+    servant_acquisitions.sort_by(|a, b| {
+        a.first_obtained_at
+            .cmp(&b.first_obtained_at)
+            .then_with(|| a.svt_id.cmp(&b.svt_id))
+    });
+
+    GachaSnapshotData {
+        has_raw_packet: true,
+        pool_counts,
+        servant_acquisitions,
+    }
+}
+
+/// Parse an FGO `ac.php` response for live `gachadraw` results (`response[].nid == "gachadraw"` or `success.gachaInfos`).
+/// Ignores permanent/special Friend Point gacha (`gachaId == 1` or `2`) and returns deterministic idempotent `draw_key`s
+/// that never depend on the local wall clock (R05).
+pub fn parse_gacha_draw_response(raw_text: &str) -> Result<Option<Vec<GachaDrawRecord>>> {
+    let root = decode_ac_payload(raw_text)?;
+    let Some(responses) = root.get("response").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+
+    // Collect updated/replaced userGacha metadata per gachaId: (cum_num, server_updated_at)
+    let mut gacha_meta_by_id: HashMap<u32, (u32, u64)> = HashMap::new();
+    let mut fallback_gacha_id: u32 = 0;
+    if let Some(cache) = root.get("cache") {
+        for sec_name in ["updated", "replaced"] {
+            if let Some(arr) = cache
+                .get(sec_name)
+                .and_then(|s| s.get("userGacha"))
+                .and_then(|v| v.as_array())
+            {
+                for row in arr {
+                    let gid = val_to_u32(row.get("gachaId"));
+                    if gid == 0 {
+                        continue;
+                    }
+                    if fallback_gacha_id == 0 {
+                        fallback_gacha_id = gid;
+                    }
+                    let num = val_to_u32(row.get("num"));
+                    let ts = val_to_u64(row.get("updatedAt").or_else(|| row.get("createdAt")));
+                    let entry = gacha_meta_by_id.entry(gid).or_insert((0, 0));
+                    if num > entry.0 {
+                        entry.0 = num;
+                    }
+                    if ts > entry.1 {
+                        entry.1 = ts;
+                    }
+                }
+            }
+        }
+    }
+
+    let root_server_time = val_to_u64(
+        root.get("cache")
+            .and_then(|c| c.get("serverTime"))
+            .or_else(|| root.get("cache").and_then(|c| c.get("updatedAt"))),
+    );
+
+    let mut out: Vec<GachaDrawRecord> = Vec::new();
+    for resp in responses {
+        let nid = val_to_string(resp.get("nid")).to_ascii_lowercase();
+        let Some(success) = resp.get("success").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(infos) = success.get("gachaInfos").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if infos.is_empty() {
+            continue;
+        }
+        // Only handle gachadraw packets (or any response containing gachaInfos)
+        if !nid.is_empty() && !nid.contains("gacha") {
+            continue;
+        }
+        let gacha_id = {
+            let direct = val_to_u32(success.get("gachaId"));
+            if direct > 0 {
+                direct
+            } else {
+                fallback_gacha_id
+            }
+        };
+        let gacha_sub_id = val_to_u32(success.get("gachaSubId"));
+        // Skip known permanent/special Friend Point gacha IDs (1 = permanent FP, 2 = Hakuno FP)
+        if gacha_id == 1 || gacha_id == 2 {
+            continue;
+        }
+
+        let (cum_num, gacha_row_ts) = gacha_meta_by_id.get(&gacha_id).copied().unwrap_or((0, 0));
+        let auth_server_time = if root_server_time > 0 {
+            root_server_time
+        } else {
+            gacha_row_ts
+        };
+        let drawn_at = if auth_server_time > 0 {
+            auth_server_time
+        } else {
+            chrono::Utc::now().timestamp().max(0) as u64
+        };
+
+        let batch_size = infos.len() as u32;
+        // Deterministic digest of gachaInfos for fallback identity when neither userSvtId nor cum_num/serverTime exists
+        let batch_digest = {
+            use md5::{Digest, Md5};
+            let canonical = serde_json::to_string(infos).unwrap_or_default();
+            let digest = Md5::digest(canonical.as_bytes());
+            format!("{:x}", digest)[..12].to_string()
+        };
+        let batch_id = if cum_num > 0 {
+            format!("c:{}:{}:{}", gacha_id, cum_num, batch_size)
+        } else if auth_server_time > 0 {
+            format!("{}:{}:{}", auth_server_time, gacha_id, batch_size)
+        } else {
+            format!("h:{}:{}:{}", gacha_id, batch_digest, batch_size)
+        };
+
+        for (i, item) in infos.iter().enumerate() {
+            let object_id = val_to_u32(item.get("objectId").or_else(|| item.get("svtId")));
+            if object_id == 0 {
+                continue;
+            }
+            let kind = classify_svt_id(object_id);
+            // Only log Servants and CEs (skip FP EXP/Fou/items if any)
+            if kind != "servant" && kind != "ce" {
+                continue;
+            }
+            let is_servant = kind == "servant";
+            let is_new = item
+                .get("isNew")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| val_to_u32(item.get("isNew")) > 0);
+            let uid = val_to_string(item.get("userSvtId"));
+            let seq = (i + 1) as u32;
+            // Priority: (1) unique userSvtId (backward-compatible), (2) pool cumulative draw num,
+            // (3) authoritative serverTime, (4) deterministic content hash — NEVER local clock (R05).
+            let draw_key = if !uid.is_empty() && uid != "0" {
+                format!("{}:{}:{}:{}", gacha_id, object_id, uid, seq)
+            } else if cum_num > 0 {
+                format!("c:{}:{}:{}:{}:{}", gacha_id, gacha_sub_id, cum_num, seq, object_id)
+            } else if auth_server_time > 0 {
+                format!(
+                    "s:{}:{}:{}:{}:{}:{}",
+                    auth_server_time, gacha_id, gacha_sub_id, batch_digest, seq, object_id
+                )
+            } else {
+                format!("h:{}:{}:{}:{}:{}", gacha_id, gacha_sub_id, batch_digest, seq, object_id)
+            };
+            out.push(GachaDrawRecord {
+                draw_key,
+                batch_id: batch_id.clone(),
+                gacha_id,
+                gacha_sub_id,
+                drawn_at,
+                seq_in_batch: seq,
+                batch_size,
+                object_id,
+                is_servant,
+                is_new,
+            });
+        }
+    }
+
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
 
 const APPEND_SKILL_TABLES: &[&str] = &[
     "userSvtAppendPassiveSkillLv",
@@ -115,73 +557,93 @@ fn append_slot_index(num: u32) -> Option<usize> {
     }
 }
 
-/// Apply `userSvtCommandCode` rows into `engravings` (per-servant upsert):
-/// removes prior engraving entries for any `svtId` present in `rows`, then inserts their new slots.
-/// Supports `userCommandCodeIds` (primary FGO key) as well as fallback array keys (`commandCodeIds` / `collectData`),
-/// ignoring locked (`-1`) or empty (`0`) card slots.
-fn apply_svt_command_code_rows(
+/// Apply `userSvtCommandCode` rows into per-servant slot map (`svtId -> [slot0..slot4 ucc_uid]`, R06).
+/// Only overwrites a servant's slots when the row actually carries a card-slot array
+/// (`userCommandCodeIds` / `commandCodeIds` / `collectData`); partial metadata-only updates
+/// (e.g. `{ svtId, updatedAt }`) preserve existing slots.
+fn apply_svt_command_code_rows_to_slots(
     rows: &[Value],
-    user_cc_id_map: &HashMap<String, u32>,
-    engravings: &mut HashMap<u32, Vec<crate::models::CommandCodeEngraving>>,
+    svt_cc_slots: &mut HashMap<u32, Vec<String>>,
 ) {
-    let mut touched_svts: HashSet<u32> = HashSet::new();
-    for row in rows {
-        let svt_id = val_to_u32(row.get("svtId"));
-        if svt_id > 0 {
-            touched_svts.insert(svt_id);
-        }
-    }
-    if touched_svts.is_empty() {
-        return;
-    }
-
-    // Clear previous engravings belonging only to the servants in this update
-    engravings.retain(|_, list| {
-        list.retain(|e| !touched_svts.contains(&e.svt_id));
-        !list.is_empty()
-    });
-
     for row in rows {
         let svt_id = val_to_u32(row.get("svtId"));
         if svt_id == 0 {
             continue;
         }
-        let ids_opt = row
+        let Some(ids) = row
             .get("userCommandCodeIds")
             .or_else(|| row.get("commandCodeIds"))
             .or_else(|| row.get("collectData"))
-            .and_then(|v| v.as_array());
-        if let Some(ids) = ids_opt {
-            for (slot_idx, raw_ucc) in ids.iter().enumerate() {
-                if slot_idx >= 5 {
-                    break;
-                }
-                if raw_ucc.as_i64().map(|n| n <= 0).unwrap_or(false) {
-                    continue;
-                }
-                let uid = val_to_string(Some(raw_ucc));
-                if uid.is_empty() || uid == "0" || uid.starts_with('-') {
-                    continue;
-                }
-                let resolved_ccid = user_cc_id_map.get(&uid).copied().or_else(|| {
-                    // Fallback if a dump stores master commandCodeId directly (>= 8_000_000)
-                    uid.parse::<u32>().ok().filter(|&n| n >= 8_000_000)
-                });
-                if let Some(ccid) = resolved_ccid {
-                    let list = engravings.entry(ccid).or_default();
-                    if !list
-                        .iter()
-                        .any(|e| e.svt_id == svt_id && e.card_index == slot_idx as u8)
-                    {
-                        list.push(crate::models::CommandCodeEngraving {
-                            svt_id,
-                            card_index: slot_idx as u8,
-                        });
-                    }
+            .and_then(|v| v.as_array())
+        else {
+            // Partial update omitting card slots array: preserve existing slots (R06)
+            continue;
+        };
+
+        let mut slots: Vec<String> = Vec::with_capacity(5);
+        let mut has_any = false;
+        for (slot_idx, raw_ucc) in ids.iter().enumerate() {
+            if slot_idx >= 5 {
+                break;
+            }
+            if raw_ucc.as_i64().map(|n| n <= 0).unwrap_or(false) {
+                slots.push(String::new());
+                continue;
+            }
+            let uid = val_to_string(Some(raw_ucc));
+            if uid.is_empty() || uid == "0" || uid.starts_with('-') {
+                slots.push(String::new());
+            } else {
+                has_any = true;
+                slots.push(uid);
+            }
+        }
+
+        if has_any {
+            svt_cc_slots.insert(svt_id, slots);
+        } else {
+            svt_cc_slots.remove(&svt_id);
+        }
+    }
+}
+
+/// Deterministically derive display `command_code_engravings` (`commandCodeId -> Vec<CommandCodeEngraving>`)
+/// from `svt_cc_slots` + `user_cc_id_map` so deletions of `userCommandCode` or `userSvtCommandCode`
+/// always stay 100% consistent with re-parsing the merged raw packet (R06).
+fn rebuild_engravings_from_slots(
+    svt_cc_slots: &HashMap<u32, Vec<String>>,
+    user_cc_id_map: &HashMap<String, u32>,
+) -> HashMap<u32, Vec<crate::models::CommandCodeEngraving>> {
+    let mut engravings: HashMap<u32, Vec<crate::models::CommandCodeEngraving>> = HashMap::new();
+    let mut svt_ids: Vec<u32> = svt_cc_slots.keys().copied().collect();
+    svt_ids.sort_unstable();
+    for svt_id in svt_ids {
+        let Some(slots) = svt_cc_slots.get(&svt_id) else {
+            continue;
+        };
+        for (slot_idx, uid) in slots.iter().enumerate() {
+            if slot_idx >= 5 || uid.is_empty() || uid == "0" || uid.starts_with('-') {
+                continue;
+            }
+            let resolved_ccid = user_cc_id_map.get(uid).copied().or_else(|| {
+                // Fallback if a dump stores master commandCodeId directly (>= 8_000_000)
+                uid.parse::<u32>().ok().filter(|&n| n >= 8_000_000)
+            });
+            if let Some(ccid) = resolved_ccid {
+                let list = engravings.entry(ccid).or_default();
+                if !list
+                    .iter()
+                    .any(|e| e.svt_id == svt_id && e.card_index == slot_idx as u8)
+                {
+                    list.push(crate::models::CommandCodeEngraving {
+                        svt_id,
+                        card_index: slot_idx as u8,
+                    });
                 }
             }
         }
     }
+    engravings
 }
 
 /// Collect append passive skill levels from `cache.replaced` / `cache.updated` sections.
@@ -774,26 +1236,17 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         }
     }
 
-    let mut command_codes: HashMap<u32, u32> = HashMap::new();
-    let mut user_cc_id_map: HashMap<String, u32> = HashMap::new();
-    if let Some(arr) = replaced.get("userCommandCode").and_then(|v| v.as_array()) {
-        for cc in arr {
-            let ccid = val_to_u32(cc.get("commandCodeId"));
-            if ccid > 0 {
-                *command_codes.entry(ccid).or_insert(0) += 1;
-                let uid = val_to_string(cc.get("id"));
-                if !uid.is_empty() && uid != "0" {
-                    user_cc_id_map.insert(uid, ccid);
-                }
-            }
-        }
-    }
+    let (command_codes, user_cc_id_map) = replaced
+        .get("userCommandCode")
+        .and_then(Value::as_array)
+        .map(|rows| parse_command_code_instances(rows))
+        .unwrap_or_default();
 
-    let mut command_code_engravings: HashMap<u32, Vec<crate::models::CommandCodeEngraving>> =
-        HashMap::new();
+    let mut svt_cc_slots: HashMap<u32, Vec<String>> = HashMap::new();
     if let Some(arr) = replaced.get("userSvtCommandCode").and_then(|v| v.as_array()) {
-        apply_svt_command_code_rows(arr, &user_cc_id_map, &mut command_code_engravings);
+        apply_svt_command_code_rows_to_slots(arr, &mut svt_cc_slots);
     }
+    let command_code_engravings = rebuild_engravings_from_slots(&svt_cc_slots, &user_cc_id_map);
 
     // 7. In-game decks from userDeck (kept strictly separate from custom teams)
     let mut in_game_decks: Vec<InGameDeck> = Vec::new();
@@ -851,16 +1304,25 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
 
     // 8. Grand servants from userSvtGrand
     let mut grand_svt_set: HashSet<u32> = HashSet::new();
+    let mut grand_by_graph: HashMap<u32, u32> = HashMap::new();
     if let Some(arr) = replaced.get("userSvtGrand").and_then(|v| v.as_array()) {
         for g in arr {
             let sid = val_to_u32(g.get("svtId"));
+            let gid = val_to_u32(g.get("grandGraphId"));
             if sid > 0 {
                 grand_svt_set.insert(sid);
+                if gid > 0 {
+                    grand_by_graph.insert(gid, sid);
+                }
             }
         }
     }
     let mut grand_svt_ids: Vec<u32> = grand_svt_set.into_iter().collect();
     grand_svt_ids.sort_unstable();
+
+    // 8b. Class Score & Grand Score unlocked squares from userClassBoardSquare
+    let mut class_board_squares: HashMap<u32, Vec<u32>> = HashMap::new();
+    apply_class_board_section(&mut class_board_squares, Some(replaced), false);
 
     // 9. Cleared quests from userQuest
     let mut cleared_quest_set: HashSet<u32> = HashSet::new();
@@ -899,12 +1361,15 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
 
     Ok(ParsedAccount {
         account_key: String::new(),
+        schema_version: crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION,
         user_info,
         owned_servants,
         bond_records,
         in_game_decks,
         owned_ce_ids,
         grand_svt_ids,
+        grand_by_graph,
+        class_board_squares,
         cleared_quest_ids,
         ce_holdings,
         exp_cards,
@@ -915,6 +1380,7 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
         command_codes,
         command_code_engravings,
         user_cc_id_map,
+        svt_cc_slots,
         bag_instances,
         present_box_entries,
         has_full_inventory: true,
@@ -924,80 +1390,105 @@ pub fn parse_ac_response(raw: &str, source_type: &str, source_label: &str) -> Re
     })
 }
 
+/// Authoritative list of ALL owner-scoped user tables scanned for `userId` identity & conflict checks (R03).
+/// Kept as a superset of `TRACKED_INCREMENTAL_TABLES` + `APPEND_SKILL_TABLES` + `userDeck` + `tblUserGachaHistory`.
 const OWNER_IDENTITY_TABLES: &[&str] = &[
     "userGame",
     "userSvt",
     "userSvtCollection",
     "userSvtStorage",
+    "userSvtAppendPassiveSkill",
+    "userSvtAppendPassiveSkillLv",
+    "userSvtAppendPassive",
+    "userSvtAppend",
+    "userSvtPassiveSkill",
     "userItem",
     "userPresentBox",
     "userDeck",
     "userCommandCode",
+    "userSvtCommandCode",
+    "userSvtGrand",
+    "userClassBoardSquare",
+    "userClassBoard",
+    "userGacha",
+    "userGachaExtraCount",
+    "userGachaPickupCollateral",
+    "userGachaDrawLog",
+    "userGachaHistory",
+    "tblUserGachaHistory",
+    "userSvtCoin",
+    "userQuest",
 ];
 
-fn extract_hints_from_cache(cache: &Value) -> (Option<String>, Option<String>) {
-    let mut friend_code: Option<String> = None;
-    let mut user_id: Option<String> = None;
+fn extract_hints_from_cache(cache: &Value) -> (Option<String>, Option<String>, bool) {
+    let mut friend_codes: HashSet<String> = HashSet::new();
+    let mut user_ids: HashSet<String> = HashSet::new();
     let sections = [
         cache.get("replaced"),
         cache.get("updated"),
         cache.get("deleted"),
     ];
 
-    // 1. Prefer `userGame` (carries both `friendCode` and `userId`)
+    // 1. Scan `userGame` across all sections
     for section in sections.iter().flatten() {
-        if let Some(ug) = section
-            .get("userGame")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        {
-            if friend_code.is_none() {
+        if let Some(arr) = section.get("userGame").and_then(|v| v.as_array()) {
+            for ug in arr {
                 let fc = normalize_digits(&val_to_string(ug.get("friendCode")));
                 if !fc.is_empty() {
-                    friend_code = Some(fc);
+                    friend_codes.insert(fc);
                 }
-            }
-            if user_id.is_none() {
                 let uid = val_to_string(ug.get("userId"));
                 let uid_trim = uid.trim();
                 if !uid_trim.is_empty() && uid_trim != "0" {
-                    user_id = Some(uid_trim.to_string());
+                    user_ids.insert(uid_trim.to_string());
                 }
             }
         }
     }
 
-    // 2. Fallback: scan owner-scoped FGO user tables (`userSvt`, `userItem`, `userPresentBox`, etc.)
-    //    so partial deltas without `userGame` still route strictly to the exact owner account!
-    if user_id.is_none() {
-        'outer: for section in sections.iter().flatten() {
-            for table in OWNER_IDENTITY_TABLES.iter().skip(1) {
-                if let Some(arr) = section.get(*table).and_then(|v| v.as_array()) {
-                    for item in arr.iter().take(3) {
-                        let uid = val_to_string(item.get("userId"));
-                        let uid_trim = uid.trim();
-                        if !uid_trim.is_empty() && uid_trim != "0" {
-                            user_id = Some(uid_trim.to_string());
-                            break 'outer;
-                        }
+    // 2. Scan ALL rows of ALL owner-scoped FGO user tables (no .take(5) truncation, R01)
+    for section in sections.iter().flatten() {
+        for table in OWNER_IDENTITY_TABLES.iter().skip(1) {
+            if let Some(arr) = section.get(*table).and_then(|v| v.as_array()) {
+                for item in arr {
+                    let uid = val_to_string(item.get("userId"));
+                    let uid_trim = uid.trim();
+                    if !uid_trim.is_empty() && uid_trim != "0" {
+                        user_ids.insert(uid_trim.to_string());
                     }
                 }
             }
         }
     }
 
-    (friend_code, user_id)
+    let has_conflict = friend_codes.len() > 1 || user_ids.len() > 1;
+    let friend_code = if friend_codes.len() == 1 {
+        friend_codes.into_iter().next()
+    } else {
+        None
+    };
+    let user_id = if user_ids.len() == 1 {
+        user_ids.into_iter().next()
+    } else {
+        None
+    };
+
+    (friend_code, user_id, has_conflict)
 }
 
 /// Extract `(friend_code_digits, user_id)` hints from an incremental `ac.php` response
-/// (`userGame` + owner-scoped tables like `userSvt`/`userItem`/`userPresentBox`)
-/// so multi-account concurrent proxy sync routes deltas strictly to the matching stored account.
+/// (`userGame` + all owner-scoped tables including `userGacha` & `userClassBoardSquare`).
+/// Returns `Err` if conflicting identities appear inside the same packet (R01).
 pub fn extract_incremental_account_hints(raw: &str) -> Result<(Option<String>, Option<String>)> {
     let root = decode_ac_payload(raw)?;
     let Some(cache) = root.get("cache") else {
         return Ok((None, None));
     };
-    Ok(extract_hints_from_cache(cache))
+    let (fc, uid, conflict) = extract_hints_from_cache(cache);
+    if conflict {
+        return Err(anyhow!("增量包内检测到多个冲突的账号身份标识，已跳过"));
+    }
+    Ok((fc, uid))
 }
 
 /// Merge an incremental FGO `ac.php` response (`cache.updated` / `cache.replaced` / `cache.deleted`)
@@ -1041,10 +1532,13 @@ pub fn merge_ac_incremental(
     }
 
     // Cross-account guard: reject incremental packets whose `userGame` OR any owner-scoped table
-    // (`userSvt`/`userItem`/`userPresentBox`/etc.) identifies a different account.
+    // (`userSvt`/`userGacha`/`userClassBoardSquare`/etc.) identifies a different account or conflicts (R01).
     let existing_fc = normalize_digits(&existing.user_info.friend_code);
     let existing_uid = existing.user_info.user_id.trim();
-    let (hint_fc, hint_uid) = extract_hints_from_cache(cache);
+    let (hint_fc, hint_uid, has_conflict) = extract_hints_from_cache(cache);
+    if has_conflict {
+        return Ok(None);
+    }
     if let Some(inc_fc) = hint_fc.as_deref() {
         if !existing_fc.is_empty() && !inc_fc.is_empty() && existing_fc != inc_fc {
             return Ok(None);
@@ -1238,26 +1732,60 @@ pub fn merge_ac_incremental(
         }
     }
 
-    // 6. userSvtGrand -> grand_svt_ids (replaced replaces; updated adds; sorted & deduped)
-    let mut grand_svt_set: HashSet<u32> = if let Some(arr) = replaced
+    // 6. userSvtGrand -> grand_svt_ids & grand_by_graph (R11: replacing a grandGraphId removes the previous servant)
+    let mapped_before: HashSet<u32> = merged.grand_by_graph.values().copied().collect();
+    // Preserve any legacy unmapped grand_svt_ids that did not originate from grand_by_graph
+    let mut unmapped_grand_ids: HashSet<u32> = if replaced
+        .and_then(|r| r.get("userSvtGrand"))
+        .and_then(|v| v.as_array())
+        .is_some()
+    {
+        HashSet::new()
+    } else {
+        merged
+            .grand_svt_ids
+            .iter()
+            .copied()
+            .filter(|sid| !mapped_before.contains(sid))
+            .collect()
+    };
+
+    let mut grand_by_graph: HashMap<u32, u32> = if let Some(arr) = replaced
         .and_then(|r| r.get("userSvtGrand"))
         .and_then(|v| v.as_array())
     {
-        arr.iter()
-            .map(|g| val_to_u32(g.get("svtId")))
-            .filter(|&sid| sid > 0)
-            .collect()
+        let mut m = HashMap::new();
+        for g in arr {
+            let gid = val_to_u32(g.get("grandGraphId"));
+            let sid = val_to_u32(g.get("svtId"));
+            if sid > 0 {
+                if gid > 0 {
+                    m.insert(gid, sid);
+                } else {
+                    unmapped_grand_ids.insert(sid);
+                }
+            }
+        }
+        m
     } else {
-        merged.grand_svt_ids.into_iter().collect()
+        merged.grand_by_graph.clone()
     };
+
     if let Some(arr) = deleted
         .and_then(|d| d.get("userSvtGrand"))
         .and_then(|v| v.as_array())
     {
         for g in arr {
             let sid = val_to_u32(g.get("svtId"));
+            let gid = val_to_u32(g.get("grandGraphId"));
+            if gid > 0 {
+                grand_by_graph.remove(&gid);
+            }
             if sid > 0 {
-                grand_svt_set.remove(&sid);
+                unmapped_grand_ids.remove(&sid);
+                if gid == 0 {
+                    grand_by_graph.retain(|_, v| *v != sid);
+                }
             }
         }
     }
@@ -1267,14 +1795,26 @@ pub fn merge_ac_incremental(
     {
         for g in arr {
             let sid = val_to_u32(g.get("svtId"));
+            let gid = val_to_u32(g.get("grandGraphId"));
             if sid > 0 {
-                grand_svt_set.insert(sid);
+                if gid > 0 {
+                    grand_by_graph.insert(gid, sid);
+                } else {
+                    unmapped_grand_ids.insert(sid);
+                }
             }
         }
     }
+    let mut grand_svt_set: HashSet<u32> = grand_by_graph.values().copied().collect();
+    grand_svt_set.extend(unmapped_grand_ids);
     let mut grand_svt_ids: Vec<u32> = grand_svt_set.into_iter().collect();
     grand_svt_ids.sort_unstable();
     merged.grand_svt_ids = grand_svt_ids;
+    merged.grand_by_graph = grand_by_graph;
+
+    // 6b. userClassBoardSquare -> class_board_squares
+    apply_class_board_section(&mut merged.class_board_squares, replaced, false);
+    apply_class_board_section(&mut merged.class_board_squares, updated, true);
 
     // 7. Collect append skill updates before processing userSvt / userSvtStorage
     let (append_by_svt, append_by_uid) = collect_append_skill_tables(&[replaced, updated]);
@@ -1522,42 +2062,34 @@ pub fn merge_ac_incremental(
         }
     }
 
-    // 11. userCommandCode & userSvtCommandCode (supports incremental engraving/removal without wiping untouched servants)
+    // 11. userCommandCode & userSvtCommandCode (R06: exact parity with raw re-parse on delete & partial update)
+    let mut cc_state_touched = false;
     if let Some(arr) = replaced
         .and_then(|r| r.get("userCommandCode"))
         .and_then(|v| v.as_array())
     {
         if !arr.is_empty() {
-            let mut cc_map: HashMap<u32, u32> = HashMap::new();
-            let mut uid_map: HashMap<String, u32> = HashMap::new();
-            for cc in arr {
-                let ccid = val_to_u32(cc.get("commandCodeId"));
-                if ccid > 0 {
-                    *cc_map.entry(ccid).or_insert(0) += 1;
-                    let uid = val_to_string(cc.get("id"));
-                    if !uid.is_empty() && uid != "0" {
-                        uid_map.insert(uid, ccid);
-                    }
-                }
-            }
-            merged.command_codes = cc_map;
-            merged.user_cc_id_map = uid_map;
+            cc_state_touched = true;
+            (merged.command_codes, merged.user_cc_id_map) = parse_command_code_instances(arr);
         }
     } else if let Some(arr) = updated
         .and_then(|u| u.get("userCommandCode"))
         .and_then(|v| v.as_array())
     {
-        for cc in arr {
-            let ccid = val_to_u32(cc.get("commandCodeId"));
-            if ccid > 0 {
-                let uid = val_to_string(cc.get("id"));
-                if !uid.is_empty() && uid != "0" {
-                    let is_new = merged.user_cc_id_map.insert(uid, ccid).is_none();
-                    if is_new {
-                        *merged.command_codes.entry(ccid).or_insert(0) += 1;
+        if !arr.is_empty() {
+            cc_state_touched = true;
+            for cc in arr {
+                let ccid = val_to_u32(cc.get("commandCodeId"));
+                if ccid > 0 {
+                    let uid = val_to_string(cc.get("id"));
+                    if !uid.is_empty() && uid != "0" {
+                        let is_new = merged.user_cc_id_map.insert(uid, ccid).is_none();
+                        if is_new {
+                            *merged.command_codes.entry(ccid).or_insert(0) += 1;
+                        }
+                    } else {
+                        merged.command_codes.entry(ccid).or_insert(1);
                     }
-                } else {
-                    merged.command_codes.entry(ccid).or_insert(1);
                 }
             }
         }
@@ -1566,14 +2098,46 @@ pub fn merge_ac_incremental(
         .and_then(|d| d.get("userCommandCode"))
         .and_then(|v| v.as_array())
     {
-        for cc in arr {
-            let uid = val_to_string(cc.get("id"));
-            if let Some(ccid) = merged.user_cc_id_map.remove(&uid) {
-                if let Some(cnt) = merged.command_codes.get_mut(&ccid) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        merged.command_codes.remove(&ccid);
+        if !arr.is_empty() {
+            cc_state_touched = true;
+            let mut deleted_uids: HashSet<String> = HashSet::new();
+            for cc in arr {
+                let uid = val_to_string(cc.get("id"));
+                if !uid.is_empty() && uid != "0" {
+                    deleted_uids.insert(uid.clone());
+                    if let Some(ccid) = merged.user_cc_id_map.remove(&uid) {
+                        if let Some(cnt) = merged.command_codes.get_mut(&ccid) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                merged.command_codes.remove(&ccid);
+                            }
+                        }
                     }
+                }
+            }
+            if !deleted_uids.is_empty() {
+                merged.svt_cc_slots.retain(|_, slots| {
+                    for slot in slots.iter_mut() {
+                        if deleted_uids.contains(slot) {
+                            slot.clear();
+                        }
+                    }
+                    slots.iter().any(|s| !s.is_empty())
+                });
+            }
+        }
+    }
+
+    if let Some(arr) = deleted
+        .and_then(|d| d.get("userSvtCommandCode"))
+        .and_then(|v| v.as_array())
+    {
+        if !arr.is_empty() {
+            cc_state_touched = true;
+            for row in arr {
+                let svt_id = val_to_u32(row.get("svtId"));
+                if svt_id > 0 {
+                    merged.svt_cc_slots.remove(&svt_id);
                 }
             }
         }
@@ -1585,13 +2149,15 @@ pub fn merge_ac_incremental(
             .and_then(|v| v.as_array())
         {
             if !arr.is_empty() {
-                apply_svt_command_code_rows(
-                    arr,
-                    &merged.user_cc_id_map,
-                    &mut merged.command_code_engravings,
-                );
+                cc_state_touched = true;
+                apply_svt_command_code_rows_to_slots(arr, &mut merged.svt_cc_slots);
             }
         }
+    }
+
+    if cc_state_touched {
+        merged.command_code_engravings =
+            rebuild_engravings_from_slots(&merged.svt_cc_slots, &merged.user_cc_id_map);
     }
 
     // 12. userPresentBox — idempotent by present ID, handles deleted.userPresentBox and empty replaced.userPresentBox: [] (R05)
@@ -1777,6 +2343,33 @@ fn raw_table_row_key(table: &str, row: &Value) -> Option<String> {
         "userItem" => pick("itemId"),
         "userQuest" | "userQuestRoute" => pick("questId"),
         "userSvtGrand" => pick("grandGraphId").or_else(|| pick("svtId")),
+        "userGacha" => {
+            let gid = pick("gachaId")?;
+            if let Some(sub) = pick("gachaSubId") {
+                Some(format!("{}:{}", gid, sub))
+            } else {
+                Some(gid)
+            }
+        }
+        "userGachaExtraCount" => pick("extraGroupId").or_else(|| pick("gachaId")),
+        "userGachaPickupCollateral" => {
+            pick("gachaPickupCollateralGroupId").or_else(|| pick("gachaId"))
+        }
+        "userGachaDrawLog" => {
+            let gid = pick("gachaId")?;
+            let idx = pick("idx").unwrap_or_default();
+            let draw_at = pick("drawAt").unwrap_or_default();
+            Some(format!("{}:{}:{}", gid, idx, draw_at))
+        }
+        "userGachaHistory" | "tblUserGachaHistory" => pick("id").or_else(|| pick("gachaId")),
+        "userClassBoardSquare" | "userClassBoard" => {
+            let base = pick("classBoardBaseId").or_else(|| pick("id"))?;
+            if let Some(sq) = pick("squareId") {
+                Some(format!("{}:{}", base, sq))
+            } else {
+                Some(base)
+            }
+        }
         "userSvtAppendPassiveSkillLv" => {
             let owner = pick("userSvtId").or_else(|| pick("svtId"))?;
             if let Some(num) = pick("num") {
@@ -1879,6 +2472,64 @@ fn merge_append_parallel_arrays(dst: &mut serde_json::Map<String, Value>, src: &
     }
 }
 
+/// Union Class Board unlocked square arrays in raw packet merges so exported `raw_packet`
+/// stays 100% consistent with `merge_ac_incremental`'s parsed `class_board_squares` (R11).
+fn merge_class_board_raw_row(
+    dst: &mut serde_json::Map<String, Value>,
+    src: &serde_json::Map<String, Value>,
+) {
+    const ARRAY_FIELDS: &[&str] = &[
+        "classBoardSquareIds",
+        "classBoardUnlockSquareIds",
+        "squareIds",
+        "unlockSquareIds",
+        "openSquareIds",
+        "unlockedSquareIds",
+    ];
+    for (fk, fv) in src {
+        if ARRAY_FIELDS.contains(&fk.as_str()) {
+            if let Some(src_arr) = fv.as_array() {
+                let mut set: HashSet<u32> = dst
+                    .get(fk)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(|x| val_to_u32(Some(x))).filter(|&n| n > 0).collect())
+                    .unwrap_or_default();
+                for item in src_arr {
+                    let n = val_to_u32(Some(item));
+                    if n > 0 {
+                        set.insert(n);
+                    }
+                }
+                let mut sorted: Vec<u32> = set.into_iter().collect();
+                sorted.sort_unstable();
+                dst.insert(
+                    fk.clone(),
+                    Value::Array(sorted.into_iter().map(Value::from).collect()),
+                );
+                continue;
+            }
+        }
+        dst.insert(fk.clone(), fv.clone());
+    }
+}
+
+/// Merge `userGacha` rows preserving the earliest `createdAt` while updating `num` and `updatedAt` (R04).
+fn merge_user_gacha_raw_row(
+    dst: &mut serde_json::Map<String, Value>,
+    src: &serde_json::Map<String, Value>,
+) {
+    let old_created = val_to_u64(dst.get("createdAt"));
+    for (fk, fv) in src {
+        if fk == "createdAt" && old_created > 0 {
+            let new_created = val_to_u64(Some(fv));
+            if new_created == 0 || old_created <= new_created {
+                continue;
+            }
+        }
+        dst.insert(fk.clone(), fv.clone());
+    }
+}
+
 fn upsert_raw_table_rows(
     base_replaced: &mut serde_json::Map<String, Value>,
     table: &str,
@@ -1922,6 +2573,10 @@ fn upsert_raw_table_rows(
                 {
                     if table == "userSvtAppendPassiveSkillLv" && k.starts_with("arr:") {
                         merge_append_parallel_arrays(dst, src);
+                    } else if table == "userClassBoardSquare" || table == "userClassBoard" {
+                        merge_class_board_raw_row(dst, src);
+                    } else if table == "userGacha" {
+                        merge_user_gacha_raw_row(dst, src);
                     } else {
                         for (fk, fv) in src {
                             dst.insert(fk.clone(), fv.clone());
@@ -2002,6 +2657,7 @@ pub fn merge_raw_ac_incremental(base_raw: &Value, inc_text: &str) -> Result<Opti
         "userDeck",
         "userCommandCode",
         "userSvtGrand",
+        "userClassBoardSquare",
     ];
 
     // 1. Apply full-snapshot table replacements from `cache.replaced`
@@ -3037,5 +3693,278 @@ mod tests {
             merged.is_none(),
             "Incremental delta carrying another account's userId on userItem must be rejected"
         );
+    }
+
+    #[test]
+    fn test_review_r01_r04_r05_r11_multi_account_gacha_class_board_and_grand_consistency() {
+        // Base account A with two gacha pools (8 & 9), class board [1,2], and Grand Saber 100100
+        let raw_a = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 10001, "name": "御主A", "lv": 150, "friendCode": "100100100100" }],
+                    "userSvt": [{ "id": "1", "userId": 10001, "svtId": 100100, "lv": 90 }],
+                    "userSvtCollection": [{ "userId": 10001, "svtId": 100100, "friendship": 5000, "friendshipRank": 5 }],
+                    "userItem": [{ "userId": 10001, "itemId": 6501, "num": 10 }],
+                    "userGacha": [
+                        { "userId": 10001, "gachaId": 8, "num": 33, "createdAt": 1700000100, "updatedAt": 1700000100 },
+                        { "userId": 10001, "gachaId": 9, "num": 22, "createdAt": 1700000200, "updatedAt": 1700000200 }
+                    ],
+                    "userSvtGrand": [{ "userId": 10001, "grandGraphId": 1, "svtId": 100100 }],
+                    "userClassBoardSquare": [{ "userId": 10001, "classBoardBaseId": 1, "classBoardSquareIds": [1, 2], "classBoardUnlockSquareIds": [] }]
+                }
+            }
+        }"#;
+        let acc_a = parse_ac_response(raw_a, "proxy", "a").unwrap();
+        assert_eq!(acc_a.grand_svt_ids, vec![100100]);
+        assert_eq!(acc_a.class_board_squares.get(&1), Some(&vec![1, 2]));
+
+        // R01: userGacha & userClassBoardSquare carrying Account B's userId MUST extract hint "20002" and be rejected against A
+        let inc_b_gacha = r#"{ "cache": { "updated": { "userGacha": [{ "userId": 20002, "gachaId": 8, "num": 55 }] } } }"#;
+        let (_, uid_g) = extract_incremental_account_hints(inc_b_gacha).unwrap();
+        assert_eq!(uid_g.as_deref(), Some("20002"));
+        assert!(merge_ac_incremental(&acc_a, inc_b_gacha, "proxy").unwrap().is_none());
+
+        let inc_b_cb = r#"{ "cache": { "updated": { "userClassBoardSquare": [{ "userId": 20002, "classBoardBaseId": 1, "classBoardSquareIds": [3] }] } } }"#;
+        let (_, uid_cb) = extract_incremental_account_hints(inc_b_cb).unwrap();
+        assert_eq!(uid_cb.as_deref(), Some("20002"));
+        assert!(merge_ac_incremental(&acc_a, inc_b_cb, "proxy").unwrap().is_none());
+
+        // R01: conflicting userIds inside a single packet (even on row 6+) must return Err
+        let conflict_pkt = r#"{ "cache": { "updated": { "userItem": [
+            { "userId": 10001, "itemId": 1, "num": 1 },
+            { "userId": 10001, "itemId": 2, "num": 1 },
+            { "userId": 10001, "itemId": 3, "num": 1 },
+            { "userId": 10001, "itemId": 4, "num": 1 },
+            { "userId": 10001, "itemId": 5, "num": 1 },
+            { "userId": 20002, "itemId": 6, "num": 1 }
+        ] } } }"#;
+        assert!(extract_incremental_account_hints(conflict_pkt).is_err());
+
+        // R04: standalone userGacha update for pool 8 (33 -> 44) must NOT overwrite pool 9 (22) and must preserve earliest createdAt
+        let base_val: Value = serde_json::from_str(raw_a).unwrap();
+        let inc_gacha_8 = r#"{ "cache": { "updated": { "userGacha": [{ "userId": 10001, "gachaId": 8, "num": 44, "createdAt": 1700009999, "updatedAt": 1700009999 }] } } }"#;
+        let merged_raw_g = merge_raw_ac_incremental(&base_val, inc_gacha_8)
+            .unwrap()
+            .expect("standalone userGacha delta must not be skipped");
+        let snap_g = extract_gacha_snapshot_from_raw(&serde_json::to_string(&merged_raw_g).unwrap());
+        let p8 = snap_g.pool_counts.iter().find(|p| p.gacha_id == 8).expect("pool 8 kept");
+        let p9 = snap_g.pool_counts.iter().find(|p| p.gacha_id == 9).expect("pool 9 preserved");
+        assert_eq!(p8.num, 44);
+        assert_eq!(p8.created_at, 1700000100, "earliest createdAt preserved");
+        assert_eq!(p9.num, 22);
+
+        // R05: parse_gacha_draw_response with userSvtId==0 differentiates same-second batches via userGacha.num,
+        // and without serverTime/userSvtId/num remains deterministic (no local wall-clock drift)
+        let batch1_no_uid = r#"{
+            "cache": { "serverTime": 1700005000, "updated": { "userGacha": [{ "gachaId": 500, "num": 11 }] } },
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 500, "gachaInfos": [
+                { "objectId": 100100, "userSvtId": 0 }, { "objectId": 100100, "userSvtId": 0 }
+            ] } }]
+        }"#;
+        let batch2_no_uid = r#"{
+            "cache": { "serverTime": 1700005000, "updated": { "userGacha": [{ "gachaId": 500, "num": 22 }] } },
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 500, "gachaInfos": [
+                { "objectId": 100100, "userSvtId": 0 }, { "objectId": 100100, "userSvtId": 0 }
+            ] } }]
+        }"#;
+        let d1 = parse_gacha_draw_response(batch1_no_uid).unwrap().unwrap();
+        let d2 = parse_gacha_draw_response(batch2_no_uid).unwrap().unwrap();
+        assert_ne!(d1[0].draw_key, d2[0].draw_key, "distinct cum_num must yield distinct draw_keys");
+        assert_ne!(d1[1].draw_key, d2[1].draw_key);
+
+        let no_time_pkt = r#"{
+            "cache": {},
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 500, "gachaInfos": [{ "objectId": 100100, "userSvtId": 0 }] } }]
+        }"#;
+        let nt1 = parse_gacha_draw_response(no_time_pkt).unwrap().unwrap();
+        let nt2 = parse_gacha_draw_response(no_time_pkt).unwrap().unwrap();
+        assert_eq!(nt1[0].draw_key, nt2[0].draw_key, "missing serverTime must still produce deterministic draw_key");
+
+        // R05 edge: same-second two 11-rolls with userSvtId==0 AND NO userGacha.num must still separate via batch_digest
+        let same_sec_a = r#"{
+            "cache": { "serverTime": 1700006000 },
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 500, "gachaInfos": [
+                { "objectId": 100100, "userSvtId": 0 }, { "objectId": 200100, "userSvtId": 0 }
+            ] } }]
+        }"#;
+        let same_sec_b = r#"{
+            "cache": { "serverTime": 1700006000 },
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 500, "gachaInfos": [
+                { "objectId": 100100, "userSvtId": 0 }, { "objectId": 300100, "userSvtId": 0 }
+            ] } }]
+        }"#;
+        let sa = parse_gacha_draw_response(same_sec_a).unwrap().unwrap();
+        let sb = parse_gacha_draw_response(same_sec_b).unwrap().unwrap();
+        assert_ne!(sa[0].draw_key, sb[0].draw_key, "same-second distinct batches without cum_num must not collide on identical slot 0");
+
+        // R07: FP gachaId == 2 (Hakuno) is skipped
+        let fp2_pkt = r#"{
+            "cache": { "serverTime": 1700005000 },
+            "response": [{ "nid": "gachadraw", "success": { "gachaId": 2, "gachaInfos": [{ "objectId": 100100, "userSvtId": 999 }] } }]
+        }"#;
+        assert!(parse_gacha_draw_response(fp2_pkt).unwrap().is_none());
+
+        // R11: Grand re-selection replaces old servant in grand_svt_ids AND class board raw merge unions [1,2] + [3] = [1,2,3]
+        let inc_r11 = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtGrand": [{ "userId": 10001, "grandGraphId": 1, "svtId": 100200 }],
+                    "userClassBoardSquare": [{ "userId": 10001, "classBoardBaseId": 1, "classBoardSquareIds": [3] }]
+                }
+            }
+        }"#;
+        let merged_a = merge_ac_incremental(&acc_a, inc_r11, "proxy").unwrap().unwrap();
+        assert_eq!(merged_a.grand_by_graph.get(&1), Some(&100200));
+        assert_eq!(merged_a.grand_svt_ids, vec![100200], "old Grand 100100 must be replaced");
+        assert_eq!(merged_a.class_board_squares.get(&1), Some(&vec![1, 2, 3]));
+
+        let merged_raw_r11 = merge_raw_ac_incremental(&base_val, inc_r11).unwrap().unwrap();
+        let reparsed_r11 = parse_ac_response(&serde_json::to_string(&merged_raw_r11).unwrap(), "manual", "re").unwrap();
+        assert_eq!(reparsed_r11.grand_svt_ids, vec![100200]);
+        assert_eq!(reparsed_r11.class_board_squares.get(&1), Some(&vec![1, 2, 3]), "exported raw_packet must match parsed class_board_squares");
+    }
+
+    #[test]
+    fn test_v085_r03_owner_identity_covers_command_code_and_append_tables() {
+        // Every tracked incremental table & append skill table MUST be present in OWNER_IDENTITY_TABLES
+        for t in TRACKED_INCREMENTAL_TABLES {
+            assert!(
+                OWNER_IDENTITY_TABLES.contains(t),
+                "OWNER_IDENTITY_TABLES missing tracked table: {}",
+                t
+            );
+        }
+        for t in APPEND_SKILL_TABLES {
+            assert!(
+                OWNER_IDENTITY_TABLES.contains(t),
+                "OWNER_IDENTITY_TABLES missing append table: {}",
+                t
+            );
+        }
+
+        // 1. Engraving-only incremental packet with userId=2002 extracts userId="2002"
+        let cc_only_2002 = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtCommandCode": [
+                        { "userId": 2002, "svtId": 800100, "userCommandCodeIds": [0, 0, 0, 0, 0] }
+                    ]
+                }
+            }
+        }"#;
+        let (fc, uid) = extract_incremental_account_hints(cc_only_2002).unwrap();
+        assert_eq!(fc, None);
+        assert_eq!(uid.as_deref(), Some("2002"));
+
+        // 2. Append-skill-only incremental packet with userId=2002 extracts userId="2002"
+        let append_only_2002 = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtAppendPassiveSkill": [
+                        { "userId": 2002, "svtId": 800100, "num": 101, "lv": 10 }
+                    ]
+                }
+            }
+        }"#;
+        let (_, uid_ap) = extract_incremental_account_hints(append_only_2002).unwrap();
+        assert_eq!(uid_ap.as_deref(), Some("2002"));
+
+        // 3. Cross-table conflict between userSvtCommandCode (2001) and userSvtAppendPassiveSkill (2002) -> Err
+        let multi_conflict = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtCommandCode": [{ "userId": 2001, "svtId": 800100, "userCommandCodeIds": [0,0,0,0,0] }],
+                    "userSvtAppendPassiveSkill": [{ "userId": 2002, "svtId": 800100, "num": 101, "lv": 10 }]
+                }
+            }
+        }"#;
+        assert!(extract_incremental_account_hints(multi_conflict).is_err());
+
+        // Merging 2002's engraving wipe into account 2001 must be rejected by merge_ac_incremental!
+        let base_2001 = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 2001, "name": "御主2001", "lv": 150, "friendCode": "200,200,200" }],
+                    "userSvt": [{ "id": "1", "svtId": 800100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 800100, "friendship": 1000, "friendshipRank": 3 }],
+                    "userItem": [{ "itemId": 6501, "num": 1 }],
+                    "userCommandCode": [{ "id": 5001, "commandCodeId": 8400010 }],
+                    "userSvtCommandCode": [{ "svtId": 800100, "userCommandCodeIds": [5001, 0, 0, 0, 0] }]
+                }
+            }
+        }"#;
+        let acc_2001 = parse_ac_response(base_2001, "proxy", "base").unwrap();
+        assert_eq!(acc_2001.command_code_engravings.get(&8400010).map(|v| v.len()), Some(1));
+        assert!(
+            merge_ac_incremental(&acc_2001, cc_only_2002, "proxy")
+                .unwrap()
+                .is_none(),
+            "cross-account userSvtCommandCode wipe must be skipped (Ok(None))"
+        );
+    }
+
+    #[test]
+    fn test_v085_r06_command_code_delete_and_partial_update_match_raw_reparse() {
+        let base_json = r#"{
+            "cache": {
+                "replaced": {
+                    "userGame": [{ "userId": 2001, "name": "御主2001", "lv": 150, "friendCode": "200,200,200" }],
+                    "userSvt": [{ "id": "1", "svtId": 800100, "lv": 90 }],
+                    "userSvtCollection": [{ "svtId": 800100, "friendship": 1000, "friendshipRank": 3 }],
+                    "userItem": [{ "itemId": 6501, "num": 1 }],
+                    "userCommandCode": [{ "id": 5001, "commandCodeId": 8400010 }],
+                    "userSvtCommandCode": [{ "svtId": 800100, "userCommandCodeIds": [5001, 0, 0, 0, 0] }]
+                }
+            }
+        }"#;
+        let base_acc = parse_ac_response(base_json, "proxy", "base").unwrap();
+        let base_raw = sanitize_raw_ac_packet(base_json).unwrap();
+        let count_engravings = |a: &ParsedAccount| -> usize {
+            a.command_code_engravings.values().map(|v| v.len()).sum()
+        };
+        assert_eq!(count_engravings(&base_acc), 1);
+
+        // Case 1: deleted.userSvtCommandCode removes servant 800100 row -> both 0
+        let inc_del_svt_cc = r#"{
+            "cache": {
+                "deleted": {
+                    "userSvtCommandCode": [{ "userId": 2001, "svtId": 800100 }]
+                }
+            }
+        }"#;
+        let m1 = merge_ac_incremental(&base_acc, inc_del_svt_cc, "proxy").unwrap().unwrap();
+        let r1 = merge_raw_ac_incremental(&base_raw, inc_del_svt_cc).unwrap().unwrap();
+        let p1 = parse_ac_response(&serde_json::to_string(&r1).unwrap(), "manual", "r1").unwrap();
+        assert_eq!(count_engravings(&m1), 0);
+        assert_eq!(count_engravings(&p1), 0);
+
+        // Case 2: partial updated.userSvtCommandCode with only updatedAt (omitting card slot array) -> both 1
+        let inc_partial_meta = r#"{
+            "cache": {
+                "updated": {
+                    "userSvtCommandCode": [{ "userId": 2001, "svtId": 800100, "updatedAt": 1700009999 }]
+                }
+            }
+        }"#;
+        let m2 = merge_ac_incremental(&base_acc, inc_partial_meta, "proxy").unwrap().unwrap();
+        let r2 = merge_raw_ac_incremental(&base_raw, inc_partial_meta).unwrap().unwrap();
+        let p2 = parse_ac_response(&serde_json::to_string(&r2).unwrap(), "manual", "r2").unwrap();
+        assert_eq!(count_engravings(&m2), 1);
+        assert_eq!(count_engravings(&p2), 1);
+
+        // Case 3: deleted.userCommandCode removes instance 5001 -> both 0
+        let inc_del_ucc = r#"{
+            "cache": {
+                "deleted": {
+                    "userCommandCode": [{ "userId": 2001, "id": 5001 }]
+                }
+            }
+        }"#;
+        let m3 = merge_ac_incremental(&base_acc, inc_del_ucc, "proxy").unwrap().unwrap();
+        let r3 = merge_raw_ac_incremental(&base_raw, inc_del_ucc).unwrap().unwrap();
+        let p3 = parse_ac_response(&serde_json::to_string(&r3).unwrap(), "manual", "r3").unwrap();
+        assert_eq!(count_engravings(&m3), 0);
+        assert_eq!(count_engravings(&p3), 0);
+        assert!(m3.command_codes.is_empty());
     }
 }

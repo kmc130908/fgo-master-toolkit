@@ -1,6 +1,6 @@
 use crate::models::{
-    AccountSnapshotSummary, AccountSummary, AppSettings, CustomTeam, ImportHistoryItem,
-    ParsedAccount, RawPacketMeta, ServantDetail,
+    AccountSnapshotSummary, AccountSummary, AppSettings, CustomTeam, GachaDrawRecord,
+    ImportHistoryItem, ParsedAccount, RawPacketMeta, ServantDetail,
 };
 use crate::parser;
 use anyhow::{anyhow, Result};
@@ -110,6 +110,23 @@ impl Database {
                 payload TEXT NOT NULL,
                 PRIMARY KEY (revision, svt_id)
             );
+            CREATE TABLE IF NOT EXISTS gacha_draws (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_key TEXT NOT NULL,
+                draw_key TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                gacha_id INTEGER NOT NULL,
+                gacha_sub_id INTEGER NOT NULL DEFAULT 0,
+                drawn_at INTEGER NOT NULL,
+                seq_in_batch INTEGER NOT NULL,
+                batch_size INTEGER NOT NULL,
+                object_id INTEGER NOT NULL,
+                is_servant INTEGER NOT NULL,
+                is_new INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(account_key, draw_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_gacha_draws_acc
+                ON gacha_draws(account_key, drawn_at DESC, seq_in_batch DESC);
             ",
         )?;
 
@@ -298,6 +315,161 @@ impl Database {
         Ok(())
     }
 
+    fn normalize_fc(raw: &str) -> String {
+        let d: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if d.is_empty() || d == "0" {
+            String::new()
+        } else {
+            d
+        }
+    }
+
+    fn normalize_uid(raw: &str) -> String {
+        let t = raw.trim();
+        if t.is_empty() || t == "0" {
+            String::new()
+        } else {
+            t.to_string()
+        }
+    }
+
+    /// Resolve a stable `account_key` inside an active SQLite transaction (R02):
+    /// - Reuses an already-matched account's existing primary key even when `friend_code` is
+    ///   populated for the first time on a previously `uid:...`-keyed account.
+    /// - Rejects cross-account identity conflicts (e.g. incoming `friend_code` belongs to account A
+    ///   while `user_id` belongs to account B).
+    fn resolve_stable_account_key_locked(
+        conn: &Connection,
+        account: &mut ParsedAccount,
+        prefer_existing_key: Option<&str>,
+    ) -> Result<String> {
+        let target_fc = Self::normalize_fc(&account.user_info.friend_code);
+        let target_uid = Self::normalize_uid(&account.user_info.user_id);
+        let pref = prefer_existing_key
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        let mut stmt = conn.prepare("SELECT account_key, friend_code, payload FROM accounts")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut matched_by_fc: Option<(String, String, String)> = None;
+        let mut matched_by_uid: Option<(String, String, String)> = None;
+        let mut preferred_row: Option<(String, String, String)> = None;
+
+        for (acc_key, row_fc_raw, payload) in rows {
+            let row_fc = Self::normalize_fc(&row_fc_raw);
+            let row_uid = serde_json::from_str::<ParsedAccount>(&payload)
+                .map(|a| Self::normalize_uid(&a.user_info.user_id))
+                .unwrap_or_default();
+
+            if pref == Some(acc_key.as_str()) {
+                preferred_row = Some((acc_key.clone(), row_fc_raw.clone(), row_uid.clone()));
+            }
+            if !target_fc.is_empty() && !row_fc.is_empty() && row_fc == target_fc {
+                matched_by_fc = Some((acc_key.clone(), row_fc_raw.clone(), row_uid.clone()));
+            }
+            if !target_uid.is_empty() && !row_uid.is_empty() && row_uid == target_uid {
+                matched_by_uid = Some((acc_key, row_fc_raw, row_uid));
+            }
+        }
+
+        if let (Some((fc_k, _, _)), Some((uid_k, _, _))) = (&matched_by_fc, &matched_by_uid) {
+            if fc_k != uid_k {
+                return Err(anyhow!(
+                    "账号身份冲突：好友码 {}（{}）与 userId {}（{}）分属不同本地账号，已中止合并",
+                    target_fc,
+                    fc_k,
+                    target_uid,
+                    uid_k
+                ));
+            }
+        }
+
+        // Preserve known identity only after a verified match. The packet itself stays untouched.
+        let mut retain_identity = |key: String, fc: String, uid: String| {
+            if target_fc.is_empty() && !Self::normalize_fc(&fc).is_empty() {
+                account.user_info.friend_code = fc;
+            }
+            if target_uid.is_empty() && !uid.is_empty() {
+                account.user_info.user_id = uid;
+            }
+            Ok(key)
+        };
+
+        if let Some((pk, raw_fc, p_uid)) = preferred_row {
+            let p_fc = Self::normalize_fc(&raw_fc);
+            if !target_fc.is_empty() && !p_fc.is_empty() && p_fc != target_fc {
+                return Err(anyhow!(
+                    "账号身份冲突：目标账号 {} 好友码为 {}，与更新包 {} 不一致",
+                    pk,
+                    p_fc,
+                    target_fc
+                ));
+            }
+            if !target_uid.is_empty() && !p_uid.is_empty() && p_uid != target_uid {
+                return Err(anyhow!(
+                    "账号身份冲突：目标账号 {} userId 为 {}，与更新包 {} 不一致",
+                    pk,
+                    p_uid,
+                    target_uid
+                ));
+            }
+            if let Some((fc_k, _, _)) = &matched_by_fc {
+                if fc_k != &pk {
+                    return Err(anyhow!(
+                        "账号身份冲突：好友码 {} 已归属于另一账号 {}",
+                        target_fc,
+                        fc_k
+                    ));
+                }
+            }
+            if let Some((uid_k, _, _)) = &matched_by_uid {
+                if uid_k != &pk {
+                    return Err(anyhow!(
+                        "账号身份冲突：userId {} 已归属于另一账号 {}",
+                        target_uid,
+                        uid_k
+                    ));
+                }
+            }
+            return retain_identity(pk, raw_fc, p_uid);
+        }
+
+        if let Some((fc_k, raw_fc, row_uid)) = matched_by_fc {
+            if !target_uid.is_empty() && !row_uid.is_empty() && row_uid != target_uid {
+                return Err(anyhow!(
+                    "账号身份冲突：好友码 {} 对应账号 {} 的 userId 为 {}，与新包 {} 冲突",
+                    target_fc,
+                    fc_k,
+                    row_uid,
+                    target_uid
+                ));
+            }
+            return retain_identity(fc_k, raw_fc, row_uid);
+        }
+
+        if let Some((uid_k, raw_fc, row_uid)) = matched_by_uid {
+            let row_fc = Self::normalize_fc(&raw_fc);
+            if !target_fc.is_empty() && !row_fc.is_empty() && row_fc != target_fc {
+                return Err(anyhow!(
+                    "账号身份冲突：userId {} 对应账号 {} 的好友码为 {}，与新包 {} 冲突",
+                    target_uid,
+                    uid_k,
+                    row_fc,
+                    target_fc
+                ));
+            }
+            return retain_identity(uid_k, raw_fc, row_uid);
+        }
+
+        Ok(pref
+            .map(str::to_owned)
+            .unwrap_or_else(|| derive_account_key(account)))
+    }
+
     /// Atomically save parsed account, optional sanitized raw packet, per-account snapshot (latest 3),
     /// active account pointer, and import history in a SINGLE SQLite transaction (R02 + Multi-Account).
     pub fn save_account_with_raw(
@@ -305,22 +477,17 @@ impl Database {
         account: &ParsedAccount,
         raw_text: Option<&str>,
     ) -> Result<ParsedAccount> {
-        let account_key = derive_account_key(account);
-        let mut saved = account.clone();
-        saved.account_key = account_key.clone();
-        let json = serde_json::to_string(&saved)?;
-
         let raw_pair: Option<(String, String)> = match raw_text {
             Some(raw) => {
                 let sanitized = parser::sanitize_raw_ac_packet(raw)?;
                 let raw_json = serde_json::to_string(&sanitized)?;
                 let meta = RawPacketMeta {
-                    updated_at: saved.imported_at.clone(),
-                    source_type: saved.source_type.clone(),
-                    source_label: saved.source_label.clone(),
-                    master_name: saved.user_info.name.clone(),
-                    master_lv: saved.user_info.lv,
-                    servant_count: saved.owned_servants.len() as u32,
+                    updated_at: account.imported_at.clone(),
+                    source_type: account.source_type.clone(),
+                    source_label: account.source_label.clone(),
+                    master_name: account.user_info.name.clone(),
+                    master_lv: account.user_info.lv,
+                    servant_count: account.owned_servants.len() as u32,
                     incremental_updates: 0,
                     size_bytes: raw_json.len(),
                 };
@@ -333,6 +500,11 @@ impl Database {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+
+        let mut saved = account.clone();
+        let account_key = Self::resolve_stable_account_key_locked(&tx, &mut saved, None)?;
+        saved.account_key = account_key.clone();
+        let json = serde_json::to_string(&saved)?;
 
         let existing_accounts_cnt: i64 =
             tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
@@ -399,24 +571,68 @@ impl Database {
                 saved.imported_at
             ],
         )?;
+        Self::bump_account_data_version_locked(&tx, &account_key)?;
         tx.commit()?;
         Ok(saved)
     }
 
+    /// Return the total number of stored local accounts (used for strict multi-account routing guards, R01).
+    pub fn account_count(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    fn bump_account_data_version_locked(conn: &Connection, account_key: &str) -> Result<u64> {
+        if account_key.is_empty() {
+            return Ok(0);
+        }
+        let key = format!("data_version:{}", account_key);
+        let prev: u64 = conn
+            .query_row(
+                "SELECT value FROM kv_store WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = prev.saturating_add(1);
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)",
+            params![key, next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    fn load_account_data_version_locked(conn: &Connection, account_key: &str) -> Result<u64> {
+        if account_key.is_empty() {
+            return Ok(0);
+        }
+        let key = format!("data_version:{}", account_key);
+        let ver: u64 = conn
+            .query_row(
+                "SELECT value FROM kv_store WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(ver)
+    }
+
     /// Look up a stored account matching `friend_code` (digits) or `user_id` across ALL accounts,
     /// returning `(account, is_currently_active)` for concurrent multi-account silent incremental sync.
+    /// Rejects contradictory `(friend_code, user_id)` pairs that point to different stored accounts (R02).
     pub fn find_account_by_identity(
         &self,
         friend_code: Option<&str>,
         user_id: Option<&str>,
     ) -> Result<Option<(ParsedAccount, bool)>> {
-        let target_fc: String = friend_code
-            .unwrap_or("")
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        let target_uid = user_id.unwrap_or("").trim();
-        if target_fc.is_empty() && (target_uid.is_empty() || target_uid == "0") {
+        let target_fc = Self::normalize_fc(friend_code.unwrap_or(""));
+        let target_uid = Self::normalize_uid(user_id.unwrap_or(""));
+        if target_fc.is_empty() && target_uid.is_empty() {
             return Ok(None);
         }
 
@@ -431,49 +647,77 @@ impl Database {
             ))
         })?;
 
+        let mut fc_hit: Option<(ParsedAccount, bool)> = None;
+        let mut uid_hit: Option<(ParsedAccount, bool)> = None;
+
         for row in rows {
-            let Ok((acc_key, row_fc, payload)) = row else {
+            let Ok((acc_key, row_fc_raw, payload)) = row else {
                 continue;
             };
-            let norm_row_fc: String = row_fc.chars().filter(|c| c.is_ascii_digit()).collect();
-            let fc_match = !target_fc.is_empty() && !norm_row_fc.is_empty() && norm_row_fc == target_fc;
-            if fc_match {
-                if let Ok(mut acc) = serde_json::from_str::<ParsedAccount>(&payload) {
-                    acc.account_key = acc_key.clone();
-                    let is_active = active_key.as_deref() == Some(acc_key.as_str());
-                    return Ok(Some((acc, is_active)));
+            let Ok(mut acc) = serde_json::from_str::<ParsedAccount>(&payload) else {
+                continue;
+            };
+            acc.account_key = acc_key.clone();
+            let row_fc = Self::normalize_fc(&row_fc_raw);
+            let row_uid = Self::normalize_uid(&acc.user_info.user_id);
+            let is_active = active_key.as_deref() == Some(acc_key.as_str());
+
+            if !target_fc.is_empty() && !row_fc.is_empty() && row_fc == target_fc {
+                if !target_uid.is_empty() && !row_uid.is_empty() && row_uid != target_uid {
+                    return Err(anyhow!(
+                        "账号身份冲突：好友码 {} 匹配账号 {} 但 userId 不一致",
+                        target_fc,
+                        acc_key
+                    ));
                 }
+                fc_hit = Some((acc.clone(), is_active));
             }
-            if !target_uid.is_empty() && target_uid != "0" {
-                if let Ok(mut acc) = serde_json::from_str::<ParsedAccount>(&payload) {
-                    let row_uid = acc.user_info.user_id.trim();
-                    if !row_uid.is_empty() && row_uid != "0" && row_uid == target_uid {
-                        acc.account_key = acc_key.clone();
-                        let is_active = active_key.as_deref() == Some(acc_key.as_str());
-                        return Ok(Some((acc, is_active)));
-                    }
+            if !target_uid.is_empty() && !row_uid.is_empty() && row_uid == target_uid {
+                if !target_fc.is_empty() && !row_fc.is_empty() && row_fc != target_fc {
+                    return Err(anyhow!(
+                        "账号身份冲突：userId {} 匹配账号 {} 但好友码不一致",
+                        target_uid,
+                        acc_key
+                    ));
                 }
+                uid_hit = Some((acc, is_active));
             }
         }
-        Ok(None)
+
+        match (fc_hit, uid_hit) {
+            (Some((a, act_a)), Some((b, _))) => {
+                if a.account_key != b.account_key {
+                    return Err(anyhow!(
+                        "账号身份冲突：好友码与 userId 分别匹配不同账号（{} vs {}）",
+                        a.account_key,
+                        b.account_key
+                    ));
+                }
+                Ok(Some((a, act_a)))
+            }
+            (Some(hit), None) | (None, Some(hit)) => Ok(Some(hit)),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Atomically merge an incremental delta onto ANY stored account (active OR background)
     /// without switching `active_account_key` when updating a background account.
+    /// Keeps the matched account's stable `account_key` even when `friend_code` is populated later (R02).
     /// Returns `(saved_account, is_active)`.
     pub fn save_incremental_account_silent_with_raw(
         &self,
         merged: &ParsedAccount,
         inc_text: &str,
     ) -> Result<(ParsedAccount, bool)> {
-        let account_key = derive_account_key(merged);
-        let mut saved = merged.clone();
-        saved.account_key = account_key.clone();
-        let json = serde_json::to_string(&saved)?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+
+        let mut saved = merged.clone();
+        let account_key =
+            Self::resolve_stable_account_key_locked(&tx, &mut saved, Some(&merged.account_key))?;
+        saved.account_key = account_key.clone();
 
         let active_key = Self::get_active_account_key_locked(&tx)?;
         let is_active = active_key
@@ -518,6 +762,12 @@ impl Database {
         } else {
             (None, None)
         };
+        if saved.schema_version < crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION {
+            if let Some(raw) = next_raw.as_deref() {
+                parser::hydrate_account_from_raw_packet(&mut saved, raw);
+            }
+        }
+        let json = serde_json::to_string(&saved)?;
 
         tx.execute(
             "INSERT OR REPLACE INTO accounts
@@ -575,6 +825,7 @@ impl Database {
             ],
         )?;
 
+        Self::bump_account_data_version_locked(&tx, &account_key)?;
         tx.commit()?;
         Ok((saved, is_active))
     }
@@ -586,14 +837,15 @@ impl Database {
         merged: &ParsedAccount,
         inc_text: &str,
     ) -> Result<ParsedAccount> {
-        let account_key = derive_account_key(merged);
-        let mut saved = merged.clone();
-        saved.account_key = account_key.clone();
-        let json = serde_json::to_string(&saved)?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+
+        let mut saved = merged.clone();
+        let account_key =
+            Self::resolve_stable_account_key_locked(&tx, &mut saved, Some(&merged.account_key))?;
+        saved.account_key = account_key.clone();
 
         if let Some(active_key) = Self::get_active_account_key_locked(&tx)? {
             if active_key != account_key {
@@ -643,6 +895,12 @@ impl Database {
             // Restored legacy snapshot or account without raw packet: NEVER fabricate or borrow another account's raw packet!
             (None, None)
         };
+        if saved.schema_version < crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION {
+            if let Some(raw) = next_raw.as_deref() {
+                parser::hydrate_account_from_raw_packet(&mut saved, raw);
+            }
+        }
+        let json = serde_json::to_string(&saved)?;
 
         tx.execute(
             "INSERT OR REPLACE INTO accounts
@@ -695,6 +953,7 @@ impl Database {
                 saved.imported_at
             ],
         )?;
+        Self::bump_account_data_version_locked(&tx, &account_key)?;
         tx.commit()?;
         Ok(saved)
     }
@@ -703,6 +962,105 @@ impl Database {
     #[allow(dead_code)]
     pub fn save_account(&self, account: &ParsedAccount) -> Result<()> {
         self.save_account_with_raw(account, None).map(|_| ())
+    }
+
+    /// Atomically hydrate missing schema fields (`class_board_squares`, `grand_by_graph`) for the given
+    /// `account_key` from ITS OWN `raw_packet` inside a single SQLite transaction (R03).
+    /// Never overwrites newer concurrent incremental fields and never touches `raw_packet`.
+    pub fn hydrate_account_from_own_raw_atomic(
+        &self,
+        account_key: &str,
+    ) -> Result<Option<ParsedAccount>> {
+        if account_key.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT payload, raw_packet FROM accounts WHERE account_key = ?1",
+                params![account_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((payload_json, raw_opt)) = row else {
+            return Ok(None);
+        };
+        let mut acc: ParsedAccount = serde_json::from_str(&payload_json)?;
+        if acc.account_key.is_empty() {
+            acc.account_key = account_key.to_string();
+        }
+        if (acc.schema_version < crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION
+            || acc.class_board_squares.is_empty()
+            || acc.grand_by_graph.is_empty())
+            && raw_opt.is_some()
+        {
+            if let Some(raw) = raw_opt.as_deref() {
+                if crate::parser::hydrate_account_from_raw_packet(&mut acc, raw) {
+                    let next_json = serde_json::to_string(&acc)?;
+                    let affected = tx.execute(
+                        "UPDATE accounts SET payload = ?1 WHERE account_key = ?2",
+                        params![next_json, account_key],
+                    )?;
+                    if affected == 0 {
+                        return Err(anyhow!("账号在回填期间已被移除: {}", account_key));
+                    }
+                    if Self::get_active_account_key_locked(&tx)?.as_deref() == Some(account_key) {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('latest_account', ?1)",
+                            params![next_json],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(Some(acc))
+    }
+
+    /// Atomically load the active account's key, monotonic data_version, bound raw_packet, and live gacha draws
+    /// under one SQLite lock so concurrent account switches can never mix account metadata and packets (R06).
+    pub fn load_active_account_gacha_state(
+        &self,
+    ) -> Result<Option<(String, u64, Option<String>, Vec<GachaDrawRecord>)>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(active_key) = Self::get_active_account_key_locked(&conn)? else {
+            return Ok(None);
+        };
+        let raw_opt: Option<Option<String>> = conn
+            .query_row(
+                "SELECT raw_packet FROM accounts WHERE account_key = ?1",
+                params![active_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw_packet) = raw_opt else {
+            return Ok(None);
+        };
+        let data_version = Self::load_account_data_version_locked(&conn, &active_key)?;
+        let mut stmt = conn.prepare(
+            "SELECT draw_key, batch_id, gacha_id, gacha_sub_id, drawn_at, seq_in_batch, batch_size, object_id, is_servant, is_new
+             FROM gacha_draws
+             WHERE account_key = ?1
+             ORDER BY drawn_at ASC, id ASC, seq_in_batch ASC",
+        )?;
+        let live_draws = stmt
+            .query_map(params![active_key], |row| {
+                Ok(GachaDrawRecord {
+                    draw_key: row.get(0)?,
+                    batch_id: row.get(1)?,
+                    gacha_id: row.get::<_, u32>(2)?,
+                    gacha_sub_id: row.get::<_, u32>(3)?,
+                    drawn_at: row.get::<_, i64>(4)?.max(0) as u64,
+                    seq_in_batch: row.get::<_, u32>(5)?,
+                    batch_size: row.get::<_, u32>(6)?,
+                    object_id: row.get::<_, u32>(7)?,
+                    is_servant: row.get::<_, i32>(8)? != 0,
+                    is_new: row.get::<_, i32>(9)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Some((active_key, data_version, raw_packet, live_draws)))
     }
 
     pub fn load_account(&self) -> Result<Option<ParsedAccount>> {
@@ -826,6 +1184,18 @@ impl Database {
         tx.execute(
             "DELETE FROM import_history WHERE account_key = ?1",
             params![account_key],
+        )?;
+        tx.execute(
+            "DELETE FROM gacha_draws WHERE account_key = ?1",
+            params![account_key],
+        )?;
+        tx.execute(
+            "DELETE FROM kv_store WHERE key IN (?1, ?2, ?3)",
+            params![
+                format!("data_version:{}", account_key),
+                format!("gacha_snapshot_cache_v2:{}", account_key),
+                format!("gacha_snapshot_cache_v3:{}", account_key),
+            ],
         )?;
 
         let next_acc = if active_key.as_deref() == Some(account_key) {
@@ -1103,11 +1473,13 @@ impl Database {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let mut acc: ParsedAccount = serde_json::from_str(&payload)?;
-        let eff_key = if snap_key.is_empty() {
-            derive_account_key(&acc)
-        } else {
-            snap_key
-        };
+        let eff_key = Self::resolve_stable_account_key_locked(&tx, &mut acc, Some(&snap_key))?;
+        if !snap_key.is_empty() && eff_key != snap_key {
+            return Err(anyhow!("快照身份与本地账号绑定不一致，已中止恢复"));
+        }
+        if let Some(raw) = raw_packet.as_deref() {
+            parser::hydrate_account_from_raw_packet(&mut acc, raw);
+        }
         acc.account_key = eff_key.clone();
         let normalized_payload = serde_json::to_string(&acc)?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1157,6 +1529,7 @@ impl Database {
                 now
             ],
         )?;
+        Self::bump_account_data_version_locked(&tx, &eff_key)?;
         tx.commit()?;
         Ok(acc)
     }
@@ -1413,6 +1786,61 @@ impl Database {
         Ok(cnt > 0)
     }
 
+    /// Fast SQLite probe checking whether stored servant details for `revision` contain populated
+    /// upgrade material data (`skill_materials` / `ascension_materials`).
+    /// Used to detect legacy pre-v0.9.0 caches whose SQLite rows predate material fields.
+    pub fn has_servant_material_data(&self, revision: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        if !revision.is_empty() {
+            // Fast path: check canonical Artoria (100100) by PK first (<0.1ms)
+            let sample_100100: Option<String> = conn
+                .query_row(
+                    "SELECT payload FROM servant_details_versioned WHERE revision = ?1 AND svt_id = 100100",
+                    params![revision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(payload) = sample_100100 {
+                if let Ok(detail) = serde_json::from_str::<ServantDetail>(&payload) {
+                    if !detail.skill_materials.is_empty() || !detail.ascension_materials.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            }
+            // Fallback scan within this revision (handles subsets without 100100)
+            let found_compact: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM servant_details_versioned WHERE revision = ?1 AND (instr(payload, '\"skillMaterials\":[{') > 0 OR instr(payload, '\"ascensionMaterials\":[{') > 0) LIMIT 1",
+                    params![revision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found_compact.is_some() {
+                return Ok(true);
+            }
+            // If this revision exists in versioned table, do NOT leak stale legacy `servant_details`
+            let has_rev_rows: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM servant_details_versioned WHERE revision = ?1 LIMIT 1",
+                    params![revision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_rev_rows.is_some() {
+                return Ok(false);
+            }
+        }
+        // Fallback for legacy unversioned `servant_details` table
+        let found_legacy: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM servant_details WHERE instr(payload, '\"skillMaterials\":[{') > 0 OR instr(payload, '\"ascensionMaterials\":[{') > 0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found_legacy.is_some())
+    }
+
     pub fn list_all_servant_details(&self) -> Result<Vec<ServantDetail>> {
         let active_rev = self.get_servant_details_revision()?;
         let conn = self.conn.lock().unwrap();
@@ -1446,6 +1874,78 @@ impl Database {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
         }
+    }
+
+    pub fn insert_gacha_draws(
+        &self,
+        account_key: &str,
+        draws: &[GachaDrawRecord],
+    ) -> Result<usize> {
+        if account_key.is_empty() || draws.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO gacha_draws
+                 (account_key, draw_key, batch_id, gacha_id, gacha_sub_id, drawn_at, seq_in_batch, batch_size, object_id, is_servant, is_new)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for d in draws {
+                let n = stmt.execute(params![
+                    account_key,
+                    d.draw_key,
+                    d.batch_id,
+                    d.gacha_id,
+                    d.gacha_sub_id,
+                    d.drawn_at as i64,
+                    d.seq_in_batch,
+                    d.batch_size,
+                    d.object_id,
+                    if d.is_servant { 1 } else { 0 },
+                    if d.is_new { 1 } else { 0 },
+                ])?;
+                inserted += n;
+            }
+        }
+        if inserted > 0 {
+            Self::bump_account_data_version_locked(&tx, account_key)?;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    #[allow(dead_code)]
+    pub fn load_gacha_draws(&self, account_key: &str) -> Result<Vec<GachaDrawRecord>> {
+        if account_key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT draw_key, batch_id, gacha_id, gacha_sub_id, drawn_at, seq_in_batch, batch_size, object_id, is_servant, is_new
+             FROM gacha_draws
+             WHERE account_key = ?1
+             ORDER BY drawn_at ASC, id ASC, seq_in_batch ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![account_key], |row| {
+                Ok(GachaDrawRecord {
+                    draw_key: row.get(0)?,
+                    batch_id: row.get(1)?,
+                    gacha_id: row.get::<_, u32>(2)?,
+                    gacha_sub_id: row.get::<_, u32>(3)?,
+                    drawn_at: row.get::<_, i64>(4)?.max(0) as u64,
+                    seq_in_batch: row.get::<_, u32>(5)?,
+                    batch_size: row.get::<_, u32>(6)?,
+                    object_id: row.get::<_, u32>(7)?,
+                    is_servant: row.get::<_, i32>(8)? != 0,
+                    is_new: row.get::<_, i32>(9)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 
@@ -1838,6 +2338,387 @@ mod tests {
             switched_b.bond_records.get(&200100).unwrap().friendship,
             9500
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_review_r03_r06_atomic_hydration_and_monotonic_data_version() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_bond_review_r03_r06_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        let raw_v1 = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 10001, "name": "御主A", "lv": 150, "friendCode": "100100100100", "qp": 1}],
+              "userSvt": [{"id": "1", "svtId": 100100, "lv": 90}],
+              "userSvtCollection": [{"svtId": 100100, "friendship": 1000, "friendshipRank": 3}],
+              "userItem": [{"itemId": 6501, "num": 10}],
+              "userGacha": [{"gachaId": 500, "num": 11, "createdAt": 1700000000, "updatedAt": 1700000000}],
+              "userClassBoardSquare": [{"classBoardBaseId": 1, "classBoardSquareIds": [1, 2]}]
+            }
+          }
+        }"#;
+        let mut acc = parse_ac_response(raw_v1, "proxy", "v1").unwrap();
+        // Simulate legacy stored payload that predated class_board_squares
+        acc.class_board_squares.clear();
+        acc.user_info.qp = 888; // Newer QP already persisted
+        db.save_account_with_raw(&acc, Some(raw_v1)).unwrap();
+
+        let (k1, ver1, _, _) = db.load_active_account_gacha_state().unwrap().unwrap();
+        assert_eq!(k1, "fc:100100100100");
+        assert_eq!(ver1, 1);
+
+        // R03: Atomic hydration populates missing class_board_squares WITHOUT overwriting QP=888 or raw_packet
+        let hydrated = db
+            .hydrate_account_from_own_raw_atomic("fc:100100100100")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated.user_info.qp, 888);
+        assert_eq!(hydrated.class_board_squares.get(&1), Some(&vec![1, 2]));
+        assert!(db.load_raw_packet().unwrap().is_some());
+
+        // R06: Reimporting same-length raw packet (num 11 -> 33) monotonically bumps data_version
+        let raw_v2 = raw_v1.replace("\"num\": 11", "\"num\": 33");
+        assert_eq!(raw_v1.len(), raw_v2.len());
+        let acc2 = parse_ac_response(&raw_v2, "proxy", "v2").unwrap();
+        db.save_account_with_raw(&acc2, Some(&raw_v2)).unwrap();
+
+        let (_, ver2, rp2, _) = db.load_active_account_gacha_state().unwrap().unwrap();
+        assert!(ver2 > ver1, "data_version must monotonically increase on reimport");
+        let snap2 = crate::parser::extract_gacha_snapshot_from_raw(rp2.as_deref().unwrap());
+        assert_eq!(snap2.pool_counts[0].num, 33);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v084_r02_stable_account_key_when_friend_code_populated_later() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_bond_v084_r02_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        // 1. Initial full packet has userId=7001, NO friendCode, QP=0 -> saved as uid:7001
+        let raw_init = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 7001, "name": "无好友码御主", "lv": 140, "friendCode": "", "qp": 0}],
+              "userSvt": [{"id": "1", "svtId": 100100, "lv": 90}],
+              "userSvtCollection": [{"svtId": 100100, "friendship": 1000, "friendshipRank": 3}],
+              "userItem": [{"itemId": 6501, "num": 5}]
+            }
+          }
+        }"#;
+        let acc_init = parse_ac_response(raw_init, "proxy", "init").unwrap();
+        let saved_init = db.save_account_with_raw(&acc_init, Some(raw_init)).unwrap();
+        assert_eq!(saved_init.account_key, "uid:7001");
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        let uid_only_snapshot = db.list_account_snapshots().unwrap()[0].id;
+
+        // 2. Incremental packet with same userId=7001 populates friendCode=777777777 and QP=777
+        let inc_fc = r#"{
+          "cache": {
+            "updated": {
+              "userGame": [{"userId": 7001, "friendCode": "777,777,777", "qp": 777}]
+            }
+          }
+        }"#;
+        let (matched, is_active) = db
+            .find_account_by_identity(Some("777777777"), Some("7001"))
+            .unwrap()
+            .expect("must match existing uid:7001 by userId");
+        assert_eq!(matched.account_key, "uid:7001");
+        assert!(is_active);
+        let merged = crate::parser::merge_ac_incremental(&matched, inc_fc, "proxy")
+            .unwrap()
+            .expect("must merge delta");
+        let (saved_inc, is_active_after) = db
+            .save_incremental_account_silent_with_raw(&merged, inc_fc)
+            .unwrap();
+        assert!(is_active_after, "active account must remain active");
+        assert_eq!(saved_inc.account_key, "uid:7001", "account_key must stay stable");
+        assert_eq!(db.list_accounts().unwrap().len(), 1, "must NOT split into two accounts");
+
+        let active = db.load_account().unwrap().unwrap();
+        assert_eq!(active.account_key, "uid:7001");
+        assert_eq!(active.user_info.qp, 777);
+        assert_eq!(active.user_info.friend_code, "777,777,777");
+        assert!(db.load_raw_packet().unwrap().is_some(), "raw_packet must stay attached");
+
+        // 3. Subsequent full import with userId=7001 + friendCode=777777777 also reuses uid:7001
+        let raw_full2 = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 7001, "name": "无好友码御主", "lv": 141, "friendCode": "777,777,777", "qp": 999}],
+              "userSvt": [{"id": "1", "svtId": 100100, "lv": 90}],
+              "userSvtCollection": [{"svtId": 100100, "friendship": 2000, "friendshipRank": 4}],
+              "userItem": [{"itemId": 6501, "num": 6}]
+            }
+          }
+        }"#;
+        let acc_full2 = parse_ac_response(raw_full2, "proxy", "full2").unwrap();
+        let saved_full2 = db.save_account_with_raw(&acc_full2, Some(raw_full2)).unwrap();
+        assert_eq!(saved_full2.account_key, "uid:7001");
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+
+        // A pre-friend-code snapshot and alternating incomplete imports must not split the account.
+        let restored = db.restore_account_snapshot(uid_only_snapshot).unwrap();
+        assert_eq!(restored.user_info.friend_code, "777,777,777");
+        let uid_only = db.save_account_with_raw(&acc_init, Some(raw_init)).unwrap();
+        assert_eq!(uid_only.user_info.friend_code, "777,777,777");
+        assert_eq!(uid_only.user_info.qp, 0);
+        assert!(db.find_account_by_identity(Some("777777777"), None).unwrap().is_some());
+        let fc_only_raw = raw_full2.replace(r#""userId": 7001, "#, "");
+        let fc_only = parse_ac_response(&fc_only_raw, "manual", "fc_only").unwrap();
+        let saved = db.save_account_with_raw(&fc_only, Some(&fc_only_raw)).unwrap();
+        assert_eq!(saved.account_key, "uid:7001");
+        assert_eq!(saved.user_info.user_id, "7001");
+        assert_eq!(saved.user_info.qp, 999);
+        assert!(db.find_account_by_identity(None, Some("7001")).unwrap().is_some());
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        let raw: serde_json::Value =
+            serde_json::from_str(&db.load_raw_packet().unwrap().unwrap()).unwrap();
+        assert!(raw["cache"]["replaced"]["userGame"][0].get("userId").is_none());
+
+        let mut partial = saved.clone();
+        partial.user_info.user_id = "0".into();
+        let partial = db.save_incremental_account_with_raw(&partial, inc_fc).unwrap();
+        assert_eq!(partial.user_info.user_id, "7001");
+        let mut partial = partial;
+        partial.user_info.friend_code = "0".into();
+        let (partial, _) = db.save_incremental_account_silent_with_raw(&partial, inc_fc).unwrap();
+        assert_eq!(partial.user_info.friend_code, "777,777,777");
+
+        // 4. Identity conflict check: second distinct account (uid=8002, fc=888888888) exists;
+        //    a corrupted packet mixing uid=7001 with fc=888888888 must be rejected!
+        let raw_other = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 8002, "name": "御主B", "lv": 130, "friendCode": "888,888,888", "qp": 10}],
+              "userSvt": [{"id": "2", "svtId": 200100, "lv": 80}],
+              "userSvtCollection": [{"svtId": 200100, "friendship": 500, "friendshipRank": 1}],
+              "userItem": [{"itemId": 6501, "num": 1}]
+            }
+          }
+        }"#;
+        let acc_other = parse_ac_response(raw_other, "proxy", "other").unwrap();
+        db.save_account_with_raw(&acc_other, Some(raw_other)).unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 2);
+
+        assert!(db
+            .find_account_by_identity(Some("888888888"), Some("7001"))
+            .is_err());
+
+        let mut conflicted = acc_full2.clone();
+        conflicted.user_info.friend_code = "888,888,888".to_string();
+        assert!(db.save_account_with_raw(&conflicted, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v085_r07_legacy_account_hydrates_command_code_engravings_from_raw() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_bond_v085_r07_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        let raw_with_cc = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 9001, "name": "旧版账号", "lv": 150, "friendCode": "900,900,900", "qp": 500}],
+              "userSvt": [{"id": "1", "svtId": 800100, "lv": 90}],
+              "userSvtCollection": [{"svtId": 800100, "friendship": 1000, "friendshipRank": 3}],
+              "userItem": [{"itemId": 6501, "num": 5}],
+              "userCommandCode": [{"id": 5001, "commandCodeId": 8400010}],
+              "userSvtCommandCode": [{"svtId": 800100, "userCommandCodeIds": [5001, 0, 0, 0, 0]}]
+            }
+          }
+        }"#;
+        let mut legacy = parse_ac_response(raw_with_cc, "manual", "v084").unwrap();
+        // Simulate v0.8.4 stored payload: schema_version=0, command_codes count kept,
+        // but user_cc_id_map, svt_cc_slots, and command_code_engravings did not exist yet!
+        legacy.schema_version = 0;
+        legacy.user_cc_id_map.clear();
+        legacy.svt_cc_slots.clear();
+        legacy.command_code_engravings.clear();
+        let saved = db.save_account_with_raw(&legacy, Some(raw_with_cc)).unwrap();
+        let legacy_snapshot = db.list_account_snapshots().unwrap()[0].id;
+
+        let hydrated = db
+            .hydrate_account_from_own_raw_atomic(&saved.account_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated.schema_version,
+            crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION
+        );
+        assert_eq!(hydrated.user_cc_id_map.get("5001"), Some(&8400010));
+        let eng = hydrated
+            .command_code_engravings
+            .get(&8400010)
+            .expect("engravings must be backfilled from raw_packet");
+        assert_eq!(eng.len(), 1);
+        assert_eq!(eng[0].svt_id, 800100);
+        assert_eq!(eng[0].card_index, 0);
+
+        let restored = db.restore_account_snapshot(legacy_snapshot).unwrap();
+        assert_eq!(restored.schema_version, crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION);
+        assert_eq!(restored.command_code_engravings[&8400010][0].svt_id, 800100);
+        assert_eq!(db.load_account().unwrap().unwrap().svt_cc_slots, restored.svt_cc_slots);
+
+        // Recreate an unmigrated account. Another account will be active when the delta arrives.
+        db.save_account_with_raw(&legacy, Some(raw_with_cc)).unwrap();
+        let raw_no_cc = r#"{
+          "cache": {
+            "replaced": {
+              "userGame": [{"userId": 9002, "name": "无刻印账号", "lv": 120, "friendCode": "900,900,902", "qp": 100}],
+              "userSvt": [{"id": "2", "svtId": 100100, "lv": 80}],
+              "userSvtCollection": [{"svtId": 100100, "friendship": 500, "friendshipRank": 2}],
+              "userItem": [{"itemId": 6501, "num": 1}]
+            }
+          }
+        }"#;
+        let mut legacy_empty = parse_ac_response(raw_no_cc, "manual", "v084_empty").unwrap();
+        legacy_empty.schema_version = 0;
+        let saved_empty = db
+            .save_account_with_raw(&legacy_empty, Some(raw_no_cc))
+            .unwrap();
+
+        // Background update before the first activation leaves non-empty but incomplete maps.
+        let patch = r#"{"cache":{"updated":{
+            "userCommandCode":[{"id":5002,"commandCodeId":8400500}],
+            "userSvtCommandCode":[{"svtId":100100,"userCommandCodeIds":[0,5002,0,0,0]}]
+        }}}"#;
+        let (background, active) = db.find_account_by_identity(None, Some("9001")).unwrap().unwrap();
+        assert!(!active);
+        let delta = crate::parser::merge_ac_incremental(&background, patch, "proxy").unwrap().unwrap();
+        assert_eq!(delta.svt_cc_slots.len(), 1);
+        let (updated, active) = db.save_incremental_account_silent_with_raw(&delta, patch).unwrap();
+        assert!(!active);
+        assert_eq!(db.load_account().unwrap().unwrap().account_key, saved_empty.account_key);
+        assert_eq!(updated.schema_version, crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION);
+        assert_eq!(updated.command_code_engravings.len(), 2);
+        assert_eq!(updated.command_code_engravings[&8400010][0].svt_id, 800100);
+        assert_eq!(updated.command_code_engravings[&8400500][0].svt_id, 100100);
+        assert_eq!(updated.command_codes[&8400010], 1);
+
+        // Truly 0-engraving legacy account also gets schema_version bumped so it is distinguished from unmigrated
+        let hydrated_empty = db
+            .hydrate_account_from_own_raw_atomic(&saved_empty.account_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated_empty.schema_version,
+            crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION
+        );
+        assert!(hydrated_empty.command_code_engravings.is_empty());
+
+        // The previous migrator could label a partial payload as v2. Rebuild it once
+        // using the merged packet without rewriting that packet or the snapshot.
+        db.switch_account(&updated.account_key).unwrap();
+        let merged_raw = db.load_raw_packet().unwrap().unwrap();
+        let mut partial_v2 = delta;
+        partial_v2.schema_version = 2;
+        db.save_account_with_raw(&partial_v2, Some(&merged_raw)).unwrap();
+        let raw_before = db.load_raw_packet().unwrap();
+        let repaired = db
+            .hydrate_account_from_own_raw_atomic(&updated.account_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.schema_version, crate::models::CURRENT_ACCOUNT_SCHEMA_VERSION);
+        assert_eq!(repaired.svt_cc_slots, updated.svt_cc_slots);
+        assert_eq!(repaired.user_cc_id_map, updated.user_cc_id_map);
+        assert_eq!(repaired.command_code_engravings.len(), 2);
+        assert_eq!(db.load_raw_packet().unwrap(), raw_before);
+        let mut current = repaired;
+        assert!(!crate::parser::hydrate_account_from_raw_packet(&mut current, &merged_raw));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_has_servant_material_data_probe() {
+        use crate::models::{MaterialCostItem, MaterialStageCost};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_db_mat_probe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let db = Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        let mk_detail = |id: u32, with_materials: bool| ServantDetail {
+            id,
+            atk_base: 1000,
+            atk_max: 11221,
+            hp_base: 1000,
+            hp_max: 15150,
+            atk_lv90: 11221,
+            hp_lv90: 15150,
+            atk_lv100: 12283,
+            hp_lv100: 16597,
+            atk_lv120: 14407,
+            hp_lv120: 19490,
+            atk_growth: vec![],
+            hp_growth: vec![],
+            star_absorb: 102,
+            star_gen: 10,
+            instant_death_chance: 21,
+            attribute: "earth".into(),
+            gender: "female".into(),
+            cards: vec![],
+            hits: std::collections::HashMap::new(),
+            np_rate: std::collections::HashMap::new(),
+            illustrator: "".into(),
+            cv: "".into(),
+            chara_graphs: vec![],
+            forms: vec![],
+            skills: vec![],
+            noble_phantasms: vec![],
+            class_passives: vec![],
+            append_passives: vec![],
+            skill_materials: if with_materials {
+                vec![MaterialStageCost {
+                    qp: 200000,
+                    items: vec![MaterialCostItem { id: 6001, amount: 5 }],
+                }]
+            } else {
+                vec![]
+            },
+            append_skill_materials: vec![],
+            ascension_materials: vec![],
+        };
+
+        // Empty DB -> false
+        assert!(!db.has_servant_material_data("rev-empty").unwrap());
+
+        // Legacy pre-v0.9.0 revision lacking material arrays -> false
+        db.stage_servant_details("rev-legacy", &[mk_detail(100100, false)])
+            .unwrap();
+        assert!(!db.has_servant_material_data("rev-legacy").unwrap());
+
+        // Modern revision with 100100 populated -> true (fast PK path)
+        db.stage_servant_details("rev-modern", &[mk_detail(100100, true)])
+            .unwrap();
+        assert!(db.has_servant_material_data("rev-modern").unwrap());
+
+        // Modern revision without 100100 (other servant populated) -> true (fallback scan)
+        db.stage_servant_details("rev-subset", &[mk_detail(106500, true)])
+            .unwrap();
+        assert!(db.has_servant_material_data("rev-subset").unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

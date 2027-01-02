@@ -84,7 +84,7 @@ export const AccountSwitcher: React.FC<AccountSwitcherProps> = ({
       <button
         type="button"
         onClick={onOpenImport}
-        className="text-[11px] truncate text-left hover:underline cursor-pointer"
+        className="text-[12px] truncate text-left hover:underline cursor-pointer"
         style={{ color: "var(--text-secondary)" }}
       >
         未导入抓包（点击导入）
@@ -144,7 +144,7 @@ export const AccountSwitcher: React.FC<AccountSwitcherProps> = ({
           setConfirmDeleteKey(null);
         }}
         title="点击切换、备注或管理多账号数据"
-        className="text-[11px] max-w-[340px] flex items-center gap-1 -mx-1 px-1 py-0.5 rounded-md transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+        className="text-[12px] max-w-[340px] flex items-center gap-1 -mx-1 px-1 py-0.5 rounded-md transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
         style={{ color: "var(--text-secondary)" }}
       >
         <span className="truncate">
@@ -179,7 +179,7 @@ export const AccountSwitcher: React.FC<AccountSwitcherProps> = ({
           className="absolute left-0 top-full mt-1.5 w-80 rounded-xl border shadow-2xl z-50 overflow-hidden"
           style={{
             background: "var(--bg-card)",
-            borderColor: "var(--border-card)",
+            borderColor: "var(--border-strong)",
           }}
         >
           <div

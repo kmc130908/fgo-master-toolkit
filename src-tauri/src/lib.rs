@@ -158,7 +158,236 @@ fn load_persisted_restore_warnings(db: &Database) -> Vec<String> {
 
 #[tauri::command]
 fn get_account(state: State<AppState>) -> Result<Option<ParsedAccount>, String> {
-    state.db.load_account().map_err(|e| e.to_string())
+    let acc_opt = state.db.load_account().map_err(|e| e.to_string())?;
+    if let Some(acc) = acc_opt {
+        if acc.schema_version < models::CURRENT_ACCOUNT_SCHEMA_VERSION
+            && !acc.account_key.is_empty()
+        {
+            if let Some(hydrated) = state
+                .db
+                .hydrate_account_from_own_raw_atomic(&acc.account_key)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(Some(hydrated));
+            }
+        }
+        return Ok(Some(acc));
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+async fn get_class_boards(
+    region: Option<String>,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<models::ClassBoardBundle, String> {
+    let norm = if region
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("jp"))
+        .unwrap_or(false)
+    {
+        "jp"
+    } else {
+        "cn"
+    };
+    let kv_key = format!("class_boards_cache_v2_{}", norm);
+    let cached: Option<models::ClassBoardBundle> = state
+        .db
+        .load_kv(&kv_key)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<models::ClassBoardBundle>(&s).ok())
+        .filter(|b| !b.boards.is_empty());
+
+    if !force_refresh.unwrap_or(false) {
+        if let Some(bundle) = cached {
+            return Ok(bundle);
+        }
+    }
+
+    match master::fetch_class_boards(norm).await {
+        Ok(bundle) => {
+            if let Ok(json) = serde_json::to_string(&bundle) {
+                let _ = state.db.save_kv(&kv_key, &json);
+            }
+            Ok(bundle)
+        }
+            Err(err) => {
+                if let Some(bundle) = cached {
+                    Ok(bundle)
+                } else {
+                    Err(format!("获取星图数据失败: {}", err))
+                }
+            }
+        }
+}
+
+#[tauri::command]
+async fn get_gacha_banners(
+    region: Option<String>,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<models::GachaBannerBundle, String> {
+    let norm = if region
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("jp"))
+        .unwrap_or(false)
+    {
+        "jp"
+    } else {
+        "cn"
+    };
+    let kv_key = format!("gacha_banners_cache_v3_{}", norm);
+    let cached: Option<models::GachaBannerBundle> = state
+        .db
+        .load_kv(&kv_key)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<models::GachaBannerBundle>(&s).ok())
+        .filter(|b| !b.banners.is_empty());
+
+    let cache_needs_jp_retranslate = norm == "jp"
+        && cached
+            .as_ref()
+            .map(|b| {
+                b.banners
+                    .iter()
+                    .any(|x| !x.name.is_empty() && x.raw_name.is_empty())
+            })
+            .unwrap_or(false);
+
+    if !force_refresh.unwrap_or(false) && !cache_needs_jp_retranslate {
+        if let Some(bundle) = cached {
+            return Ok(bundle);
+        }
+    }
+
+    match master::fetch_gacha_banners(norm).await {
+        Ok(bundle) => {
+            if let Ok(json) = serde_json::to_string(&bundle) {
+                let _ = state.db.save_kv(&kv_key, &json);
+            }
+            Ok(bundle)
+        }
+        Err(err) => {
+            if let Some(bundle) = cached {
+                Ok(bundle)
+            } else {
+                Err(format!("获取卡池表失败: {}", err))
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn get_gacha_analysis(state: State<AppState>) -> Result<models::GachaAnalysisPayload, String> {
+    let Some((account_key, data_version, raw_packet_opt, live_draws)) = state
+        .db
+        .load_active_account_gacha_state()
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(models::GachaAnalysisPayload {
+            account_key: String::new(),
+            data_version: 0,
+            snapshot: models::GachaSnapshotData::default(),
+            live_draws: Vec::new(),
+        });
+    };
+
+    // Monotonic data_version cache key (R06): guarantees zero stale hits even on same-second / same-length reimports
+    let cache_key = format!("gacha_snapshot_cache_v3:{}", account_key);
+    let stamp = format!("v{}:{}", data_version, raw_packet_opt.as_ref().map(|s| s.len()).unwrap_or(0));
+
+    let cached_snapshot: Option<models::GachaSnapshotData> = if data_version > 0 {
+        state
+            .db
+            .load_kv(&cache_key)
+            .ok()
+            .flatten()
+            .and_then(|raw_kv| serde_json::from_str::<serde_json::Value>(&raw_kv).ok())
+            .and_then(|val| {
+                if val.get("stamp").and_then(|s| s.as_str()) == Some(stamp.as_str()) {
+                    serde_json::from_value::<models::GachaSnapshotData>(
+                        val.get("snapshot")?.clone(),
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let snapshot = if let Some(s) = cached_snapshot {
+        s
+    } else {
+        let computed = match raw_packet_opt.as_deref() {
+            Some(raw) => parser::extract_gacha_snapshot_from_raw(raw),
+            None => models::GachaSnapshotData::default(),
+        };
+        if data_version > 0 {
+            if let Ok(wrapped) = serde_json::to_string(&serde_json::json!({
+                "stamp": stamp,
+                "snapshot": &computed,
+            })) {
+                let _ = state.db.save_kv(&cache_key, &wrapped);
+            }
+        }
+        computed
+    };
+
+    Ok(models::GachaAnalysisPayload {
+        account_key,
+        data_version,
+        snapshot,
+        live_draws,
+    })
+}
+
+#[tauri::command]
+fn export_gacha_draws_json(state: State<AppState>) -> Result<String, String> {
+    let payload = get_gacha_analysis(state)?;
+    serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化抽卡数据失败: {}", e))
+}
+
+#[tauri::command]
+fn import_gacha_draws_json(
+    json_text: String,
+    expected_account_key: Option<String>,
+    state: State<AppState>,
+) -> Result<usize, String> {
+    let acc = state
+        .db
+        .load_account()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "请先同步或选择一个账号".to_string())?;
+    if let Some(exp) = expected_account_key.as_deref() {
+        let exp_trim = exp.trim();
+        if !exp_trim.is_empty() && exp_trim != acc.account_key {
+            return Err("当前活动账号已切换，请确认目标账号后重新导入".to_string());
+        }
+    }
+    let draws: Vec<models::GachaDrawRecord> =
+        if let Ok(payload) = serde_json::from_str::<models::GachaAnalysisPayload>(&json_text) {
+            let src_key = payload.account_key.trim();
+            if !src_key.is_empty() && src_key != acc.account_key {
+                return Err(format!(
+                    "该抽卡备份属于另一账号（{}），与当前账号（{}）不匹配，已拒绝导入以防串号",
+                    src_key, acc.account_key
+                ));
+            }
+            payload.live_draws
+        } else if let Ok(list) = serde_json::from_str::<Vec<models::GachaDrawRecord>>(&json_text) {
+            list
+        } else {
+            return Err("无法识别的抽卡备份 JSON 格式".to_string());
+        };
+    state
+        .db
+        .insert_gacha_draws(&acc.account_key, &draws)
+        .map_err(|e| format!("导入抽卡记录失败: {}", e))
 }
 
 #[tauri::command]
@@ -172,10 +401,19 @@ fn switch_account(
     state: State<AppState>,
     app: AppHandle,
 ) -> Result<ParsedAccount, String> {
-    let acc = state
+    let mut acc = state
         .db
         .switch_account(&account_key)
         .map_err(|e| format!("切换账号失败: {}", e))?;
+    if acc.schema_version < models::CURRENT_ACCOUNT_SCHEMA_VERSION {
+        if let Some(hydrated) = state
+            .db
+            .hydrate_account_from_own_raw_atomic(&acc.account_key)
+            .map_err(|e| format!("账号回填失败: {}", e))?
+        {
+            acc = hydrated;
+        }
+    }
     let _ = app.emit("account-updated", &acc);
     Ok(acc)
 }
@@ -363,6 +601,7 @@ async fn get_master_data(
             .has_servant_details_for_revision(&details_rev)
             .unwrap_or(false);
     let mut existing_local: Option<MasterData> = None;
+    let mut needs_material_refresh = false;
     if !force_refresh && has_details {
         if let Some(cached) = state.master_cache.lock().unwrap().clone() {
             if cached.revision == details_rev {
@@ -379,7 +618,13 @@ async fn get_master_data(
             }
         }
         if let Some(ref local) = existing_local {
-            if !master::should_upgrade_from_embedded_seed(local) {
+            let has_materials = state
+                .db
+                .has_servant_material_data(&details_rev)
+                .unwrap_or(true);
+            if !has_materials {
+                needs_material_refresh = true;
+            } else if !master::should_upgrade_from_embedded_seed(local) {
                 *state.master_cache.lock().unwrap() = Some(local.clone());
                 return Ok(local.clone());
             }
@@ -390,10 +635,14 @@ async fn get_master_data(
     // gzip decompression + 477-row SQLite transaction never block a Tokio async worker thread.
     if !force_refresh {
         let app_c = app.clone();
+        let require_seed_materials = needs_material_refresh;
         let seeded = tauri::async_runtime::spawn_blocking(move || -> Result<MasterData, String> {
             let st = app_c.state::<AppState>();
             let (seed_data, seed_details) =
                 master::load_embedded_master_seed().map_err(|e| format!("{:#}", e))?;
+            if require_seed_materials && !master::details_have_material_data(&seed_details) {
+                return Err("embedded master seed lacks material data".to_string());
+            }
             master::commit_master_update(&st.db, &st.app_data_dir, &seed_data, &seed_details)
                 .map_err(|e| format!("{:#}", e))?;
             drop(seed_details);
@@ -408,15 +657,26 @@ async fn get_master_data(
         if let Some(seed_data) = seeded {
             return Ok(seed_data);
         }
-        if let Some(local) = existing_local {
-            *state.master_cache.lock().unwrap() = Some(local.clone());
-            return Ok(local);
+        if !needs_material_refresh {
+            if let Some(local) = existing_local {
+                *state.master_cache.lock().unwrap() = Some(local.clone());
+                return Ok(local);
+            }
         }
     }
 
-    let (data, details) = master::fetch_and_build_cn_master(&state.app_data_dir)
-        .await
-        .map_err(|e| format!("{:#}", e))?;
+    let (data, details) = match master::fetch_and_build_cn_master(&state.app_data_dir).await {
+        Ok(res) => res,
+        Err(e) => {
+            if !force_refresh {
+                if let Some(local) = existing_local {
+                    *state.master_cache.lock().unwrap() = Some(local.clone());
+                    return Ok(local);
+                }
+            }
+            return Err(format!("{:#}", e));
+        }
+    };
     // Stage versioned details -> write summary JSON -> switch active revision ONLY when both succeed (R06)
     master::commit_master_update(&state.db, &state.app_data_dir, &data, &details)
         .map_err(|e| format!("更新国服图鉴缓存失败（已保留原版本）: {:#}", e))?;
@@ -475,9 +735,15 @@ fn cancel_offline_download(state: State<AppState>) -> OfflineDownloadProgress {
 }
 
 #[tauri::command]
-fn clear_image_cache(state: State<AppState>) -> Result<ImageCacheStats, String> {
-    state.img_cache.clear_cache().map_err(|e| e.to_string())?;
-    Ok(state.img_cache.stats())
+async fn clear_image_cache(state: State<'_, AppState>) -> Result<ImageCacheStats, String> {
+    let img_cache = Arc::clone(&state.img_cache);
+    tokio::task::spawn_blocking(move || {
+        img_cache.clear_cache()?;
+        Ok::<ImageCacheStats, anyhow::Error>(img_cache.stats())
+    })
+    .await
+    .map_err(|e| format!("清空缓存任务异常: {}", e))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -553,14 +819,15 @@ fn open_image_cache_dir(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn start_offline_download(
+async fn start_offline_download(
     scope: String,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<OfflineDownloadProgress, String> {
-    if state.img_cache.is_busy_mutating() {
-        return Err("正在导入或迁移本地图片缓存，请稍候再开始在线下载".to_string());
-    }
+    // Atomically acquire exclusive preparation lock BEFORE any async network awaits (R12)
+    let op_guard = state
+        .img_cache
+        .try_begin_op(img_cache::CacheOpKind::PreparingDownload)?;
     let master = state
         .master_cache
         .lock()
@@ -609,12 +876,69 @@ fn start_offline_download(
                 urls.push(cc.face.clone());
             }
         }
+        // Ensure Class Board definitions are cached for offline star chart access (R16),
+        // then include all Class Board square/item icons in the download manifest.
+        let mut class_board_warnings: Vec<String> = Vec::new();
+        for (region_code, cb_key) in [
+            ("cn", "class_boards_cache_v2_cn"),
+            ("jp", "class_boards_cache_v2_jp"),
+        ] {
+            let mut bundle_opt = state
+                .db
+                .load_kv(cb_key)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<models::ClassBoardBundle>(&raw).ok())
+                .filter(|b| !b.boards.is_empty());
+
+            // For full offline download ("all") or "faces", always ensure CN Class Board definition exists
+            if bundle_opt.is_none() && (region_code == "cn" || scope == "all") {
+                match master::fetch_class_boards(region_code).await {
+                    Ok(fetched) => {
+                        if let Ok(json) = serde_json::to_string(&fetched) {
+                            let _ = state.db.save_kv(cb_key, &json);
+                        }
+                        bundle_opt = Some(fetched);
+                    }
+                    Err(err) => {
+                        if region_code == "cn" {
+                            class_board_warnings.push(format!("{}星图定义预拉取失败: {}", region_code.to_uppercase(), err));
+                        }
+                    }
+                }
+            }
+            if let Some(bundle) = bundle_opt {
+                for b in &bundle.boards {
+                    for sq in &b.squares {
+                        if !sq.icon.is_empty() {
+                            urls.push(sq.icon.clone());
+                        }
+                        for it in &sq.items {
+                            if !it.icon.is_empty() {
+                                urls.push(it.icon.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !class_board_warnings.is_empty() {
+            eprintln!(
+                "[offline-download] 部分星图定义预拉取未完成: {}",
+                class_board_warnings.join("；")
+            );
+        }
     }
 
     if want_ce_graphs {
         for eq in &master.equips {
             if !eq.chara_graph.is_empty() {
                 urls.push(eq.chara_graph.clone());
+            }
+        }
+        for cc in &master.command_codes {
+            if !cc.chara_graph.is_empty() {
+                urls.push(cc.chara_graph.clone());
             }
         }
     }
@@ -661,7 +985,9 @@ fn start_offline_download(
         }
     }
 
-    Ok(state.img_cache.start_batch_download(scope, urls, app))
+    Ok(state
+        .img_cache
+        .start_batch_download_with_guard(op_guard, scope, urls, app))
 }
 
 #[tauri::command]
@@ -714,7 +1040,7 @@ fn patch_settings(
             if !state.watcher.is_watching_dir(&pb) {
                 state
                     .watcher
-                    .start(pb, state.db.clone(), app)
+                    .start(pb, state.db.clone(), app.clone())
                     .map_err(|e| e.to_string())?;
             }
         } else {
@@ -722,7 +1048,8 @@ fn patch_settings(
         }
     }
 
-    state
+    let next_theme = patch.theme.clone();
+    let updated = state
         .db
         .update_settings_atomic(|s| {
             if let Some(d) = patch.watch_dir {
@@ -754,7 +1081,11 @@ fn patch_settings(
                 adb::invalidate_adb_path_cache();
             }
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(th) = next_theme {
+        tray::apply_native_app_theme(&app, &th);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -777,7 +1108,7 @@ fn update_settings(
             if !state.watcher.is_watching_dir(&pb) {
                 state
                     .watcher
-                    .start(pb, state.db.clone(), app)
+                    .start(pb, state.db.clone(), app.clone())
                     .map_err(|e| e.to_string())?;
             }
         } else {
@@ -788,6 +1119,9 @@ fn update_settings(
         .db
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
+    if prev.theme != settings.theme {
+        tray::apply_native_app_theme(&app, &settings.theme);
+    }
     Ok(settings)
 }
 
@@ -1698,6 +2032,8 @@ pub fn run() {
             #[cfg(not(desktop))]
             let _ = has_orphan_proxies;
 
+            let startup_theme = app.state::<AppState>().db.load_settings().map(|s| s.theme).unwrap_or_else(|_| "dark".to_string());
+            tray::apply_native_app_theme(app.handle(), &startup_theme);
             tray::setup_tray(app)?;
 
             // Safety fallback: ensure window always becomes visible within 1.5s even if frontend fails to notify (R01)
@@ -1767,6 +2103,11 @@ pub fn run() {
             list_account_snapshots,
             restore_account_snapshot,
             get_master_data,
+            get_class_boards,
+            get_gacha_banners,
+            get_gacha_analysis,
+            export_gacha_draws_json,
+            import_gacha_draws_json,
             import_offline_image_pack,
             get_servant_detail,
             get_image_cache_stats,

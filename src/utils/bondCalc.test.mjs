@@ -17,6 +17,7 @@ import {
   filterServantsForProgressMode,
   formatCeDetailText,
   getClassFullLabel,
+  getCoexistingTraitCeIdsForServant,
   getGrandQuestClasses,
   hydrateCustomTeamSlots,
   isNearHarvest,
@@ -25,12 +26,15 @@ import {
   normalizeTeamOwnCesToInventory,
   projectServantForProgressMode,
   reconcileOwnSlotsAfterSupportChange,
+  sqRewardForNextRank,
   stepBaseBondTier,
   swapTeamServantsOnly,
+  teamSlotsFingerprint,
   toggleServantInTeamSlots,
 } from "./bondCalc.ts";
 import { matchesCeSearch, matchesServantSearch } from "./fgoAliases.ts";
 import { calcNpDamage } from "./damageCalc.ts";
+import { computeClassScoreBuffs, computeUnlockPath } from "./classScore.ts";
 
 function mkSvt(
   id,
@@ -90,6 +94,20 @@ function mkSlot(pos, patch = {}) {
     ...patch,
   };
 }
+
+test("optimizer undo follows all slot fields and distinguishes legacy MLB from false", () => {
+  const slot = mkSlot(0, { svtId: 1, ceId: 100, isGrand: true, secondCeId: 101 });
+  const before = teamSlotsFingerprint([slot]);
+  assert.equal(teamSlotsFingerprint([Object.fromEntries(Object.entries(slot).reverse())]), before);
+  assert.equal(teamSlotsFingerprint([{ ...slot, ceMlb: null, secondCeMlb: undefined }]), before);
+  for (const patch of [
+    { personalBonus: 0.3 }, { auraBonus: 0.1 }, { grandBondCeMode: "np50" },
+    { ceMlb: false }, { ceMlb: true }, { secondCeMlb: false }, { secondCeMlb: true },
+    { simulateDreamfire: true }, { costOverride: 0 },
+  ]) {
+    assert.notEqual(teamSlotsFingerprint([{ ...slot, ...patch }]), before, JSON.stringify(patch));
+  }
+});
 
 const svtMap = new Map([
   [1, mkSvt(1, 16)],
@@ -2581,4 +2599,480 @@ test("stepBaseBondTier steps cleanly across canonical FGO quest base bond tiers"
   assert.equal(stepBaseBondTier(115, -1).bond, 0);
   assert.equal(stepBaseBondTier(5436, 1).bond, 5536);
   assert.equal(stepBaseBondTier(5536, -1).bond, 5436);
+});
+
+test("Review R09: Class Score 0-1 BFS handles multi-branch starts, blank waypoints, torch locks, and unreachable nodes", () => {
+  const mkSq = (id, opts = {}) => ({
+    id,
+    posX: id * 10,
+    posY: 0,
+    icon: "",
+    skillType: opts.isBlank ? "none" : "passive",
+    isStart: Boolean(opts.isStart),
+    isLock: Boolean(opts.isLock),
+    isBlank: Boolean(opts.isBlank),
+    name: `N${id}`,
+    detail: "",
+    items: opts.isLock ? [{ itemId: 51, name: "新星火炬", icon: "", amount: 1 }] : [],
+  });
+
+  // Two disconnected branches: Branch A (start=1 -> 2), Branch B (start=32 -> 99(blank) -> 71(lock) -> 62), plus isolated 999
+  const board = {
+    id: 1,
+    isGrand: false,
+    name: "剑士",
+    icon: "",
+    classes: ["saber"],
+    squares: [
+      mkSq(1, { isStart: true }),
+      mkSq(2),
+      mkSq(32, { isStart: true }),
+      mkSq(99, { isBlank: true }),
+      mkSq(71, { isLock: true }),
+      mkSq(62),
+      mkSq(999),
+    ],
+    lines: [
+      { id: 1, prevSquareId: 1, nextSquareId: 2 },
+      { id: 2, prevSquareId: 32, nextSquareId: 99 },
+      { id: 3, prevSquareId: 99, nextSquareId: 71 },
+      { id: 4, prevSquareId: 71, nextSquareId: 62 },
+    ],
+  };
+
+  // Even when Branch A node 1 is unlocked, targeting 62 on Branch B MUST start from Branch B's isStart=32,
+  // include lock 71, and exclude blank waypoint 99!
+  const path = computeUnlockPath(board, new Set([1]), 62);
+  assert.deepEqual(path, [32, 71, 62]);
+
+  // Isolated unreachable node must return empty array (never fake single-step [999])
+  assert.deepEqual(computeUnlockPath(board, new Set([1]), 999), []);
+});
+
+test("Review R10: Class Score buff aggregation separates card-color crits, card power up, and dynamic Grand caps", () => {
+  const mkSq = (id, name, detail) => ({
+    id,
+    posX: 0,
+    posY: 0,
+    icon: "",
+    skillType: "passive",
+    isStart: false,
+    isLock: false,
+    isBlank: false,
+    name,
+    detail,
+    items: [],
+  });
+  const board = {
+    id: 1,
+    isGrand: false,
+    name: "剑士",
+    icon: "",
+    classes: ["saber"],
+    squares: [
+      mkSq(1, "力暴击威力提升", "力暴击威力提升20%"),
+      mkSq(2, "技暴击威力提升", "技暴击威力提升40%"),
+      mkSq(3, "迅暴击威力提升", "迅暴击威力提升60%"),
+      mkSq(4, "暴击威力提升", "暴击威力提升10%"),
+      mkSq(5, "力指令卡威力提升", "力指令卡威力提升20%"),
+      mkSq(6, "技指令卡威力提升", "技指令卡威力提升20%"),
+      mkSq(7, "迅指令卡威力提升", "迅指令卡威力提升20%"),
+      mkSq(8, "迅指令卡性能提升", "迅指令卡的性能提升{x0}%<效果根据剑阶的职阶星图分值星座的开放数相应提升·最大50%>"),
+    ],
+    lines: [],
+  };
+  const summary = computeClassScoreBuffs(board, new Set([1, 2, 3, 4, 5, 6, 7, 8]));
+  assert.equal(summary.busterCritUpPct, 20);
+  assert.equal(summary.artsCritUpPct, 40);
+  assert.equal(summary.quickCritUpPct, 60);
+  assert.equal(summary.allCritUpPct, 10);
+  assert.equal(summary.busterUpPct, 20);
+  assert.equal(summary.artsUpPct, 20);
+  assert.equal(summary.quickUpPct, 20);
+
+  const grandCapRow = summary.items.find((x) => x.isDynamicCap);
+  assert.ok(grandCapRow, "Dynamic Grand node must be marked isDynamicCap");
+  assert.equal(grandCapRow.displayValue, "上限 +50%");
+});
+
+test("Review R14: 20% trait CE live counts exclude mutually exclusive ascension forms (Miyu 306000)", () => {
+  const miyu = {
+    id: 306000,
+    collectionNo: 425,
+    name: "美游",
+    className: "lancer",
+    rarity: 4,
+    cost: 12,
+    face: "",
+    bondGrowth: [],
+    traits: ["异星之神", "检查报告", "献给幸福的新娘"],
+    stageTraits: [
+      { label: "初始/一破/二破", traits: ["检查报告"] },
+      { label: "三破", traits: ["异星之神", "献给幸福的新娘"] },
+    ],
+    hasCostume: false,
+    buffTags: [],
+    bondAuraBonus: 0,
+    bondEquipId: null,
+    bondEquipName: "",
+    bondEquipDetail: "",
+    bondEquipFace: "",
+  };
+  const mkTraitCe = (id, name, trait) => ({
+    id,
+    name,
+    rarity: 5,
+    cost: 12,
+    face: "",
+    charaGraph: "",
+    detail: "",
+    bondBonus: 20,
+    bondFlat: 0,
+    bondTarget: "party",
+    triggerTraitGroups: [[trait]],
+    isEventLimited: false,
+    eventScope: "permanent",
+  });
+  const ceAlien = mkTraitCe(1, "异星之神", "异星之神");
+  const ceReport = mkTraitCe(2, "检查报告", "检查报告");
+  const ceBride = mkTraitCe(3, "献给幸福的新娘", "献给幸福的新娘");
+
+  // Locked「异星之神」+ optional 1/2「检查报告」「献给幸福的新娘」-> only Stage 3 passes;
+  //「检查报告」(Stage 0-2 only) MUST NOT be counted!
+  const compatible = getCoexistingTraitCeIdsForServant(
+    miyu,
+    [ceAlien, ceReport, ceBride],
+    [ceAlien],
+    [ceReport, ceBride],
+    1,
+    [],
+    "AND",
+    []
+  );
+  assert.deepEqual(compatible.sort((a, b) => a - b), [1, 3]);
+});
+
+test("v0.8.6 Review R08–R10: Optimizer un-MLB copy cap, per-rule equipperTraits, and self-bonus overflow wearer selection", () => {
+  const mkSvt = (id, name, traits = [], needCurrentCap = 50000) => ({
+    master: {
+      id,
+      collectionNo: id,
+      name,
+      className: "saber",
+      rarity: 4,
+      cost: 12,
+      face: "",
+      bondGrowth: [],
+      traits,
+      hasCostume: false,
+      buffTags: [],
+      bondAuraBonus: 0,
+      bondEquipId: null,
+      bondEquipName: "",
+      bondEquipDetail: "",
+      bondEquipFace: "",
+    },
+    owned: true,
+    bondLv: 5,
+    bondCap: 10,
+    friendship: 100000,
+    needCurrentCap,
+    needNextLevel: needCurrentCap,
+    bondCategory: "active",
+    lv: 80,
+    npLv: 1,
+    isGrand: false,
+  });
+
+  // R08: 4 un-MLB copies of event 80559 main/raid party +20% CE (no shrinking loop bound!)
+  const svtMap4 = new Map([
+    [100200, mkSvt(100200, "从者1")],
+    [100300, mkSvt(100300, "从者2")],
+    [100500, mkSvt(100500, "从者3")],
+    [100800, mkSvt(100800, "从者4")],
+  ]);
+  const ceFlood = {
+    id: 9408559,
+    collectionNo: 8559,
+    name: "越过大洪水",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: true,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "event",
+    baseBonusValue: 0.3,
+    bonusValue: 0.5,
+    baseSupportBonus: 0,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "pt_all",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+    eventId: 80559,
+    bondRules: [
+      {
+        target: "pt_all",
+        baseValue: 0.3,
+        mlbValue: 0.5,
+        supportBaseValue: 0,
+        supportMlbValue: 0,
+        baseFlatBonus: 0,
+        mlbFlatBonus: 0,
+        isEventLimited: true,
+        eventId: 80559,
+        questScope: "event_main_or_raid",
+      },
+    ],
+  };
+  const slots4 = [
+    mkSlot(0, { svtId: 100200 }),
+    mkSlot(1, { svtId: 100300 }),
+    mkSlot(2, { svtId: 100500 }),
+    mkSlot(3, { svtId: 100800 }),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  // Test 1..6 un-MLB copies and mixed MLB+un-MLB inventory
+  for (const looseCount of [1, 2, 3, 4]) {
+    const resR08 = optimizeTeamBondCes({
+      slots: slots4,
+      baseBond: 800,
+      activityBonus: 0,
+      servantMap: svtMap4,
+      equips: [ceFlood],
+      ceHoldingMap: new Map([[ceFlood.id, { id: ceFlood.id, warehouseMlb: 0, storageMlb: 0, warehouseLoose: looseCount, storageLoose: 0, warehouseTotal: looseCount, storageTotal: 0, presentBox: 0 }]]),
+      selectedEvent: { eventId: 80559, eventName: "80559活动", warId: 80559, ceIds: [ceFlood.id], bonuses: [] },
+      questContext: { questId: null, questCategory: "", eventQuestScope: "event_main_or_raid" },
+      costMax: 114,
+      allowReposition: false,
+      keepNonBondCes: true,
+      useOwnedOnly: true,
+      avoidOverflow: true,
+    });
+    const equippedCount = resR08.optimizedOwnSlots.filter((s) => s.ceId === ceFlood.id).length;
+    assert.equal(equippedCount, looseCount, `expected ${looseCount} un-MLB copies equipped, got ${equippedCount}`);
+    if (looseCount === 4) {
+      assert.equal(resR08.ownOnlyEvaluation.totalBondPoints, 8096);
+      assert.equal(resR08.ownOnlyEvaluation.costUsed, 96);
+    }
+  }
+  // Mixed 1 MLB + 3 un-MLB -> must equip 1 MLB + 3 un-MLB = 4 copies total
+  const resR08Mixed = optimizeTeamBondCes({
+    slots: slots4,
+    baseBond: 800,
+    activityBonus: 0,
+    servantMap: svtMap4,
+    equips: [ceFlood],
+    ceHoldingMap: new Map([[ceFlood.id, { id: ceFlood.id, warehouseMlb: 1, storageMlb: 0, warehouseLoose: 3, storageLoose: 0, warehouseTotal: 4, storageTotal: 0, presentBox: 0 }]]),
+    selectedEvent: { eventId: 80559, eventName: "80559活动", warId: 80559, ceIds: [ceFlood.id], bonuses: [] },
+    questContext: { questId: null, questCategory: "", eventQuestScope: "event_main_or_raid" },
+    costMax: 114,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: true,
+    avoidOverflow: true,
+  });
+  assert.equal(resR08Mixed.optimizedOwnSlots.filter((s) => s.ceId === ceFlood.id).length, 4);
+  assert.equal(resR08Mixed.optimizedOwnSlots.filter((s) => s.ceId === ceFlood.id && s.ceMlb).length, 1);
+
+  // R09: Multi-rule event 80318 CE「无法操纵之物」(Mash-only party +40% AND unconditional self +100%):
+  //      Without Mash in party, self +100% rule MUST still equip for 2880 bond!
+  const svtMap2 = new Map([
+    [100200, mkSvt(100200, "从者1", [], 50000)],
+    [100300, mkSvt(100300, "从者2", [], 50000)],
+  ]);
+  const ceUncontrollable = {
+    id: 9408318,
+    collectionNo: 8318,
+    name: "无法操纵之物",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: true,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "event",
+    baseBonusValue: 1.0,
+    bonusValue: 2.0,
+    baseSupportBonus: 0,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "self",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+    eventId: 80318,
+    bondRules: [
+      {
+        target: "pt_all",
+        baseValue: 0.2,
+        mlbValue: 0.4,
+        supportBaseValue: 0,
+        supportMlbValue: 0,
+        baseFlatBonus: 0,
+        mlbFlatBonus: 0,
+        isEventLimited: true,
+        eventId: 80318,
+        equipperTraits: ["mash"],
+      },
+      {
+        target: "self",
+        baseValue: 1.0,
+        mlbValue: 2.0,
+        supportBaseValue: 0,
+        supportMlbValue: 0,
+        baseFlatBonus: 0,
+        mlbFlatBonus: 0,
+        isEventLimited: true,
+        eventId: 80318,
+      },
+    ],
+  };
+  const slots2 = [
+    mkSlot(0, { svtId: 100200 }),
+    mkSlot(1, { svtId: 100300 }),
+    mkSlot(2),
+    mkSlot(3),
+    mkSlot(4),
+    mkSlot(5),
+  ];
+  const resR09 = optimizeTeamBondCes({
+    slots: slots2,
+    baseBond: 800,
+    activityBonus: 0,
+    servantMap: svtMap2,
+    equips: [ceUncontrollable],
+    ceHoldingMap: new Map([[ceUncontrollable.id, { id: ceUncontrollable.id, warehouseMlb: 0, storageMlb: 0, warehouseLoose: 1, storageLoose: 0, warehouseTotal: 1, storageTotal: 0, presentBox: 0 }]]),
+    selectedEvent: { eventId: 80318, eventName: "80318活动", warId: 80318, ceIds: [ceUncontrollable.id], bonuses: [] },
+    questContext: { questId: null, questCategory: "", eventQuestScope: "event_free" },
+    costMax: 114,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: true,
+    avoidOverflow: true,
+  });
+  assert.equal(resR09.optimizedOwnSlots.filter((s) => s.ceId === ceUncontrollable.id).length, 1);
+  assert.equal(resR09.ownOnlyEvaluation.totalBondPoints, 2880);
+  assert.equal(resR09.ownOnlyEvaluation.costUsed, 36);
+
+  // R10: Event 80432 self +100% CE「匠之心魂」with Slot 0 at 1000 remaining cap & Slot 1 at 50000:
+  //      Must assign to Slot 1 for 2880 effective bond WITHOUT requiring allowReposition!
+  const svtMapR10 = new Map([
+    [100200, mkSvt(100200, "快满绊首位", [], 1000)],
+    [100300, mkSvt(100300, "余裕次位", [], 50000)],
+  ]);
+  const ceArtisan = {
+    id: 9408432,
+    collectionNo: 8432,
+    name: "匠之心魂",
+    rarity: 5,
+    cost: 12,
+    face: "",
+    detail: "",
+    isEventLimited: true,
+    isServantBondCe: false,
+    isBondCe: true,
+    bonusType: "event",
+    baseBonusValue: 1.0,
+    bonusValue: 2.0,
+    baseSupportBonus: 0,
+    supportBonus: 0,
+    flatBonus: 0,
+    bondTarget: "self",
+    triggerTraitGroups: [],
+    effectTags: [],
+    initialNp: 0,
+    eventId: 80432,
+    bondRules: [
+      {
+        target: "self",
+        baseValue: 1.0,
+        mlbValue: 2.0,
+        supportBaseValue: 0,
+        supportMlbValue: 0,
+        baseFlatBonus: 0,
+        mlbFlatBonus: 0,
+        isEventLimited: true,
+        eventId: 80432,
+      },
+    ],
+  };
+  const resR10 = optimizeTeamBondCes({
+    slots: slots2,
+    baseBond: 800,
+    activityBonus: 0,
+    servantMap: svtMapR10,
+    equips: [ceArtisan],
+    ceHoldingMap: new Map([[ceArtisan.id, { id: ceArtisan.id, warehouseMlb: 0, storageMlb: 0, warehouseLoose: 1, storageLoose: 0, warehouseTotal: 1, storageTotal: 0, presentBox: 0 }]]),
+    selectedEvent: { eventId: 80432, eventName: "80432活动", warId: 80432, ceIds: [ceArtisan.id], bonuses: [] },
+    questContext: { questId: null, questCategory: "", eventQuestScope: "event_free" },
+    costMax: 114,
+    allowReposition: false,
+    keepNonBondCes: true,
+    useOwnedOnly: true,
+    avoidOverflow: true,
+  });
+  assert.equal(resR10.optimizedOwnSlots[0].ceId, null, "Near-cap Slot 0 must NOT receive self-bonus CE");
+  assert.equal(resR10.optimizedOwnSlots[1].ceId, ceArtisan.id, "Ample-headroom Slot 1 must receive self-bonus CE");
+  assert.equal(resR10.ownOnlyEvaluation.costUsed, 36);
+  const effR10 = resR10.ownOnlyEvaluation.slots.reduce((acc, sr) => {
+    const svt = sr.svtId ? svtMapR10.get(sr.svtId) : null;
+    return acc + (svt ? Math.min(sr.bondPoints, svt.needCurrentCap) : 0);
+  }, 0);
+  assert.equal(effR10, 2880);
+});
+
+test("Audit #13: sqRewardForNextRank accuracy for rarities 0..5 across Bond 5->6..15->16 (including 0★ Angra Mainyu)", () => {
+  const expectedBond6To9 = {
+    5: 3,
+    4: 2,
+    3: 1,
+    2: 0,
+    1: 0,
+    0: 2, // 0★ Angra Mainyu grants 2 SQ per rank for Bond 6..9 (8 SQ total)
+  };
+
+  for (const rarity of [0, 1, 2, 3, 4, 5]) {
+    // Ranks 0->1..4->5 grant 0 SQ
+    for (let currentRank = 0; currentRank <= 4; currentRank++) {
+      assert.equal(
+        sqRewardForNextRank(rarity, currentRank),
+        0,
+        `rarity ${rarity} rank ${currentRank}->${currentRank + 1}`
+      );
+    }
+    // Ranks 5->6..8->9 (reaching Bond 6..9)
+    for (let currentRank = 5; currentRank <= 8; currentRank++) {
+      assert.equal(
+        sqRewardForNextRank(rarity, currentRank),
+        expectedBond6To9[rarity],
+        `rarity ${rarity} rank ${currentRank}->${currentRank + 1}`
+      );
+    }
+    // Rank 9->10 (Bond 10 CE, 0 SQ)
+    assert.equal(
+      sqRewardForNextRank(rarity, 9),
+      0,
+      `rarity ${rarity} rank 9->10`
+    );
+    // Ranks 10->11..14->15 (Bond 11..15, 30 SQ each)
+    for (let currentRank = 10; currentRank <= 14; currentRank++) {
+      assert.equal(
+        sqRewardForNextRank(rarity, currentRank),
+        30,
+        `rarity ${rarity} rank ${currentRank}->${currentRank + 1}`
+      );
+    }
+    // Rank 15->16 (above max bond, 0 SQ)
+    assert.equal(
+      sqRewardForNextRank(rarity, 15),
+      0,
+      `rarity ${rarity} rank 15->16`
+    );
+  }
 });

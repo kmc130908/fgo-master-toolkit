@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import pkg from "../package.json";
@@ -26,6 +26,8 @@ import {
   ArrowDown,
   Eye,
   EyeOff,
+  Ticket,
+  Undo2,
 } from "lucide-react";
 import {
   AccountSummary,
@@ -50,6 +52,7 @@ import {
   NP_CARD_LABELS,
   NP_TARGET_LABELS,
   OFFICIAL_CLASS_ORDER,
+  cleanTeamSlotsForGrandClasses,
   computeMaxSingleStageCeCount,
   countOwnedUniqueServants,
   enrichServants,
@@ -57,6 +60,7 @@ import {
   evaluateServantStageConstraints,
   evaluateServantTraitMatch,
   evaluateTeamBond,
+  getCoexistingTraitCeIdsForServant,
   filterEquipsForProgressMode,
   filterServantsForProgressMode,
   getClassFilterKey,
@@ -78,6 +82,7 @@ import {
 import { TeamDrawer } from "./components/TeamDrawer";
 import { CeCodexPage } from "./components/CeCodexPage";
 import { InventoryStatsPage } from "./components/InventoryStatsPage";
+import { GachaAnalysisPage } from "./components/GachaAnalysisPage";
 import { ResourceCenterModal } from "./components/ResourceCenterModal";
 import {
   OwnFilterMode,
@@ -91,10 +96,11 @@ import {
 } from "./components/ServantDetailPanel";
 import { FloatingBackToTop } from "./components/FloatingBackToTop";
 import { GlobalContextMenuProvider } from "./components/GlobalContextMenu";
+import { GlobalTooltip } from "./components/GlobalTooltip";
 import { AppDragProvider } from "./utils/dragContext";
 import { useUiScale } from "./utils/uiScale";
 
-type ActivePage = "servants" | "equips" | "stats";
+type ActivePage = "servants" | "equips" | "stats" | "gacha";
 
 const TEAM_DRAFT_STORAGE_KEY = "fgo-team-draft-v1";
 const TEAM_DRAFT_LEGACY_MIGRATED_KEY = "fgo-team-draft-legacy-migrated";
@@ -199,6 +205,7 @@ interface ServantModeSnapshot {
   lockedCeIds: number[];
   optionalCeIds: number[];
   optionalCeMin: number;
+  noTraitCeOnly: boolean;
   ceCountOwnedOnly: boolean;
   selectedClasses: string[];
   selectedRarities: number[];
@@ -243,6 +250,7 @@ function createDefaultServantModeSnapshot(
     lockedCeIds: [],
     optionalCeIds: [],
     optionalCeMin: 1,
+    noTraitCeOnly: false,
     ceCountOwnedOnly: false,
     selectedClasses: [],
     selectedRarities: [],
@@ -489,6 +497,7 @@ export default function App() {
   const [favoriteCeIds, setFavoriteCeIds] = useState<number[]>([]);
   const activeAccountKeyRef = useRef<string | null>(null);
   const accountHydratedRef = useRef(false);
+  const refreshAccountsSeqRef = useRef(0);
 
   const [importOpen, setImportOpen] = useState(false);
   const [resourceModalOpen, setResourceModalOpen] = useState(false);
@@ -503,6 +512,30 @@ export default function App() {
   );
   const [incrementalToast, setIncrementalToast] = useState<string | null>(null);
   const incrementalToastTimerRef = useRef<number | null>(null);
+  const [grandCleanUndo, setGrandCleanUndo] = useState<{
+    accountKey: string;
+    expectedSlotsRef: CustomTeamSlot[];
+    expectedQuestKey: string;
+    message: string;
+    prevSlots: CustomTeamSlot[];
+    prevQuest: {
+      bond: number;
+      label: string;
+      questId: number | null;
+      questCategory: string;
+    };
+    prevSelectedClasses: string[];
+    prevAutoGrandClasses: string[] | null;
+  } | null>(null);
+  const grandCleanUndoTimerRef = useRef<number | null>(null);
+
+  const clearGrandCleanUndo = useCallback(() => {
+    if (grandCleanUndoTimerRef.current) {
+      window.clearTimeout(grandCleanUndoTimerRef.current);
+      grandCleanUndoTimerRef.current = null;
+    }
+    setGrandCleanUndo(null);
+  }, []);
   const [proxyErrorBanner, setProxyErrorBanner] = useState<string | null>(null);
   const [jpFetching, setJpFetching] = useState(false);
   const [jpFetchError, setJpFetchError] = useState<string | null>(null);
@@ -525,6 +558,8 @@ export default function App() {
   const scrollTopByPageRef = useRef<Record<string, number>>({});
   const servantsListRef = useRef<HTMLDivElement | null>(null);
   const statsScrollRef = useRef<HTMLDivElement | null>(null);
+  const gachaScrollRef = useRef<HTMLDivElement | null>(null);
+  const [gachaLiveTick, setGachaLiveTick] = useState(0);
 
   // Team draft state (auto-restored from localStorage, scoped per active account)
   const initialDraftRef = useRef<PersistedTeamDraft | null>(null);
@@ -566,10 +601,11 @@ export default function App() {
     }
   }, [teamSlots, teamActivityBonus, selectedEventId]);
 
-  // 20% Trait Bond CE Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K)
+  // 20% Trait Bond CE Filter: Locked (Must Match ALL) + Optional Pool (Must Match >= K) + Exclusive "No 20% Trait"
   const [lockedCeIds, setLockedCeIds] = useState<number[]>([]);
   const [optionalCeIds, setOptionalCeIds] = useState<number[]>([]);
   const [optionalCeMin, setOptionalCeMin] = useState(1);
+  const [noTraitCeOnly, setNoTraitCeOnly] = useState(false);
   const [ceCountOwnedOnly, setCeCountOwnedOnly] = useState(false);
 
   // Custom Traits & Search
@@ -723,6 +759,7 @@ export default function App() {
       lockedCeIds,
       optionalCeIds,
       optionalCeMin,
+      noTraitCeOnly,
       ceCountOwnedOnly,
       selectedClasses,
       selectedRarities,
@@ -763,6 +800,7 @@ export default function App() {
     setLockedCeIds(target.lockedCeIds);
     setOptionalCeIds(target.optionalCeIds);
     setOptionalCeMin(target.optionalCeMin);
+    setNoTraitCeOnly(target.noTraitCeOnly);
     setCeCountOwnedOnly(target.ceCountOwnedOnly);
     setSelectedClasses(target.selectedClasses);
     setSelectedRarities(target.selectedRarities);
@@ -838,6 +876,18 @@ export default function App() {
     } catch {}
   }, [theme]);
 
+  // Expose data-lightweight on <html> so CSS micro-motion utilities auto-disable when enabled
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root.hasAttribute("data-lightweight")) {
+      let enabled = false;
+      try {
+        enabled = localStorage.getItem("fgo-lightweight-motion") === "true";
+      } catch {}
+      root.setAttribute("data-lightweight", enabled ? "true" : "false");
+    }
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(SERVER_MODE_STORAGE_KEY, serverMode);
@@ -906,23 +956,26 @@ export default function App() {
     };
   }, []);
 
-  // Restore scroll position when returning to a page
+  // Restore scroll position for Servants & Equips; always start at top for Stats & Gacha
   const switchPage = (nextPage: ActivePage) => {
     if (nextPage === activePage) return;
-    // Save current page scroll before switching
+    // Save current page scroll before switching (only for long catalog pages: servants / equips)
     if (activePage === "servants" && servantsListRef.current) {
       scrollTopByPageRef.current.servants = servantsListRef.current.scrollTop;
-    } else if (activePage === "stats" && statsScrollRef.current) {
-      scrollTopByPageRef.current.stats = statsScrollRef.current.scrollTop;
     }
     setActivePage(nextPage);
+    // Auto-collapse TeamDrawer when entering non-team pages (Stats / Gacha)
+    if (nextPage === "stats" || nextPage === "gacha") {
+      setTeamDrawerOpen(false);
+    }
     requestAnimationFrame(() => {
       if (nextPage === "servants" && servantsListRef.current) {
         servantsListRef.current.scrollTop =
           scrollTopByPageRef.current.servants ?? 0;
       } else if (nextPage === "stats" && statsScrollRef.current) {
-        statsScrollRef.current.scrollTop =
-          scrollTopByPageRef.current.stats ?? 0;
+        statsScrollRef.current.scrollTop = 0;
+      } else if (nextPage === "gacha" && gachaScrollRef.current) {
+        gachaScrollRef.current.scrollTop = 0;
       }
     });
   };
@@ -953,6 +1006,10 @@ export default function App() {
   ) => {
     const nextKey = nextAcc?.accountKey || null;
     const keyChanged = nextKey !== activeAccountKeyRef.current;
+    if (keyChanged || forceReloadScoped) {
+      // Never allow a previous account's Grand cleanup undo to survive an account switch (R12)
+      clearGrandCleanUndo();
+    }
     setAccount(nextAcc);
     if (keyChanged || forceReloadScoped || !accountHydratedRef.current) {
       activeAccountKeyRef.current = nextKey;
@@ -965,12 +1022,36 @@ export default function App() {
     }
   };
 
+  // Invalidate Grand cleanup undo automatically if account, teamSlots, or quest changes afterwards (R12)
+  useEffect(() => {
+    if (!grandCleanUndo) return;
+    const curAccKey = account?.accountKey ?? "";
+    const curQuestKey = `${teamQuestId ?? "none"}:${teamQuestCategory}:${teamQuestLabel}`;
+    if (
+      grandCleanUndo.accountKey !== curAccKey ||
+      grandCleanUndo.expectedSlotsRef !== teamSlots ||
+      grandCleanUndo.expectedQuestKey !== curQuestKey
+    ) {
+      clearGrandCleanUndo();
+    }
+  }, [
+    grandCleanUndo,
+    account?.accountKey,
+    teamSlots,
+    teamQuestId,
+    teamQuestCategory,
+    teamQuestLabel,
+    clearGrandCleanUndo,
+  ]);
+
   const refreshAccountsAndTeams = async () => {
+    const seq = ++refreshAccountsSeqRef.current;
     try {
       const [accList, teams] = await Promise.all([
         invoke<AccountSummary[]>("list_accounts"),
         invoke<CustomTeam[]>("list_custom_teams"),
       ]);
+      if (seq !== refreshAccountsSeqRef.current) return;
       setAccounts(accList);
       setCustomTeams(teams);
     } catch (e) {
@@ -1017,6 +1098,7 @@ export default function App() {
   };
 
   const loadInitial = async () => {
+    const initSeq = ++refreshAccountsSeqRef.current;
     try {
       const [acc, accList, teams, favs, settings] = await Promise.all([
         invoke<ParsedAccount | null>("get_account"),
@@ -1026,8 +1108,10 @@ export default function App() {
         invoke<AppSettings>("get_settings"),
       ]);
       applyActiveAccountState(acc, true);
-      setAccounts(accList);
-      setCustomTeams(teams);
+      if (initSeq === refreshAccountsSeqRef.current) {
+        setAccounts(accList);
+        setCustomTeams(teams);
+      }
       setFavoriteCeIds(favs);
       if (settings.theme === "light" || settings.theme === "dark") {
         setTheme(settings.theme);
@@ -1252,6 +1336,22 @@ export default function App() {
         );
       }
     });
+    // Live Track-2 gacha draw capture notification
+    const unlistenGachaDraws = listen<{
+      accountKey: string;
+      masterName: string;
+      gachaId: number;
+      addedCount: number;
+      isActive: boolean;
+    }>("gacha-draws-recorded", (ev) => {
+      setGachaLiveTick((t) => t + 1);
+      if (ev.payload?.addedCount > 0) {
+        showSyncToast(
+          `抽卡分析已自动记录 ${ev.payload.addedCount} 抽（${ev.payload.masterName}）`,
+          3500
+        );
+      }
+    });
     // Upstream proxy network error: surface immediately in a dismissible warning toast
     const unlistenProxyErr = listen<string>("proxy-error", (ev) => {
       if (ev.payload) {
@@ -1277,6 +1377,7 @@ export default function App() {
       unlistenProxyCap.then((fn) => fn());
       unlistenProxyInc.then((fn) => fn());
       unlistenProxyBgInc.then((fn) => fn());
+      unlistenGachaDraws.then((fn) => fn());
       unlistenProxyErr.then((fn) => fn());
     };
   }, []);
@@ -1311,16 +1412,6 @@ export default function App() {
     [master, effectiveServerMode]
   );
 
-  const cnServants = useMemo(
-    () => filterServantsForProgressMode(master?.servants ?? [], "cn"),
-    [master]
-  );
-
-  const cnEquips = useMemo(
-    () => filterEquipsForProgressMode(master?.equips ?? [], "cn"),
-    [master]
-  );
-
   const enrichedServants = useMemo(
     () => enrichServants(effectiveServants, account),
     [effectiveServants, account]
@@ -1332,14 +1423,16 @@ export default function App() {
     return m;
   }, [enrichedServants]);
 
-  const cnServantMap = useMemo(() => {
-    if (effectiveServerMode === "cn") return servantMap;
+  // Full JP-inclusive servant map (includes JP-only future servants) for Future Vision & detail fallback (R13)
+  const jpServantMap = useMemo(() => {
+    if (effectiveServerMode === "jp") return servantMap;
+    const jpList = filterServantsForProgressMode(master?.servants ?? [], "jp");
     const m = new Map<number, EnrichedServant>();
-    for (const s of enrichServants(cnServants, account)) {
+    for (const s of enrichServants(jpList, account)) {
       m.set(s.master.id, s);
     }
     return m;
-  }, [effectiveServerMode, servantMap, cnServants, account]);
+  }, [effectiveServerMode, servantMap, master, account]);
 
   const equipMap = useMemo(() => {
     const m = new Map<number, MasterEquip>();
@@ -1444,6 +1537,7 @@ export default function App() {
   }, [optionalCeIds, effectiveEquips]);
 
   const toggleCeOptional = (id: number) => {
+    setNoTraitCeOnly(false);
     if (lockedCeIds.includes(id)) {
       setLockedCeIds(lockedCeIds.filter((x) => x !== id));
       return;
@@ -1456,12 +1550,25 @@ export default function App() {
   };
 
   const toggleCeLocked = (id: number) => {
+    setNoTraitCeOnly(false);
     if (lockedCeIds.includes(id)) {
       setLockedCeIds(lockedCeIds.filter((x) => x !== id));
     } else {
       setOptionalCeIds(optionalCeIds.filter((x) => x !== id));
       setLockedCeIds([...lockedCeIds, id]);
     }
+  };
+
+  const toggleNoTraitCeOnly = () => {
+    setNoTraitCeOnly((prev) => {
+      const next = !prev;
+      if (next) {
+        setLockedCeIds([]);
+        setOptionalCeIds([]);
+        setOptionalCeMin(1);
+      }
+      return next;
+    });
   };
 
   const toggleBuffOptional = (cat: string) => {
@@ -1604,7 +1711,7 @@ export default function App() {
     return m;
   }, [teamBondEval.slots]);
 
-  const filteredResults = useMemo(() => {
+  const { filteredResults, traitCeCounts, noTraitCeCount } = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     const sourceSet = new Set<BuffSource>(allowedSources);
     const targetSet = new Set<BuffTarget>(allowedTargets);
@@ -1617,6 +1724,9 @@ export default function App() {
         .map((g) => g.map(formatTraitLabel).join("且"))
         .join(" / "),
     }));
+    const ceCountMap: Record<number, number> = {};
+    for (const { ce } of traitCeWithHints) ceCountMap[ce.id] = 0;
+    let noCeCount = 0;
 
     const eventPersonalBonusMap = new Map<number, number>();
     if (selectedEventPreset) {
@@ -1710,57 +1820,21 @@ export default function App() {
         if (effCharge < minSelfCharge) continue;
       }
 
-      // Per-stage evaluation for locked/optional Trait CEs + include/exclude traits (prevents cross-stage stacking)
-      const stageEval = evaluateServantStageConstraints(
-        s.master,
-        lockedCes,
-        optionalCes,
-        optionalCeMin,
-        includeTraits,
-        traitMode,
-        excludeTraits
-      );
-      if (!stageEval.matched) continue;
-      const selectedCeHitCount = stageEval.selectedCeHitCount;
-
-      // Determine exact effective per-run bond for this servant:
-      // manual override > in-team exact slot > live team CE/aura front & back estimate > quest base
-      let effectivePerRunBond = perRunBond;
-      let perRunBondFront: number | undefined;
-      let perRunBondBack: number | undefined;
-      let matchedTeamTraitCeNames: string[] | undefined;
-      let bondSource: PerRunBondSource = "quest_base";
-      const svtEventPersonal = eventPersonalBonusMap.get(s.master.id) ?? 0;
-
-      if (perRunBondManual) {
-        effectivePerRunBond = perRunBond;
-        bondSource = "manual";
-      } else if (inTeamBondBySvtId.has(s.master.id)) {
-        effectivePerRunBond = inTeamBondBySvtId.get(s.master.id)!;
-        bondSource = "team_slot";
-      } else if (
-        teamBaseBond > 0 &&
-        (teamBondEval.partyEnv.hasActiveTeamBonuses ||
-          teamActivityBonus > 0 ||
-          svtEventPersonal > 0)
-      ) {
-        const est = estimateCandidateServantBond(
+      // Pre-CE trait constraints (include/exclude traits evaluated before 20% CE faceted counts)
+      if (includeTraits.length > 0 || excludeTraits.length > 0) {
+        const preTraitEval = evaluateServantStageConstraints(
           s.master,
-          teamBondEval.partyEnv,
-          teamBaseBond,
-          teamActivityBonus,
-          svtEventPersonal
+          [],
+          [],
+          1,
+          includeTraits,
+          traitMode,
+          excludeTraits
         );
-        perRunBondFront = est.frontBond;
-        perRunBondBack = est.backBond;
-        matchedTeamTraitCeNames = est.matchedTraitCeNames;
-        effectivePerRunBond = est.backBond;
-        bondSource = teamBondEval.partyEnv.hasActiveTeamBonuses
-          ? "team_ce"
-          : "event_bonus";
+        if (!preTraitEval.matched) continue;
       }
 
-      // Buff Filter
+      // Buff Filter (applied before 20% CE faceted counts so counts reflect all active non-CE filters)
       const eligibleBuffs = s.master.buffTags.filter(
         (b) =>
           sourceSet.has(b.source) &&
@@ -1800,6 +1874,82 @@ export default function App() {
           });
         }
       }
+
+      // Apply 20% Trait CE filter (exclusive "no 20% trait" OR locked/optional stage constraints)
+      let selectedCeHitCount = 0;
+      if (noTraitCeOnly) {
+        if (matched20Ces.length > 0) continue;
+      } else if (lockedCes.length > 0 || optionalCes.length > 0) {
+        const stageEval = evaluateServantStageConstraints(
+          s.master,
+          lockedCes,
+          optionalCes,
+          optionalCeMin,
+          includeTraits,
+          traitMode,
+          excludeTraits
+        );
+        if (!stageEval.matched) continue;
+        selectedCeHitCount = stageEval.selectedCeHitCount;
+      }
+
+      // Real-time live counts strictly enforcing single-form coexistence across ALL active filters
+      // (locked CEs, optional K/N CEs, AND custom include/exclude traits — R14).
+      if (matched20Ces.length === 0) {
+        noCeCount += 1;
+      } else {
+        const compatibleIds = getCoexistingTraitCeIdsForServant(
+          s.master,
+          matched20Ces.map((m) => m.equip),
+          lockedCes,
+          optionalCes,
+          optionalCeMin,
+          includeTraits,
+          traitMode,
+          excludeTraits
+        );
+        for (const cid of compatibleIds) {
+          ceCountMap[cid] = (ceCountMap[cid] ?? 0) + 1;
+        }
+      }
+
+      // Determine exact effective per-run bond for this servant:
+      // manual override > in-team exact slot > live team CE/aura front & back estimate > quest base
+      let effectivePerRunBond = perRunBond;
+      let perRunBondFront: number | undefined;
+      let perRunBondBack: number | undefined;
+      let matchedTeamTraitCeNames: string[] | undefined;
+      let bondSource: PerRunBondSource = "quest_base";
+      const svtEventPersonal = eventPersonalBonusMap.get(s.master.id) ?? 0;
+
+      if (perRunBondManual) {
+        effectivePerRunBond = perRunBond;
+        bondSource = "manual";
+      } else if (inTeamBondBySvtId.has(s.master.id)) {
+        effectivePerRunBond = inTeamBondBySvtId.get(s.master.id)!;
+        bondSource = "team_slot";
+      } else if (
+        teamBaseBond > 0 &&
+        (teamBondEval.partyEnv.hasActiveTeamBonuses ||
+          teamActivityBonus > 0 ||
+          svtEventPersonal > 0)
+      ) {
+        const est = estimateCandidateServantBond(
+          s.master,
+          teamBondEval.partyEnv,
+          teamBaseBond,
+          teamActivityBonus,
+          svtEventPersonal
+        );
+        perRunBondFront = est.frontBond;
+        perRunBondBack = est.backBond;
+        matchedTeamTraitCeNames = est.matchedTraitCeNames;
+        effectivePerRunBond = est.backBond;
+        bondSource = teamBondEval.partyEnv.hasActiveTeamBonuses
+          ? "team_ce"
+          : "event_bonus";
+      }
+
       matched20Ces.sort(
         (a, b) =>
           (b.isSelectedInFilter ? 1 : 0) - (a.isSelectedInFilter ? 1 : 0) ||
@@ -1959,7 +2109,11 @@ export default function App() {
       }
     });
 
-    return out;
+    return {
+      filteredResults: out,
+      traitCeCounts: ceCountMap,
+      noTraitCeCount: noCeCount,
+    };
   }, [
     enrichedServants,
     showHiddenInList,
@@ -1990,6 +2144,7 @@ export default function App() {
     optionalCeMin,
     lockedCeIds,
     optionalCeIds,
+    noTraitCeOnly,
     traitBondCes,
     ownedCeIdSet,
     ceCountOwnedOnly,
@@ -2013,15 +2168,20 @@ export default function App() {
     bondSort,
   ]);
 
-  // Own-slot servants (support slot allows duplicates with own slots for double-support combos)
+  // Own-slot servants & their 1-based slot numbers (support slot allows duplicates with own slots for double-support combos)
+  const teamSlotNumberBySvtId = useMemo(() => {
+    const m = new Map<number, number>();
+    teamSlots.forEach((s, idx) => {
+      if (!s.isSupport && s.svtId !== null && !m.has(s.svtId)) {
+        m.set(s.svtId, idx + 1);
+      }
+    });
+    return m;
+  }, [teamSlots]);
+
   const teamSvtIds = useMemo(
-    () =>
-      new Set(
-        teamSlots
-          .filter((s) => !s.isSupport && s.svtId !== null)
-          .map((s) => s.svtId as number)
-      ),
-    [teamSlots]
+    () => new Set(teamSlotNumberBySvtId.keys()),
+    [teamSlotNumberBySvtId]
   );
 
   const teamFilledCount = useMemo(
@@ -2128,6 +2288,7 @@ export default function App() {
     setLockedCeIds([]);
     setOptionalCeIds([]);
     setOptionalCeMin(1);
+    setNoTraitCeOnly(false);
     setSelectedClasses([]);
     setSelectedRarities([]);
     setSelectedNpCards([]);
@@ -2149,6 +2310,7 @@ export default function App() {
     (onlyJpDiff ? 1 : 0) +
     lockedCes.length +
     optionalCes.length +
+    (noTraitCeOnly ? 1 : 0) +
     selectedClasses.length +
     selectedRarities.length +
     selectedNpCards.length +
@@ -2190,14 +2352,15 @@ export default function App() {
     if (
       detailOverlaySvtId !== null &&
       master !== null &&
-      !servantMap.has(detailOverlaySvtId)
+      !servantMap.has(detailOverlaySvtId) &&
+      !jpServantMap.has(detailOverlaySvtId)
     ) {
       setDetailOverlaySvtId(null);
     }
-  }, [detailOverlaySvtId, master, servantMap]);
+  }, [detailOverlaySvtId, master, servantMap, jpServantMap]);
 
   const overlayServant = detailOverlaySvtId
-    ? servantMap.get(detailOverlaySvtId) ?? null
+    ? servantMap.get(detailOverlaySvtId) ?? jpServantMap.get(detailOverlaySvtId) ?? null
     : null;
 
   const showBuffTagsOnCards =
@@ -2262,7 +2425,13 @@ export default function App() {
         setSelectedClasses(selectedClasses.filter((x) => x !== cls)),
     });
   }
-  if (lockedCes.length + optionalCes.length > 0) {
+  if (noTraitCeOnly) {
+    activeChips.push({
+      id: "ce20-none",
+      label: "无20%特性礼装",
+      onRemove: () => setNoTraitCeOnly(false),
+    });
+  } else if (lockedCes.length + optionalCes.length > 0) {
     activeChips.push({
       id: "ce20",
       label: `20%礼装(${lockedCes.length + optionalCes.length})`,
@@ -2274,8 +2443,21 @@ export default function App() {
     });
   }
 
+  const restoreAutoGrandClassesIfActive = () => {
+    if (!autoGrandClassesRef.current) return;
+    const prevAuto = autoGrandClassesRef.current;
+    const matchesPrevAuto =
+      selectedClasses.length === prevAuto.length &&
+      prevAuto.every((c) => selectedClasses.includes(c));
+    if (matchesPrevAuto) {
+      setSelectedClasses([]);
+    }
+    autoGrandClassesRef.current = null;
+  };
+
   const teamDrawerNode = (embedded: boolean) => (
     <TeamDrawer
+      accountKey={account?.accountKey ?? ""}
       isOpen={teamDrawerOpen}
       onClose={() => setTeamDrawerOpen(false)}
       slots={teamSlots}
@@ -2291,13 +2473,33 @@ export default function App() {
         setTeamQuestCategory("");
         setPerRunBondManual(false);
         persistQuestSelection(v, "", null, "", false);
+        restoreAutoGrandClassesIfActive();
       }}
       onFlushBaseBond={flushQuestSelectionNow}
       selectedQuestLabel={teamQuestLabel}
       selectedQuestId={teamQuestId}
       selectedQuestCategory={teamQuestCategory}
       eventQuestScope={teamEventQuestScope}
+      onClearQuest={() => {
+        setTeamQuestLabel("");
+        setTeamQuestId(null);
+        setTeamQuestCategory("");
+        setPerRunBondManual(false);
+        persistQuestSelection(teamBaseBond, "", null, "", true);
+        restoreAutoGrandClassesIfActive();
+      }}
       onSelectQuest={(bond, label, questId, questCategory) => {
+        const prevQuestSnapshot = {
+          bond: teamBaseBond,
+          label: teamQuestLabel,
+          questId: teamQuestId,
+          questCategory: teamQuestCategory,
+        };
+        const prevClassesSnapshot = [...selectedClasses];
+        const prevAutoGrandSnapshot = autoGrandClassesRef.current
+          ? [...autoGrandClassesRef.current]
+          : null;
+
         setTeamBaseBond(bond);
         setTeamQuestLabel(label);
         setTeamQuestId(questId);
@@ -2316,15 +2518,46 @@ export default function App() {
         if (grandClasses && grandClasses.length > 0) {
           setSelectedClasses(grandClasses);
           autoGrandClassesRef.current = grandClasses;
-        } else if (autoGrandClassesRef.current) {
-          const prevAuto = autoGrandClassesRef.current;
-          const matchesPrevAuto =
-            selectedClasses.length === prevAuto.length &&
-            prevAuto.every((c) => selectedClasses.includes(c));
-          if (matchesPrevAuto) {
-            setSelectedClasses([]);
+
+          // Auto-clean incompatible servants & <=1-hit trait bond CEs from teamSlots (with full atomic undo #B6)
+          const cleanRes = cleanTeamSlotsForGrandClasses(
+            teamSlots,
+            grandClasses,
+            effectiveServants,
+            equipMap
+          );
+          if (cleanRes.changed) {
+            const prevSnapshot = teamSlots.map((s) => ({ ...s }));
+            const nextSlotsRef = cleanRes.nextSlots;
+            setTeamSlots(nextSlotsRef);
+            const parts: string[] = [];
+            if (cleanRes.removedServants > 0) {
+              parts.push(`${cleanRes.removedServants} 名跨职阶从者`);
+            }
+            if (cleanRes.removedCes > 0) {
+              parts.push(`${cleanRes.removedCes} 张无效特性礼装`);
+            }
+            const shortLabel = label.length > 18 ? `${label.slice(0, 18)}…` : label;
+            setGrandCleanUndo({
+              accountKey: account?.accountKey ?? "",
+              expectedSlotsRef: nextSlotsRef,
+              expectedQuestKey: `${questId ?? "none"}:${questCategory}:${label}`,
+              message: `已切至「${shortLabel}」，自动移除 ${parts.join("、")}`,
+              prevSlots: prevSnapshot,
+              prevQuest: prevQuestSnapshot,
+              prevSelectedClasses: prevClassesSnapshot,
+              prevAutoGrandClasses: prevAutoGrandSnapshot,
+            });
+            if (grandCleanUndoTimerRef.current) {
+              window.clearTimeout(grandCleanUndoTimerRef.current);
+            }
+            grandCleanUndoTimerRef.current = window.setTimeout(() => {
+              grandCleanUndoTimerRef.current = null;
+              setGrandCleanUndo(null);
+            }, 8000);
           }
-          autoGrandClassesRef.current = null;
+        } else {
+          restoreAutoGrandClassesIfActive();
         }
       }}
       onChangeEventQuestScope={(scope) => {
@@ -2394,11 +2627,11 @@ export default function App() {
             <img
               src="/app-icon.png"
               alt="FGO 御主工具箱"
-              className="w-7 h-7 md:w-8 md:h-8 rounded-lg shrink-0 shadow"
+              className="w-[32px] h-[32px] md:w-[36px] md:h-[36px] rounded-lg shrink-0 shadow"
             />
             <div className="min-w-0">
               <h1
-                className="hidden md:flex text-[14px] font-bold tracking-tight leading-tight truncate items-center gap-1.5"
+                className="hidden md:flex text-[15.5px] font-bold tracking-tight leading-tight truncate items-center gap-1.5"
                 style={{ color: "var(--text-primary)" }}
               >
                 <span>FGO 御主工具箱</span>
@@ -2410,13 +2643,13 @@ export default function App() {
                       ? `发现新版本 v${appUpdateInfo.latestVersion}，点击打开资源与更新中心`
                       : "点击检查软件更新与离线资源"
                   }
-                  className="inline-flex items-center gap-1 text-[11px] font-normal hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[12px] font-normal hover:underline cursor-pointer"
                   style={{ color: "var(--accent-gold)" }}
                 >
                   <span>v{pkg.version}</span>
                   {appUpdateInfo?.hasUpdate && (
                     <span
-                      className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-bold"
+                      className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[10px] font-bold"
                       style={{
                         background: "var(--status-danger-bg)",
                         color: "var(--status-danger)",
@@ -2443,22 +2676,23 @@ export default function App() {
               />
             </div>
 
-            {/* Page Navigation Tabs (Desktop header; mobile uses fixed Bottom Nav Bar) */}
+            {/* Page Navigation Tabs (Desktop header; fixed px sizing prevents shift on UI scale toggle) */}
             <nav
-              className="hidden md:inline-flex ml-1 rounded-xl border chaldea-divider p-0.5 text-xs shrink-0"
+              className="hidden md:inline-flex items-center ml-[6px] h-[38px] rounded-[9px] border chaldea-divider p-[3px] text-[13.5px] leading-none shrink-0"
               style={{ background: "var(--bg-control)" }}
             >
               {(
                 [
-                  ["servants", "从者", Sparkles],
-                  ["equips", "礼装图鉴", Layers],
-                  ["stats", "资产统计", BarChart3],
+                  ["servants", "从者", Sparkles, "icon-anim-sparkles"],
+                  ["equips", "礼装图鉴", Layers, "icon-anim-layers"],
+                  ["stats", "资产统计", BarChart3, "icon-anim-bars"],
+                  ["gacha", "抽卡分析", Ticket, "icon-anim-ticket"],
                 ] as const
-              ).map(([key, label, Icon]) => (
+              ).map(([key, label, Icon, animClass]) => (
                 <button
                   key={key}
                   onClick={() => switchPage(key)}
-                  className="px-2.5 py-1 rounded-lg font-medium transition-colors duration-150 flex items-center gap-1 cursor-pointer"
+                  className={`${animClass} h-[30px] px-[11px] rounded-[6px] font-medium transition-[background-color,color,transform] duration-150 active:scale-[0.97] inline-flex items-center gap-[5px] whitespace-nowrap cursor-pointer`}
                   style={
                     activePage === key
                       ? {
@@ -2468,11 +2702,11 @@ export default function App() {
                       : { color: "var(--text-secondary)" }
                   }
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  {label}
+                  <Icon className="w-[15.5px] h-[15.5px] shrink-0" />
+                  <span>{label}</span>
                   {key === "equips" && favoriteCeIds.length > 0 && (
                     <span
-                      className="text-[10px]"
+                      className="text-[12px] tabular-nums"
                       style={{ color: "var(--accent-gold)" }}
                     >
                       ({favoriteCeIds.length})
@@ -2483,7 +2717,72 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
+          {/* Right Header Controls — fixed px (38px height inside 54px bar) so font-scale cycling causes 0px shift */}
+          <div className="flex items-center gap-[7px] shrink-0">
+            {/* Group 1: App Preferences Capsule (Font Scale · Theme · Lightweight) */}
+            <div
+              role="group"
+              aria-label="软件偏好设置"
+              className="inline-flex items-center h-[38px] p-[3px] gap-[2px] rounded-[9px] border shrink-0"
+              style={{
+                background: "var(--bg-control)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              {(() => {
+                const curIdx = Math.max(
+                  0,
+                  uiScaleOptions.findIndex((o) => o.value === uiScale)
+                );
+                const curOpt = uiScaleOptions[curIdx] ?? uiScaleOptions[0];
+                const nextOpt =
+                  uiScaleOptions[(curIdx + 1) % uiScaleOptions.length];
+                return (
+                  <button
+                    type="button"
+                    onClick={cycleUiScale}
+                    aria-label={`界面字号：${curOpt.label}，点击切换为${nextOpt.label}`}
+                    title={`界面字号：${curOpt.label}（点击切换为 ${nextOpt.label}）`}
+                    className="icon-anim-pop hidden md:inline-flex w-[32px] h-[30px] items-center justify-center rounded-[6px] text-[13.5px] leading-none font-semibold transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]"
+                    style={{ color: "var(--accent-gold)" }}
+                  >
+                    <span className="icon-anim-glyph inline-block">{curOpt.shortLabel}</span>
+                  </button>
+                );
+              })()}
+
+              <button
+                type="button"
+                onClick={handleToggleTheme}
+                title={
+                  theme === "dark"
+                    ? "切换到浅色主题（白纸化地球 · 迦勒底晨曦）"
+                    : "切换到深色主题（迦勒底星象观测台）"
+                }
+                className={`${
+                  theme === "dark" ? "icon-anim-spin" : "icon-anim-swing"
+                } inline-flex w-[32px] h-[30px] items-center justify-center rounded-[6px] transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]`}
+                style={{ color: "var(--accent-gold)" }}
+              >
+                {theme === "dark" ? (
+                  <Sun className="w-[16px] h-[16px]" />
+                ) : (
+                  <Moon className="w-[16px] h-[16px]" />
+                )}
+              </button>
+
+              <div className="hidden md:inline-flex items-center">
+                <LightweightButton compact className="chaldea-lightweight-btn" />
+              </div>
+            </div>
+
+            {/* Subtle visual divider separating App Settings from Game/Data Actions */}
+            <div
+              className="hidden md:block w-[1px] h-[22px] mx-[1px] shrink-0"
+              style={{ background: "var(--border-subtle)" }}
+            />
+
+            {/* Group 2: Functional / Game Data Controls (Server · Resources · Sync · Team) */}
             <div
               role="group"
               aria-label="进度模式"
@@ -2494,7 +2793,7 @@ export default function App() {
                     } 从者 / +${master?.jpEquipCount ?? 0} 礼装）`
                   : "切换国服 / 日服未来视（点击「日服」自动拉取最新日服数据）"
               }
-              className="inline-flex items-center rounded-lg border p-0.5 text-[0.6875rem] shrink-0"
+              className="inline-flex items-center h-[38px] rounded-[9px] border p-[3px] gap-[2px] text-[13.5px] leading-none shrink-0"
               style={{
                 background: "var(--bg-control)",
                 borderColor:
@@ -2510,7 +2809,7 @@ export default function App() {
                   setServerMode("cn");
                 }}
                 title="严格按国服当前已开放进度筛选与展示"
-                className="px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer"
+                className="h-[30px] px-[9px] rounded-[6px] font-medium whitespace-nowrap transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer inline-flex items-center"
                 style={
                   effectiveServerMode === "cn"
                     ? {
@@ -2535,7 +2834,7 @@ export default function App() {
                       } 礼装 / 后续强化与灵衣）`
                     : "点击自动拉取并切换至日服未来视（含未实装从者、礼装与强化）"
                 }
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150 ${
+                className={`inline-flex items-center gap-[4px] h-[30px] px-[9px] rounded-[6px] font-medium whitespace-nowrap transition-[background-color,color,transform] duration-150 active:scale-[0.97] ${
                   masterLoading
                     ? "opacity-60 cursor-wait"
                     : "cursor-pointer"
@@ -2549,70 +2848,20 @@ export default function App() {
                     : { color: "var(--text-secondary)" }
                 }
               >
-                {jpFetching && <RefreshCw className="w-3 h-3 animate-spin" />}
+                {jpFetching && <RefreshCw className="w-[13px] h-[13px] animate-spin" />}
                 <span>{jpFetching ? "拉取中..." : "日服"}</span>
               </button>
             </div>
 
-            {(() => {
-              const curIdx = Math.max(
-                0,
-                uiScaleOptions.findIndex((o) => o.value === uiScale)
-              );
-              const curOpt = uiScaleOptions[curIdx] ?? uiScaleOptions[0];
-              const nextOpt =
-                uiScaleOptions[(curIdx + 1) % uiScaleOptions.length];
-              return (
-                <button
-                  type="button"
-                  onClick={cycleUiScale}
-                  aria-label={`界面字号：${curOpt.label}，点击切换为${nextOpt.label}`}
-                  title={`当前界面字号：${curOpt.label}（点击切换为 ${nextOpt.label}）`}
-                  className="hidden md:inline-flex w-8 h-[30px] items-center justify-center rounded-lg border text-xs font-semibold transition-colors duration-150 cursor-pointer shrink-0 hover:bg-[var(--bg-subtle)]"
-                  style={{
-                    background: "var(--bg-control)",
-                    borderColor: "var(--border-subtle)",
-                    color: "var(--accent-gold)",
-                  }}
-                >
-                  {curOpt.shortLabel}
-                </button>
-              );
-            })()}
-
             <button
-              onClick={handleToggleTheme}
-              title={
-                theme === "dark"
-                  ? "切换到浅色主题（白纸化地球 · 迦勒底晨曦）"
-                  : "切换到深色主题（迦勒底星象观测台）"
-              }
-              className="p-1.5 rounded-lg border transition-colors duration-150 cursor-pointer"
-              style={{
-                background: "var(--bg-control)",
-                borderColor: "var(--border-subtle)",
-                color: "var(--accent-gold)",
-              }}
-            >
-              {theme === "dark" ? (
-                <Sun className="w-4 h-4" />
-              ) : (
-                <Moon className="w-4 h-4" />
-              )}
-            </button>
-
-            <div className="hidden md:inline-flex">
-              <LightweightButton />
-            </div>
-
-            <button
+              type="button"
               onClick={() => setResourceModalOpen(true)}
               title={
                 appUpdateInfo?.hasUpdate
                   ? `发现新版本 v${appUpdateInfo.latestVersion} · 点击打开资源与更新中心`
                   : "打开离线资源与更新中心（检查软件更新 / 更新国服库 / 离线立绘与图标）"
               }
-              className="relative flex items-center gap-1 md:gap-1.5 px-2 md:px-2.5 py-1.5 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+              className="icon-anim-pop relative inline-flex items-center gap-[6px] h-[38px] px-[10px] rounded-[9px] border text-[13.5px] leading-none font-medium transition-[background-color,border-color,transform] duration-150 active:scale-[0.97] cursor-pointer whitespace-nowrap hover:bg-[var(--bg-control-hover)]"
               style={{
                 background: "var(--bg-control)",
                 borderColor: appUpdateInfo?.hasUpdate
@@ -2623,7 +2872,7 @@ export default function App() {
             >
               {appUpdateInfo?.hasUpdate && (
                 <span
-                  className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border"
+                  className="absolute -top-[3px] -right-[3px] w-[9px] h-[9px] rounded-full border"
                   style={{
                     background: "var(--status-danger)",
                     borderColor: "var(--bg-header)",
@@ -2631,11 +2880,11 @@ export default function App() {
                 />
               )}
               {masterLoading ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <RefreshCw className="w-[15px] h-[15px] animate-spin shrink-0" />
               ) : (
-                <HardDrive className="w-3.5 h-3.5" style={{ color: "var(--accent-cyan)" }} />
+                <HardDrive className="w-[15px] h-[15px] shrink-0" style={{ color: "var(--accent-cyan)" }} />
               )}
-              <span className="hidden md:inline">
+              <span className="hidden md:inline tabular-nums">
                 {master
                   ? `资源/离线 (${effectiveServants.length})`
                   : masterLoading
@@ -2645,34 +2894,36 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() => setImportOpen(true)}
               title="同步/导入账号数据"
-              className="flex items-center gap-1 md:gap-1.5 px-2 md:px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors duration-150 cursor-pointer"
+              className="icon-anim-bounce-y inline-flex items-center gap-[6px] h-[38px] px-[11px] rounded-[9px] border text-[13.5px] leading-none font-medium transition-[background-color,border-color,transform] duration-150 active:scale-[0.97] cursor-pointer whitespace-nowrap hover:bg-[var(--bg-control-hover)]"
               style={{
                 background: "var(--bg-control)",
-                borderColor: "var(--border-strong)",
-                color: "var(--accent-gold)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
               }}
             >
-              <Upload className="w-3.5 h-3.5" />
+              <Upload className="w-[15px] h-[15px] shrink-0" style={{ color: "var(--accent-gold)" }} />
               <span className="hidden sm:inline">同步数据</span>
             </button>
 
             <button
+              type="button"
               onClick={() => setTeamDrawerOpen(!teamDrawerOpen)}
-              className="flex items-center gap-1 md:gap-1.5 px-2.5 md:px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+              className="icon-anim-pop inline-flex items-center gap-[6px] h-[38px] px-[13px] rounded-[9px] text-[13.5px] leading-none font-semibold transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] cursor-pointer whitespace-nowrap shrink-0"
               style={{
                 background: "var(--accent-gold)",
                 color: "var(--accent-gold-ink)",
               }}
             >
-              <Users className="w-3.5 h-3.5" />
+              <Users className="w-[16px] h-[16px] shrink-0" />
               <span className="hidden sm:inline">
                 {teamDrawerOpen ? "收起配队" : "唤出配队"}
               </span>
               <span className="sm:hidden">配队</span>
               {teamFilledCount > 0 && (
-                <span className="px-1.5 rounded-full bg-black/15 text-[10px]">
+                <span className="px-[6px] py-[2px] rounded-full bg-black/15 text-[11px] leading-none tabular-nums">
                   {teamFilledCount}/6
                 </span>
               )}
@@ -2681,7 +2932,7 @@ export default function App() {
         </header>
 
         {/* Global TeamDrawer only on non-sidebar pages (servants, codex & equips embed it inside right workspace) */}
-        {activePage === "stats" && teamDrawerNode(false)}
+        {(activePage === "stats" || activePage === "gacha") && teamDrawerNode(false)}
 
         {proxyRestoreWarning && (
           <div
@@ -2762,6 +3013,10 @@ export default function App() {
                 includeStorage={includeStorage}
                 setIncludeStorage={setIncludeStorage}
                 traitBondCes={traitBondCes}
+                traitCeCounts={traitCeCounts}
+                noTraitCeCount={noTraitCeCount}
+                noTraitCeOnly={noTraitCeOnly}
+                toggleNoTraitCeOnly={toggleNoTraitCeOnly}
                 lockedCeIds={lockedCeIds}
                 optionalCeIds={optionalCeIds}
                 optionalCeMin={optionalCeMin}
@@ -2772,6 +3027,7 @@ export default function App() {
                   setLockedCeIds([]);
                   setOptionalCeIds([]);
                   setOptionalCeMin(1);
+                  setNoTraitCeOnly(false);
                 }}
                 formatTraitLabel={formatTraitLabel}
                 selectedClasses={selectedClasses}
@@ -2857,7 +3113,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setSidebarOpen(true)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-medium cursor-pointer"
+                      className="icon-anim-pop inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-medium transition-transform duration-150 active:scale-[0.97] cursor-pointer"
                       style={{
                         background: "var(--accent-gold-bg)",
                         borderColor: "var(--accent-gold-border)",
@@ -2881,7 +3137,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => switchServantMode("bond")}
-                      className="px-2 py-1 font-medium cursor-pointer inline-flex items-center gap-1"
+                      className="icon-anim-sparkles px-2 py-1 font-medium transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer inline-flex items-center gap-1"
                       style={
                         servantMode === "bond"
                           ? {
@@ -2898,7 +3154,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => switchServantMode("codex")}
-                      className="px-2 py-1 font-medium border-l chaldea-divider cursor-pointer inline-flex items-center gap-1"
+                      className="icon-anim-pop px-2 py-1 font-medium border-l chaldea-divider transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer inline-flex items-center gap-1"
                       style={
                         servantMode === "codex"
                           ? {
@@ -2927,7 +3183,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setShowHiddenPopover((v) => !v)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium cursor-pointer transition-colors"
+                        className="icon-anim-pop inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.97]"
                         style={
                           showHiddenInList
                             ? {
@@ -3123,7 +3379,7 @@ export default function App() {
                           ? "当前升序（小→大），点击切换降序"
                           : "当前降序（大→小），点击切换升序"
                       }
-                      className="inline-flex items-center gap-0.5 px-2 py-1 text-xs font-medium border-l chaldea-divider cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors"
+                      className="icon-anim-bounce-y inline-flex items-center gap-0.5 px-2 py-1 text-xs font-medium border-l chaldea-divider cursor-pointer hover:bg-[var(--bg-subtle)] transition-[background-color,transform] duration-150 active:scale-[0.97]"
                       style={{
                         background: "var(--bg-control)",
                         color: "var(--accent-gold)",
@@ -3147,7 +3403,7 @@ export default function App() {
                     <button
                       onClick={() => setCeCountOwnedOnly(!ceCountOwnedOnly)}
                       title="控制「命中礼装数 ↓」排序及极简角标按全部 20% 礼装计算，还是仅按自己已持有的 20% 礼装计算"
-                      className="px-2 py-1 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+                      className="px-2 py-1 rounded-lg border text-xs transition-[background-color,color,border-color,transform] duration-150 active:scale-[0.97] cursor-pointer"
                       style={
                         ceCountOwnedOnly
                           ? {
@@ -3171,7 +3427,7 @@ export default function App() {
                     type="button"
                     onClick={toggleShowBuffTagsPref}
                     title="控制从者卡片与表格是否默认展示增伤/充能技能标签（与左侧筛选折叠区独立，自动记忆）"
-                    className="px-2 py-1 rounded-lg border text-xs transition-colors duration-150 cursor-pointer"
+                    className="px-2 py-1 rounded-lg border text-xs transition-[background-color,color,border-color,transform] duration-150 active:scale-[0.97] cursor-pointer"
                     style={
                       showBuffTagsPref
                         ? {
@@ -3204,9 +3460,9 @@ export default function App() {
                       <button
                         key={mode}
                         onClick={() => setViewMode(mode)}
-                        className={`${
+                        className={`icon-anim-pop ${
                           mode === "table" ? "hidden md:inline-flex" : "inline-flex"
-                        } px-2 py-1 text-xs items-center gap-1 transition-colors duration-150 cursor-pointer`}
+                        } px-2 py-1 text-xs items-center gap-1 transition-[background-color,color,transform] duration-150 active:scale-[0.97] cursor-pointer`}
                         style={
                           viewMode === mode
                             ? {
@@ -3294,6 +3550,7 @@ export default function App() {
                           bondSource={bondSource}
                           plannedRuns={plannedRuns}
                           inTeam={teamSvtIds.has(servant.master.id)}
+                          teamSlotNumber={teamSlotNumberBySvtId.get(servant.master.id) ?? null}
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="minimal"
                           serverMode={effectiveServerMode}
@@ -3345,6 +3602,7 @@ export default function App() {
                           bondSource={bondSource}
                           plannedRuns={plannedRuns}
                           inTeam={teamSvtIds.has(servant.master.id)}
+                          teamSlotNumber={teamSlotNumberBySvtId.get(servant.master.id) ?? null}
                           teamDrawerOpen={teamDrawerOpen}
                           viewMode="card"
                           serverMode={effectiveServerMode}
@@ -3359,7 +3617,7 @@ export default function App() {
                     )}
                   </div>
                 ) : (
-                  <div className="rounded-2xl chaldea-panel overflow-x-auto">
+                  <div className="@container rounded-2xl chaldea-panel overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr
@@ -3369,16 +3627,21 @@ export default function App() {
                             color: "var(--text-secondary)",
                           }}
                         >
-                          <th className="py-2.5 pl-2.5 pr-2 w-[215px] xl:w-[260px] whitespace-nowrap">从者 / 宝具等级</th>
-                          <th className="py-2.5 px-1.5 whitespace-nowrap">宝具 / 特攻</th>
-                          <th className="py-2.5 px-1.5 w-[82px] whitespace-nowrap">当前羁绊</th>
-                          <th className="py-2.5 px-1.5 whitespace-nowrap">精确剩余点数</th>
-                          <th className="py-2.5 px-1.5 whitespace-nowrap">防溢出状态</th>
-                          <th className="py-2.5 px-1.5 min-w-[122px] whitespace-nowrap">可吃 20% 礼装</th>
+                          <th className="py-2 pl-2.5 pr-1.5 min-w-[175px] whitespace-nowrap">从者 / 宝具等级</th>
+                          <th className="py-2 px-1 whitespace-nowrap">宝具 / 特攻</th>
+                          <th className="py-2 px-1 w-[74px] whitespace-nowrap">当前羁绊</th>
+                          <th className="py-2 px-1 whitespace-nowrap">精确剩余点数</th>
+                          <th className="py-2 px-1 whitespace-nowrap">防溢出状态</th>
+                          <th className="py-2 px-1 min-w-[104px] whitespace-nowrap">可吃 20% 礼装</th>
                           {showBuffTagsOnCards && (
-                            <th className="py-2.5 px-1.5 whitespace-nowrap">技能 / Buff 标签</th>
+                            <th className="py-2 px-1 whitespace-nowrap">技能 / Buff 标签</th>
                           )}
-                          <th className="py-2.5 pl-1.5 pr-2.5 text-right whitespace-nowrap">操作</th>
+                          <th
+                            className="sticky right-0 z-10 py-2 pl-1.5 pr-2 text-right whitespace-nowrap border-l chaldea-divider"
+                            style={{ background: "var(--bg-control)" }}
+                          >
+                            操作
+                          </th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3411,6 +3674,7 @@ export default function App() {
                               bondSource={bondSource}
                               plannedRuns={plannedRuns}
                               inTeam={teamSvtIds.has(servant.master.id)}
+                              teamSlotNumber={teamSlotNumberBySvtId.get(servant.master.id) ?? null}
                               teamDrawerOpen={teamDrawerOpen}
                               viewMode="table"
                               serverMode={effectiveServerMode}
@@ -3450,53 +3714,71 @@ export default function App() {
             }}
             serverMode={effectiveServerMode}
           />
-        ) : (
+        ) : activePage === "stats" ? (
           <div
             ref={statsScrollRef}
-            onScroll={(e) => {
-              scrollTopByPageRef.current.stats = e.currentTarget.scrollTop;
-            }}
             className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll anim-page-enter"
           >
             <main className="p-4 space-y-3 max-w-[1720px] w-full mx-auto">
               <InventoryStatsPage
                 account={account}
-                servantMap={cnServantMap}
-                equips={cnEquips}
+                servantMap={hasJpData ? jpServantMap : servantMap}
+                equips={hasJpData && master?.equips ? master.equips : effectiveEquips}
                 items={master?.items ?? []}
                 commandCodes={master?.commandCodes ?? []}
+                serverMode={effectiveServerMode}
                 onOpenImport={() => setImportOpen(true)}
+                onOpenServantDetail={(id) => setDetailOverlaySvtId(id)}
                 onResetScroll={() => {
                   if (statsScrollRef.current) {
                     statsScrollRef.current.scrollTop = 0;
-                    scrollTopByPageRef.current.stats = 0;
                   }
                 }}
               />
             </main>
             <FloatingBackToTop scrollContainerRef={statsScrollRef} />
           </div>
+        ) : (
+          <div
+            ref={gachaScrollRef}
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain stable-scroll anim-page-enter"
+          >
+            <main className="p-4 space-y-3 max-w-[1720px] w-full mx-auto">
+              <GachaAnalysisPage
+                account={account}
+                servantMap={servantMap}
+                jpServantMap={jpServantMap}
+                equipMap={equipMap}
+                serverMode={effectiveServerMode}
+                liveRefreshTick={gachaLiveTick}
+                onOpenImport={() => setImportOpen(true)}
+                onOpenServantDetail={(id) => setDetailOverlaySvtId(id)}
+              />
+            </main>
+            <FloatingBackToTop scrollContainerRef={gachaScrollRef} />
+          </div>
         )}
 
-        {/* Mobile Fixed Bottom Navigation Bar (3 core tabs; servant details open directly from bond list) */}
+        {/* Mobile Fixed Bottom Navigation Bar */}
         <nav
-          className="md:hidden shrink-0 h-14 border-t chaldea-divider grid grid-cols-3 px-1"
+          className="md:hidden shrink-0 h-14 border-t chaldea-divider grid grid-cols-4 px-1"
           style={{ background: "var(--bg-header)" }}
         >
           {(
             [
-              ["servants", "从者", Sparkles],
-              ["equips", "礼装图鉴", Layers],
-              ["stats", "资产统计", BarChart3],
+              ["servants", "从者", Sparkles, "icon-anim-sparkles"],
+              ["equips", "礼装图鉴", Layers, "icon-anim-layers"],
+              ["stats", "资产统计", BarChart3, "icon-anim-bars"],
+              ["gacha", "抽卡分析", Ticket, "icon-anim-ticket"],
             ] as const
-          ).map(([key, label, Icon]) => {
+          ).map(([key, label, Icon, animClass]) => {
             const active = activePage === key;
             return (
               <button
                 key={key}
                 type="button"
                 onClick={() => switchPage(key)}
-                className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+                className={`${animClass} flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-[color,transform] duration-150 active:scale-[0.97] cursor-pointer`}
                 style={{
                   color: active ? "var(--accent-gold)" : "var(--text-secondary)",
                 }}
@@ -3525,6 +3807,9 @@ export default function App() {
               <ServantDetailPanel
                 servant={overlayServant}
                 hasAccount={Boolean(account)}
+                account={account}
+                items={master?.items ?? []}
+                commandCodes={master?.commandCodes ?? []}
                 masterRevision={master?.revision || master?.updatedAt || ""}
                 traitBondCes={traitBondCes}
                 ownedCeIds={ownedCeIdSet}
@@ -3634,8 +3919,82 @@ export default function App() {
           </div>
         )}
         {/* Non-intrusive live proxy incremental toast & dismissible proxy / JP fetch error banners */}
-        {(proxyErrorBanner || jpFetchError || incrementalToast) && (
+        {(proxyErrorBanner || jpFetchError || incrementalToast || grandCleanUndo) && (
           <div className="fixed bottom-4 right-4 z-[60] flex flex-col items-end gap-2 max-w-md pointer-events-none">
+            {grandCleanUndo && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="pointer-events-auto rounded-xl border px-3 py-2 text-xs shadow-lg backdrop-blur-md flex items-center gap-2 anim-modal-pop"
+                style={{
+                  background: "var(--bg-panel)",
+                  borderColor: "var(--accent-gold-border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Sparkles
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: "var(--accent-gold)" }}
+                />
+                <span className="font-medium">{grandCleanUndo.message}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Verify account & draft identity before restoring so an expired/cross-account undo can never apply (R12)
+                    const curAccKey = account?.accountKey ?? "";
+                    const curQuestKey = `${teamQuestId ?? "none"}:${teamQuestCategory}:${teamQuestLabel}`;
+                    const snap = grandCleanUndo;
+                    clearGrandCleanUndo();
+                    if (
+                      snap.accountKey !== curAccKey ||
+                      snap.expectedSlotsRef !== teamSlots ||
+                      snap.expectedQuestKey !== curQuestKey
+                    ) {
+                      return;
+                    }
+                    // Atomically restore team slots + quest + class filter (#B6)
+                    setTeamSlots(snap.prevSlots);
+                    setTeamBaseBond(snap.prevQuest.bond);
+                    setTeamQuestLabel(snap.prevQuest.label);
+                    setTeamQuestId(snap.prevQuest.questId);
+                    setTeamQuestCategory(snap.prevQuest.questCategory);
+                    persistQuestSelection(
+                      snap.prevQuest.bond,
+                      snap.prevQuest.label,
+                      snap.prevQuest.questId,
+                      snap.prevQuest.questCategory,
+                      true
+                    );
+                    setSelectedClasses(snap.prevSelectedClasses);
+                    autoGrandClassesRef.current = snap.prevAutoGrandClasses;
+                  }}
+                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md font-semibold text-[11px] shrink-0 cursor-pointer border hover:brightness-110"
+                  style={{
+                    background: "var(--accent-gold-bg)",
+                    borderColor: "var(--accent-gold-border)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  <Undo2 className="w-3 h-3" />
+                  撤回
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (grandCleanUndoTimerRef.current) {
+                      window.clearTimeout(grandCleanUndoTimerRef.current);
+                      grandCleanUndoTimerRef.current = null;
+                    }
+                    setGrandCleanUndo(null);
+                  }}
+                  aria-label="关闭清理提示"
+                  className="p-0.5 rounded-md hover:opacity-80 cursor-pointer shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {jpFetchError && (
               <div
                 role="alert"
@@ -3749,6 +4108,7 @@ export default function App() {
           </div>
         )}
       </div>
+      <GlobalTooltip />
       </AppDragProvider>
     </GlobalContextMenuProvider>
   );

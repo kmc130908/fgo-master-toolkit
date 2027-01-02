@@ -1,9 +1,11 @@
 use crate::db::Database;
 use crate::models::{
-    BuffTag, CharaGraphEntry, EquipBondRule, EventBondPreset, EventServantBonus,
-    MasterCommandCode, MasterData, MasterEquip, MasterItem, MasterQuest, MasterServant,
-    NpFormSummary, NpSpecialTarget, ServantDetail, ServantFormProfile, ServantNpDetail,
-    ServantPassiveDetail, ServantSkillDetail, SkillEffectScaling, StageTraitVariant,
+    BuffTag, CharaGraphEntry, ClassBoardBundle, ClassBoardCostItem, ClassBoardData, ClassBoardLine,
+    ClassBoardSquare, EquipBondRule, EventBondPreset, EventServantBonus, GachaBannerBundle,
+    GachaBannerInfo, MasterCommandCode, MasterData, MasterEquip, MasterItem, MasterQuest,
+    MasterServant, MaterialCostItem, MaterialStageCost, NpFormSummary, NpSpecialTarget,
+    ServantDetail, ServantFormProfile, ServantNpDetail, ServantPassiveDetail, ServantSkillDetail,
+    SkillEffectScaling, StageTraitVariant,
 };
 use anyhow::Result;
 use chrono::Local;
@@ -21,7 +23,7 @@ const JP_NAMES_JSON: &str = include_str!("../data/jp_names.json");
 /// Embedded gzip-compressed CN+JP master snapshot (~1 MB) so first launch works 100% offline without any proxy.
 const EMBEDDED_MASTER_SEED: &[u8] = include_bytes!("../data/master_bundle_seed.fgomaster.gz");
 /// Exact `updated_at` timestamp of `EMBEDDED_MASTER_SEED` (enforced by unit test to prevent drift).
-pub const EMBEDDED_MASTER_SEED_UPDATED_AT: &str = "2026-12-30 00:56:44";
+pub const EMBEDDED_MASTER_SEED_UPDATED_AT: &str = "2027-01-02 11:59:11";
 const ATLAS_CN_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_servant.json";
 const ATLAS_CN_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_equip.json";
 const ATLAS_CN_ITEMS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_item.json";
@@ -32,6 +34,14 @@ const ATLAS_CN_WARS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_war.
 const ATLAS_CN_SHOPS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_shop.json";
 const ATLAS_JP_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_servant.json";
 const ATLAS_JP_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/JP/nice_equip.json";
+const ATLAS_CN_BASIC_SERVANTS_URL: &str =
+    "https://api.atlasacademy.io/export/CN/basic_servant.json";
+const ATLAS_JP_BASIC_SERVANTS_URL: &str =
+    "https://api.atlasacademy.io/export/JP/basic_servant.json";
+const ATLAS_CN_CLASS_BOARD_URL: &str = "https://api.atlasacademy.io/export/CN/nice_class_board.json";
+const ATLAS_JP_CLASS_BOARD_URL: &str = "https://api.atlasacademy.io/export/JP/nice_class_board.json";
+const ATLAS_CN_GACHA_URL: &str = "https://api.atlasacademy.io/export/CN/nice_gacha.json";
+const ATLAS_JP_GACHA_URL: &str = "https://api.atlasacademy.io/export/JP/nice_gacha.json";
 /// Cloud hot-reload JP -> CN proper-name dictionary (falls back silently to embedded `jp_names.json`).
 const REMOTE_JP_NAMES_URL: &str =
     "https://raw.githubusercontent.com/kmc130908/fgo-master-toolkit/main/src-tauri/data/jp_names.json";
@@ -50,6 +60,10 @@ struct JpNamesCatalog {
     nps: HashMap<String, String>,
     #[serde(default)]
     costumes: HashMap<String, String>,
+    #[serde(default)]
+    gacha_terms: HashMap<String, String>,
+    #[serde(default)]
+    items: HashMap<String, String>,
 }
 
 impl JpNamesCatalog {
@@ -77,6 +91,16 @@ impl JpNamesCatalog {
         for (k, v) in other.costumes {
             if !v.trim().is_empty() {
                 self.costumes.insert(k, v);
+            }
+        }
+        for (k, v) in other.gacha_terms {
+            if !v.trim().is_empty() {
+                self.gacha_terms.insert(k, v);
+            }
+        }
+        for (k, v) in other.items {
+            if !v.trim().is_empty() {
+                self.items.insert(k, v);
             }
         }
     }
@@ -2559,6 +2583,122 @@ fn compute_skill_summary(
     }
 }
 
+fn classify_discovered_material_category(
+    id: u32,
+    item_type: &str,
+    background: &str,
+) -> &'static str {
+    if let Some(cat) = classify_item_category(id, item_type, background) {
+        return cat;
+    }
+    if matches!(item_type, "eventItem" | "eventPoint" | "svtCoin") {
+        return "other";
+    }
+    if matches!(id, 1000 | 6999 | 7999) {
+        return "rare";
+    }
+    if item_type == "tdLvUp" || (7000..7200).contains(&id) {
+        return "piece";
+    }
+    if (6000..6300).contains(&id) {
+        return "gem";
+    }
+    if item_type == "skillLvUp" || (6500..7000).contains(&id) {
+        return match background {
+            "gold" => "mat_gold",
+            "silver" => "mat_silver",
+            _ => "mat_bronze",
+        };
+    }
+    match background {
+        "gold" => "mat_gold",
+        "silver" => "mat_silver",
+        "bronze" => "mat_bronze",
+        _ => "other",
+    }
+}
+
+fn parse_material_stages(
+    raw: &Value,
+    field: &str,
+    stage_keys: &[&str],
+    known_item_ids: &HashSet<u32>,
+    discovered_items: &mut HashMap<u32, MasterItem>,
+    jp_names: &JpNamesCatalog,
+    is_jp_source: bool,
+) -> Vec<MaterialStageCost> {
+    let Some(obj) = raw.get(field).and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    if obj.is_empty() {
+        return Vec::new();
+    }
+
+    let mut stages = Vec::with_capacity(stage_keys.len());
+    for key in stage_keys {
+        let Some(stage_val) = obj.get(*key) else {
+            continue;
+        };
+        let qp = val_u64(stage_val.get("qp"));
+        let mut stage_items = Vec::new();
+        if let Some(arr) = stage_val.get("items").and_then(|v| v.as_array()) {
+            for entry in arr {
+                let amount = val_u32(entry.get("amount"));
+                let item_obj = entry.get("item");
+                let item_id = item_obj
+                    .map(|io| val_u32(io.get("id")))
+                    .filter(|&id| id > 0)
+                    .unwrap_or_else(|| val_u32(entry.get("id")));
+                if item_id == 0 || amount == 0 {
+                    continue;
+                }
+                stage_items.push(MaterialCostItem {
+                    id: item_id,
+                    amount,
+                });
+
+                if !known_item_ids.contains(&item_id) && !discovered_items.contains_key(&item_id) {
+                    if let Some(io) = item_obj {
+                        let raw_name = val_str(io.get("name"));
+                        let icon = val_str(io.get("icon"));
+                        let bg = val_str(io.get("background"));
+                        let itype = val_str(io.get("type"));
+                        if !raw_name.is_empty() || !icon.is_empty() {
+                            let name = if is_jp_source {
+                                jp_names
+                                    .items
+                                    .get(&item_id.to_string())
+                                    .cloned()
+                                    .unwrap_or_else(|| normalize_jp_kanji_to_sc(&raw_name))
+                            } else {
+                                raw_name
+                            };
+                            let cat = classify_discovered_material_category(item_id, &itype, &bg);
+                            discovered_items.insert(
+                                item_id,
+                                MasterItem {
+                                    id: item_id,
+                                    name,
+                                    item_type: itype,
+                                    category: cat.to_string(),
+                                    icon,
+                                    background: bg,
+                                    ended_at: 0,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        stages.push(MaterialStageCost {
+            qp,
+            items: stage_items,
+        });
+    }
+    stages
+}
+
 struct BuildContext<'a> {
     now_ts: i64,
     true_names: &'a HashMap<String, String>,
@@ -2572,6 +2712,7 @@ struct BuildContext<'a> {
     jp_equip_by_id: &'a HashMap<u32, &'a Value>,
     jp_parsed_equip_by_id: &'a HashMap<u32, MasterEquip>,
     transform_raw_map: &'a HashMap<u32, &'a Value>,
+    known_item_ids: &'a HashSet<u32>,
 }
 
 fn build_single_servant(
@@ -2581,6 +2722,7 @@ fn build_single_servant(
     ctx: &BuildContext<'_>,
     valentine_owner: &mut HashMap<u32, u32>,
     event_bonus_map: &mut HashMap<u32, (String, HashMap<u32, (f64, bool)>)>,
+    discovered_items: &mut HashMap<u32, MasterItem>,
 ) -> (MasterServant, ServantDetail) {
     let id = val_u32(raw.get("id"));
     let collection_no = val_u32(raw.get("collectionNo"));
@@ -3875,6 +4017,50 @@ fn build_single_servant(
         (vec![], vec![], vec![], vec![], 0, 0, String::new(), vec![])
     };
 
+    const SKILL_STAGE_KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const ASCENSION_STAGE_KEYS: [&str; 4] = ["0", "1", "2", "3"];
+
+    let skill_materials = parse_material_stages(
+        raw,
+        "skillMaterials",
+        &SKILL_STAGE_KEYS,
+        ctx.known_item_ids,
+        discovered_items,
+        ctx.jp_names,
+        is_jp_only_servant,
+    );
+    let mut append_skill_materials = parse_material_stages(
+        raw,
+        "appendSkillMaterials",
+        &SKILL_STAGE_KEYS,
+        ctx.known_item_ids,
+        discovered_items,
+        ctx.jp_names,
+        is_jp_only_servant,
+    );
+    if append_skill_materials.is_empty() {
+        if let Some(jp_raw) = jp_raw_opt {
+            append_skill_materials = parse_material_stages(
+                jp_raw,
+                "appendSkillMaterials",
+                &SKILL_STAGE_KEYS,
+                ctx.known_item_ids,
+                discovered_items,
+                ctx.jp_names,
+                true,
+            );
+        }
+    }
+    let ascension_materials = parse_material_stages(
+        raw,
+        "ascensionMaterials",
+        &ASCENSION_STAGE_KEYS,
+        ctx.known_item_ids,
+        discovered_items,
+        ctx.jp_names,
+        is_jp_only_servant,
+    );
+
     let detail = ServantDetail {
         id,
         atk_base,
@@ -3905,6 +4091,9 @@ fn build_single_servant(
         noble_phantasms: np_details,
         class_passives,
         append_passives,
+        skill_materials,
+        append_skill_materials,
+        ascension_materials,
     };
 
     let servant = MasterServant {
@@ -4178,6 +4367,9 @@ fn build_master_from_raw_with_jp_names(
         }
     }
 
+    let known_item_ids: HashSet<u32> = items.iter().map(|i| i.id).collect();
+    let mut discovered_items: HashMap<u32, MasterItem> = HashMap::new();
+
     let ctx = BuildContext {
         now_ts,
         true_names: &true_names,
@@ -4191,6 +4383,7 @@ fn build_master_from_raw_with_jp_names(
         jp_equip_by_id: &jp_equip_by_id,
         jp_parsed_equip_by_id: &jp_parsed_equip_by_id,
         transform_raw_map: &transform_raw_map,
+        known_item_ids: &known_item_ids,
     };
 
     let mut servants: Vec<MasterServant> = Vec::new();
@@ -4217,6 +4410,7 @@ fn build_master_from_raw_with_jp_names(
             &ctx,
             &mut valentine_owner,
             &mut event_bonus_map,
+            &mut discovered_items,
         );
         servants.push(svt);
         servant_details.push(det);
@@ -4242,11 +4436,21 @@ fn build_master_from_raw_with_jp_names(
                 &ctx,
                 &mut valentine_owner,
                 &mut event_bonus_map,
+                &mut discovered_items,
             );
             servants.push(svt);
             servant_details.push(det);
             jp_servant_count += 1;
         }
+    }
+
+    if !discovered_items.is_empty() {
+        for item in discovered_items.into_values() {
+            if !known_item_ids.contains(&item.id) {
+                items.push(item);
+            }
+        }
+        items.sort_by_key(|x| x.id);
     }
 
     // Apply valentine_svt_id back onto equips AND ensure CE-only bond events (e.g. 80273) appear in event_bonus_map
@@ -4397,10 +4601,22 @@ pub fn load_embedded_master_seed() -> Result<(MasterData, Vec<ServantDetail>)> {
     parse_offline_master_bundle(EMBEDDED_MASTER_SEED)
 }
 
-/// Returns true when an existing local cache is strictly older than the embedded CN+JP seed
-/// (or is missing JP future-sight data), so upgrading to a newer `.exe` automatically refreshes
-/// offline/no-proxy users without ever downgrading a newer online-synced cache.
+/// Returns true if any servant detail in `details` contains populated upgrade material arrays.
+pub fn details_have_material_data(details: &[ServantDetail]) -> bool {
+    details
+        .iter()
+        .any(|d| !d.skill_materials.is_empty() || !d.ascension_materials.is_empty())
+}
+
+/// Returns true when an existing local cache should be upgraded from the embedded CN+JP seed:
+/// - Older than the embedded seed -> upgrade
+/// - Same timestamp as the embedded seed but missing JP data -> upgrade
+/// - Strictly newer than the embedded seed -> NEVER downgrade, even if optional JP data failed
+///   to fetch during the last online CN refresh (R11).
 pub fn should_upgrade_from_embedded_seed(cached: &MasterData) -> bool {
+    if cached.updated_at.as_str() > EMBEDDED_MASTER_SEED_UPDATED_AT {
+        return false;
+    }
     !cached.has_jp_data || cached.updated_at.as_str() < EMBEDDED_MASTER_SEED_UPDATED_AT
 }
 
@@ -4487,6 +4703,1487 @@ async fn fetch_optional_json_with_retry<T: serde::de::DeserializeOwned>(
         }
     }
     None
+}
+
+pub async fn fetch_class_boards(region: &str) -> Result<ClassBoardBundle> {
+    let norm_region = if region.eq_ignore_ascii_case("jp") {
+        "JP"
+    } else {
+        "CN"
+    };
+    let url = if norm_region == "JP" {
+        ATLAS_JP_CLASS_BOARD_URL
+    } else {
+        ATLAS_CN_CLASS_BOARD_URL
+    };
+    let client = reqwest::Client::builder()
+        .user_agent("FGOBondTool/0.8")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(90))
+        .build()?;
+
+    let raw_boards = fetch_required_json_with_retry::<Vec<Value>>(
+        &client,
+        url,
+        &format!("{}/nice_class_board", norm_region),
+        "拉取或解析职阶星图数据失败",
+    )
+    .await?;
+
+    let mut boards: Vec<ClassBoardData> = Vec::with_capacity(raw_boards.len());
+    for b in raw_boards {
+        let id = val_u32(b.get("id"));
+        if id == 0 {
+            continue;
+        }
+        let parent_raw = val_u32(b.get("parentClassBoardBaseId"));
+        let parent_id = if parent_raw > 0 { Some(parent_raw) } else { None };
+        let is_grand = id >= 10_000 || parent_id.is_some();
+        let name = val_str(b.get("name"));
+        let icon = val_str(b.get("icon"));
+        let classes: Vec<String> = b
+            .get("classes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let parse_items = |arr_opt: Option<&Value>| -> Vec<ClassBoardCostItem> {
+            let mut out = Vec::new();
+            if let Some(arr) = arr_opt.and_then(|v| v.as_array()) {
+                for row in arr {
+                    let amount = row.get("amount").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let item = row.get("item");
+                    let item_id = val_u32(item.and_then(|i| i.get("id")));
+                    if item_id == 0 || amount == 0 {
+                        continue;
+                    }
+                    let item_name = val_str(item.and_then(|i| i.get("name")));
+                    let item_icon = val_str(item.and_then(|i| i.get("icon")));
+                    out.push(ClassBoardCostItem {
+                        item_id,
+                        name: item_name,
+                        icon: item_icon,
+                        amount,
+                    });
+                }
+            }
+            out
+        };
+
+        let mut squares: Vec<ClassBoardSquare> = Vec::new();
+        if let Some(sq_arr) = b.get("squares").and_then(|v| v.as_array()) {
+            for sq in sq_arr {
+                let sq_id = val_u32(sq.get("id"));
+                if sq_id == 0 {
+                    continue;
+                }
+                let pos_x = sq.get("posX").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let pos_y = sq.get("posY").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let skill_type = val_str(sq.get("skillType"));
+                let flags: Vec<String> = sq
+                    .get("flags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_start = flags.iter().any(|f| f == "start");
+                let lock_obj = sq.get("lock").filter(|v| v.is_object());
+                let is_blank = flags.iter().any(|f| f == "blank")
+                    || (skill_type == "none" && lock_obj.is_none());
+                let is_lock = lock_obj.is_some();
+
+                let mut items = parse_items(sq.get("items"));
+                let mut cond_type = String::new();
+                let mut cond_num = 0u32;
+                if let Some(lk) = lock_obj {
+                    if items.is_empty() {
+                        items = parse_items(lk.get("items"));
+                    }
+                    cond_type = val_str(lk.get("condType"));
+                    cond_num = val_u32(lk.get("condNum"));
+                }
+
+                let (mut sq_name, mut sq_detail, mut sq_icon) = (
+                    String::new(),
+                    String::new(),
+                    val_str(sq.get("icon")),
+                );
+                if let Some(ts) = sq.get("targetSkill").filter(|v| v.is_object()) {
+                    sq_name = val_str(ts.get("name"));
+                    sq_detail = val_str(ts.get("detail"));
+                    if sq_icon.is_empty() {
+                        sq_icon = val_str(ts.get("icon"));
+                    }
+                } else if let Some(cs) = sq.get("targetCommandSpell").filter(|v| v.is_object()) {
+                    sq_name = val_str(cs.get("name"));
+                    sq_detail = val_str(cs.get("detail"));
+                }
+                if is_lock && sq_name.is_empty() {
+                    if let Some(torch) = items.iter().find(|it| it.item_id != 1) {
+                        sq_name = format!("{}之锁", torch.name);
+                    } else {
+                        sq_name = "星图旅程锁".to_string();
+                    }
+                }
+                if is_lock && sq_icon.is_empty() {
+                    if let Some(torch) = items.iter().find(|it| it.item_id != 1) {
+                        sq_icon = torch.icon.clone();
+                    }
+                }
+
+                squares.push(ClassBoardSquare {
+                    id: sq_id,
+                    pos_x,
+                    pos_y,
+                    icon: sq_icon,
+                    skill_type,
+                    is_start,
+                    is_lock,
+                    is_blank,
+                    name: sq_name,
+                    detail: sq_detail,
+                    items,
+                    cond_type,
+                    cond_num,
+                });
+            }
+        }
+
+        let mut lines: Vec<ClassBoardLine> = Vec::new();
+        if let Some(l_arr) = b.get("lines").and_then(|v| v.as_array()) {
+            for ln in l_arr {
+                let lid = val_u32(ln.get("id"));
+                let prev_id = val_u32(ln.get("prevSquareId"));
+                let next_id = val_u32(ln.get("nextSquareId"));
+                if prev_id > 0 && next_id > 0 {
+                    lines.push(ClassBoardLine {
+                        id: lid,
+                        prev_square_id: prev_id,
+                        next_square_id: next_id,
+                    });
+                }
+            }
+        }
+
+        boards.push(ClassBoardData {
+            id,
+            parent_id,
+            is_grand,
+            name,
+            icon,
+            classes,
+            squares,
+            lines,
+        });
+    }
+
+    boards.sort_by_key(|b| b.id);
+    Ok(ClassBoardBundle {
+        region: norm_region.to_string(),
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        boards,
+    })
+}
+
+fn normalize_jp_kanji_to_sc(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        let mapped = match c {
+            '\u{3000}' => ' ',
+            '０'..='９' => char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c),
+            'Ａ'..='Ｚ' => char::from_u32((c as u32) - ('Ａ' as u32) + ('A' as u32)).unwrap_or(c),
+            'ａ'..='ｚ' => char::from_u32((c as u32) - ('ａ' as u32) + ('a' as u32)).unwrap_or(c),
+            '喚' => '唤',
+            '記' => '记',
+            '開' => '开',
+            '復' => '复',
+            '複' => '复',
+            '準' => '准',
+            '備' => '备',
+            '場' => '场',
+            '戦' => '战',
+            '闘' => '斗',
+            '剣' => '剑',
+            '槍' => '枪',
+            '騎' => '骑',
+            '術' => '术',
+            '殺' => '杀',
+            '獣' => '兽',
+            '聖' => '圣',
+            '霊' => '灵',
+            '禮' => '礼',
+            '伝' => '传',
+            '説' => '说',
+            '弾' => '弹',
+            '節' => '节',
+            '編' => '编',
+            '後' => '后',
+            '対' => '对',
+            '応' => '应',
+            '総' => '总',
+            '終' => '终',
+            '関' => '关',
+            '連' => '连',
+            '続' => '续',
+            '満' => '满',
+            '萬' => '万',
+            '億' => '亿',
+            '華' => '华',
+            '麗' => '丽',
+            '輝' => '辉',
+            '暁' => '晓',
+            '桜' => '樱',
+            '夢' => '梦',
+            '竜' | '龍' => '龙',
+            '姫' => '姬',
+            '嬢' => '娘',
+            '國' => '国',
+            '楽' => '乐',
+            '園' => '园',
+            '館' => '馆',
+            '島' => '岛',
+            '黒' => '黑',
+            '蒼' => '苍',
+            '紅' => '红',
+            '銀' => '银',
+            '鉄' => '铁',
+            '鋼' => '钢',
+            '鐘' => '钟',
+            '鏡' => '镜',
+            '異' => '异',
+            '聞' => '闻',
+            '帯' => '带',
+            '響' => '响',
+            '層' => '层',
+            '圏' => '圈',
+            '時' => '时',
+            '間' => '间',
+            '現' => '现',
+            '実' => '实',
+            '済' => '济',
+            '強' => '强',
+            '変' => '变',
+            '転' => '转',
+            '輪' => '轮',
+            '廻' => '回',
+            '帰' => '归',
+            '還' => '还',
+            '選' => '选',
+            '抜' => '拔',
+            '別' => '别',
+            '種' => '种',
+            '類' => '类',
+            '級' => '级',
+            '階' => '阶',
+            '贈' => '赠',
+            '賞' => '赏',
+            '報' => '报',
+            '換' => '换',
+            '買' => '买',
+            '売' => '卖',
+            '歳' => '岁',
+            '週' => '周',
+            '暦' | '歴' => '历',
+            '録' => '录',
+            '書' => '书',
+            '絵' => '绘',
+            '語' => '语',
+            '話' => '话',
+            '談' => '谈',
+            '詩' => '诗',
+            '劇' => '剧',
+            '愛' => '爱',
+            '縁' => '缘',
+            '絆' => '绊',
+            '結' => '结',
+            '約' => '约',
+            '願' => '愿',
+            '罰' => '罚',
+            '審' => '审',
+            '決' => '决',
+            '滅' => '灭',
+            '創' => '创',
+            '設' => '设',
+            '計' => '计',
+            '図' => '图',
+            '鑑' => '鉴',
+            '証' => '证',
+            '験' => '验',
+            '試' => '试',
+            '進' => '进',
+            '撃' => '击',
+            '討' => '讨',
+            '陣' => '阵',
+            '営' => '营',
+            '産' => '产',
+            '業' => '业',
+            '働' | '動' => '动',
+            '機' => '机',
+            '構' => '构',
+            '築' => '筑',
+            '製' => '制',
+            '飛' => '飞',
+            '鳥' => '鸟',
+            '鳳' => '凤',
+            '風' => '风',
+            '雲' => '云',
+            '電' => '电',
+            '東' => '东',
+            '門' => '门',
+            '窓' => '窗',
+            '発' | '髪' => '发',
+            '読' => '读',
+            '観' => '观',
+            '覧' => '览',
+            '見' => '见',
+            '長' => '长',
+            '張' => '张',
+            '広' => '广',
+            '拡' => '扩',
+            '増' => '增',
+            '減' => '减',
+            '軽' => '轻',
+            '來' => '来',
+            '訪' => '访',
+            '達' => '达',
+            '運' => '运',
+            '導' => '导',
+            '無' => '无',
+            '盡' => '尽',
+            '絶' => '绝',
+            '極' => '极',
+            '遠' => '远',
+            '栄' => '荣',
+            '譽' => '誉',
+            '誇' => '夸',
+            '讃' | '賛' => '赞',
+            '賀' => '贺',
+            '覚' => '觉',
+            '涙' => '泪',
+            '顔' => '颜',
+            '銅' => '铜',
+            '鉛' => '铅',
+            '鉱' => '矿',
+            '錬' => '炼',
+            '鍛' => '锻',
+            '鋳' => '铸',
+            '薬' => '药',
+            '葉' => '叶',
+            '樹' => '树',
+            '蓮' => '莲',
+            '馬' => '马',
+            '車' => '车',
+            '艦' => '舰',
+            '橋' => '桥',
+            '郷' => '乡',
+            '頭' => '头',
+            '體' => '体',
+            '臓' => '脏',
+            '線' => '线',
+            '糸' => '丝',
+            '織' => '织',
+            '縫' => '缝',
+            '網' => '网',
+            '縄' => '绳',
+            '紋' => '纹',
+            '陽' => '阳',
+            '陰' => '阴',
+            '陸' => '陆',
+            '険' => '险',
+            '隠' => '隐',
+            '隣' => '邻',
+            '隨' => '随',
+            '隊' => '队',
+            '際' => '际',
+            '雑' => '杂',
+            '離' => '离',
+            '難' => '难',
+            '雙' => '双',
+            '隻' => '只',
+            '題' => '题',
+            '頂' => '顶',
+            '項' => '项',
+            '順' => '顺',
+            '領' => '领',
+            '預' => '预',
+            '飾' => '饰',
+            '飲' => '饮',
+            '飯' => '饭',
+            '飼' => '饲',
+            '養' => '养',
+            '鳴' => '鸣',
+            '鶏' => '鸡',
+            '鶴' => '鹤',
+            '鷹' => '鹰',
+            '魚' => '鱼',
+            '鯨' => '鲸',
+            '鱗' => '鳞',
+            '點' => '点',
+            '黨' => '党',
+            '斉' => '齐',
+            '斎' => '斋',
+            '歯' => '齿',
+            '齢' => '龄',
+            '処' => '处',
+            '単' => '单',
+            '厳' => '严',
+            '団' => '团',
+            '囲' => '围',
+            '圧' => '压',
+            '壊' => '坏',
+            '壇' => '坛',
+            '奨' => '奖',
+            '寶' => '宝',
+            '寫' => '写',
+            '寛' => '宽',
+            '専' => '专',
+            '將' => '将',
+            '屬' => '属',
+            '峽' => '峡',
+            '嵐' => '岚',
+            '巌' => '岩',
+            '巣' => '巢',
+            '巻' => '卷',
+            '幣' => '币',
+            '庁' => '厅',
+            '廃' => '废',
+            '彌' => '弥',
+            '當' => '当',
+            '従' => '从',
+            '徳' => '德',
+            '徹' => '彻',
+            '悪' => '恶',
+            '恵' => '惠',
+            '態' => '态',
+            '慣' => '惯',
+            '慶' => '庆',
+            '憂' => '忧',
+            '憐' => '怜',
+            '憑' => '凭',
+            '憲' => '宪',
+            '懐' => '怀',
+            '懸' => '悬',
+            '戯' => '戏',
+            '択' => '择',
+            '拠' => '据',
+            '挙' => '举',
+            '捜' => '搜',
+            '掲' => '揭',
+            '揺' => '摇',
+            '擁' => '拥',
+            '擬' => '拟',
+            '數' => '数',
+            '敵' => '敌',
+            '斬' => '斩',
+            '斷' => '断',
+            '舊' => '旧',
+            '昼' => '昼',
+            '晩' => '晚',
+            '會' => '会',
+            '権' => '权',
+            '條' => '条',
+            '様' => '样',
+            '標' => '标',
+            '欄' => '栏',
+            '歓' => '欢',
+            '歩' => '步',
+            '殘' => '残',
+            '殻' => '壳',
+            '毎' => '每',
+            '気' | '氣' => '气',
+            '沢' => '泽',
+            '浄' => '净',
+            '淺' => '浅',
+            '浜' => '滨',
+            '涼' => '凉',
+            '渓' => '溪',
+            '渦' => '涡',
+            '測' => '测',
+            '湧' => '涌',
+            '湯' => '汤',
+            '灣' => '湾',
+            '漁' => '渔',
+            '漢' => '汉',
+            '漸' => '渐',
+            '潔' => '洁',
+            '潤' => '润',
+            '濁' => '浊',
+            '濃' => '浓',
+            '焼' => '烧',
+            '煙' => '烟',
+            '熱' => '热',
+            '燈' => '灯',
+            '燭' => '烛',
+            '爐' => '炉',
+            '為' => '为',
+            '犠' => '牺',
+            '獨' => '独',
+            '猟' => '猎',
+            '獄' => '狱',
+            '獅' => '狮',
+            '獲' => '获',
+            '環' => '环',
+            '畫' => '画',
+            '盤' => '盘',
+            '眞' => '真',
+            '砲' => '炮',
+            '確' => '确',
+            '礎' => '础',
+            '禍' => '祸',
+            '穀' => '谷',
+            '穏' => '稳',
+            '窮' => '穷',
+            '競' => '竞',
+            '筆' => '笔',
+            '範' => '范',
+            '簡' => '简',
+            '籠' => '笼',
+            '紀' => '纪',
+            '納' => '纳',
+            '純' => '纯',
+            '紙' => '纸',
+            '紛' => '纷',
+            '細' => '细',
+            '組' => '组',
+            '経' => '经',
+            '絡' => '络',
+            '給' => '给',
+            '統' => '统',
+            '継' => '继',
+            '維' => '维',
+            '綱' => '纲',
+            '緑' => '绿',
+            '緒' => '绪',
+            '練' => '练',
+            '縛' => '缚',
+            '縦' => '纵',
+            '縮' => '缩',
+            '績' => '绩',
+            '繊' => '纤',
+            '羅' => '罗',
+            '義' => '义',
+            '習' => '习',
+            '聴' => '听',
+            '職' => '职',
+            '脈' => '脉',
+            '脳' => '脑',
+            '膚' => '肤',
+            '臨' => '临',
+            '興' => '兴',
+            '舎' => '舍',
+            '艶' => '艳',
+            '荘' => '庄',
+            '蓋' => '盖',
+            '蔵' => '藏',
+            '薦' => '荐',
+            '藍' => '蓝',
+            '蘭' => '兰',
+            '虜' => '虏',
+            '蛍' => '萤',
+            '衆' => '众',
+            '衛' => '卫',
+            '衝' => '冲',
+            '襲' => '袭',
+            '裏' => '里',
+            '補' => '补',
+            '規' => '规',
+            '視' => '视',
+            '親' => '亲',
+            '訳' => '译',
+            '評' => '评',
+            '詞' => '词',
+            '詠' => '咏',
+            '詳' => '详',
+            '誌' => '志',
+            '認' => '认',
+            '誕' => '诞',
+            '誘' => '诱',
+            '誠' => '诚',
+            '誤' => '误',
+            '課' => '课',
+            '調' => '调',
+            '請' => '请',
+            '論' => '论',
+            '諸' => '诸',
+            '謎' => '谜',
+            '講' => '讲',
+            '謝' => '谢',
+            '識' => '识',
+            '譜' => '谱',
+            '議' => '议',
+            '譲' => '让',
+            '護' => '护',
+            '豊' => '丰',
+            '貝' => '贝',
+            '貞' => '贞',
+            '負' => '负',
+            '財' => '财',
+            '貢' => '贡',
+            '貧' => '贫',
+            '貨' => '货',
+            '販' => '贩',
+            '貫' => '贯',
+            '責' => '责',
+            '貴' => '贵',
+            '費' => '费',
+            '資' => '资',
+            '賊' => '贼',
+            '賓' => '宾',
+            '賜' => '赐',
+            '賢' => '贤',
+            '賦' => '赋',
+            '質' => '质',
+            '購' => '购',
+            '跡' => '迹',
+            '躍' => '跃',
+            '軌' => '轨',
+            '軍' => '军',
+            '載' => '载',
+            '輩' => '辈',
+            '輸' => '输',
+            '轟' => '轰',
+            '農' => '农',
+            '辺' => '边',
+            '遅' => '迟',
+            '遊' => '游',
+            '過' => '过',
+            '違' => '违',
+            '適' => '适',
+            '遷' => '迁',
+            '遺' => '遗',
+            '郵' => '邮',
+            '酔' => '醉',
+            '醜' => '丑',
+            '釈' => '释',
+            '針' => '针',
+            '鈴' => '铃',
+            '銃' => '铳',
+            '銘' => '铭',
+            '銭' => '钱',
+            '鋭' => '锐',
+            '錠' => '锭',
+            '錦' => '锦',
+            '錯' => '错',
+            '鍵' => '键',
+            '鎌' => '镰',
+            '鎖' => '锁',
+            '鎮' => '镇',
+            '閉' => '闭',
+            '閣' => '阁',
+            '閲' => '阅',
+            '闇' => '暗',
+            '陳' => '陈',
+            '隷' => '隶',
+            '霧' => '雾',
+            '韻' => '韵',
+            '頼' => '赖',
+            '額' => '额',
+            '顕' => '显',
+            '顧' => '顾',
+            '飢' => '饥',
+            '飽' => '饱',
+            '餅' => '饼',
+            '餓' => '饿',
+            '駆' => '驱',
+            '駒' => '驹',
+            '騒' => '骚',
+            '騰' => '腾',
+            '驚' => '惊',
+            '鮮' => '鲜',
+            '亀' => '龟',
+            _ => c,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn canonical_class_name(raw_token: &str) -> Option<&'static str> {
+    let t = raw_token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    match t {
+        "セイバー" => return Some("Saber"),
+        "アーチャー" => return Some("Archer"),
+        "ランサー" => return Some("Lancer"),
+        "ライダー" => return Some("Rider"),
+        "キャスター" => return Some("Caster"),
+        "アサシン" => return Some("Assassin"),
+        "バーサーカー" => return Some("Berserker"),
+        "ルーラー" => return Some("Ruler"),
+        "アヴェンジャー" | "アベンジャー" => return Some("Avenger"),
+        "アルターエゴ" => return Some("AlterEgo"),
+        "ムーンキャンサー" => return Some("MoonCancer"),
+        "フォーリナー" => return Some("Foreigner"),
+        "プリテンダー" => return Some("Pretender"),
+        "ビースト" => return Some("Beast"),
+        "シールダー" => return Some("Shielder"),
+        _ => {}
+    }
+    let lower = t.to_ascii_lowercase();
+    match lower.as_str() {
+        "saber" => Some("Saber"),
+        "archer" => Some("Archer"),
+        "lancer" => Some("Lancer"),
+        "rider" => Some("Rider"),
+        "caster" => Some("Caster"),
+        "assassin" => Some("Assassin"),
+        "berserker" => Some("Berserker"),
+        "ruler" => Some("Ruler"),
+        "avenger" => Some("Avenger"),
+        "alterego" | "alter ego" | "alter_ego" | "alter-ego" => Some("AlterEgo"),
+        "mooncancer" | "moon cancer" | "moon_cancer" | "moon-cancer" => Some("MoonCancer"),
+        "foreigner" => Some("Foreigner"),
+        "pretender" => Some("Pretender"),
+        "beast" => Some("Beast"),
+        "shielder" => Some("Shielder"),
+        _ => None,
+    }
+}
+
+/// Layer 2: Standardize all 15 class parentheticals (`(...)`, `（...）`, `〔...〕`) into CN English class names
+/// such as `(Saber)`, `(Archer)`, `(AlterEgo)`, `(MoonCancer)`, `(Shielder)`.
+fn standardize_class_parentheticals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next_open = rest
+            .char_indices()
+            .find(|&(_, ch)| ch == '(' || ch == '（' || ch == '〔');
+        let Some((open_idx, open_ch)) = next_open else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..open_idx]);
+        let close_ch = match open_ch {
+            '(' => ')',
+            '（' => '）',
+            '〔' => '〕',
+            _ => unreachable!(),
+        };
+        let after_open = &rest[open_idx + open_ch.len_utf8()..];
+        let Some(close_rel) = after_open.find(close_ch) else {
+            out.push(open_ch);
+            rest = after_open;
+            continue;
+        };
+        let inner = &after_open[..close_rel];
+        if let Some(std_cls) = canonical_class_name(inner) {
+            out.push('(');
+            out.push_str(std_cls);
+            out.push(')');
+        } else {
+            // Also support multi-class combinations like (セイバー・アーチャー) or (セイバー＆ランサー)
+            let sep_opt = if inner.contains('・') {
+                Some('・')
+            } else if inner.contains('＆') {
+                Some('＆')
+            } else if inner.contains('、') {
+                Some('、')
+            } else if inner.contains('/') {
+                Some('/')
+            } else {
+                None
+            };
+            let replaced_multi = sep_opt.and_then(|sep| {
+                let parts: Vec<&str> = inner.split(sep).collect();
+                if parts.len() >= 2 && parts.iter().all(|p| canonical_class_name(p).is_some()) {
+                    let mapped: Vec<&str> = parts
+                        .iter()
+                        .filter_map(|p| canonical_class_name(p))
+                        .collect();
+                    Some(format!("({})", mapped.join(&sep.to_string())))
+                } else {
+                    None
+                }
+            });
+            if let Some(multi) = replaced_multi {
+                out.push_str(&multi);
+            } else {
+                out.push(open_ch);
+                out.push_str(inner);
+                out.push(close_ch);
+            }
+        }
+        rest = &after_open[close_rel + close_ch.len_utf8()..];
+    }
+    out
+}
+
+fn split_bracket_suffix(name: &str) -> (&str, Option<&str>) {
+    for (open, close) in [('〔', '〕'), ('(', ')'), ('（', '）')] {
+        if let Some(idx) = name.find(open) {
+            let after = &name[idx + open.len_utf8()..];
+            if let Some(end_idx) = after.rfind(close) {
+                let base = name[..idx].trim();
+                let suffix = after[..end_idx].trim();
+                if !base.is_empty() && !suffix.is_empty() {
+                    return (base, Some(suffix));
+                }
+            }
+        }
+    }
+    (name.trim(), None)
+}
+
+fn derive_servant_short_aliases(jp_name: &str, cn_name: &str) -> Vec<(String, String)> {
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    let (jp_base, jp_suffix) = split_bracket_suffix(jp_name);
+    let (cn_base, cn_suffix) = split_bracket_suffix(cn_name);
+
+    let cn_first = cn_base
+        .split(['·', '・', '=', '＝'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cn_base);
+
+    if let Some(jp_first) = jp_base.split('・').next().map(str::trim) {
+        if jp_first != jp_base && jp_first.chars().count() >= 2 {
+            if let Some(jsuf) = jp_suffix {
+                let csuf_rendered = cn_suffix
+                    .map(|cs| format!("{}〔{}〕", cn_first, cs))
+                    .unwrap_or_else(|| cn_name.to_string());
+                aliases.push((format!("{}〔{}〕", jp_first, jsuf), csuf_rendered.clone()));
+                aliases.push((format!("{}({})", jp_first, jsuf), csuf_rendered.clone()));
+                aliases.push((format!("{}（{}）", jp_first, jsuf), csuf_rendered));
+            }
+            if jp_suffix.is_none() {
+                aliases.push((jp_first.to_string(), cn_first.to_string()));
+            }
+        }
+    }
+
+    if let Some((jp_left, jp_right)) = jp_base.split_once(['=', '＝']) {
+        let jl = jp_left.trim();
+        let jr = jp_right.trim();
+        if jr.chars().count() >= 2 {
+            let cn_right = cn_base
+                .split(['·', '・', '=', '＝'])
+                .last()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cn_base);
+            aliases.push((jr.to_string(), cn_right.to_string()));
+        }
+        if jl.chars().count() >= 2 {
+            aliases.push((jl.to_string(), cn_first.to_string()));
+        }
+    }
+
+    if let Some(jsuf) = jp_suffix {
+        aliases.push((format!("{}({})", jp_base, jsuf), cn_name.to_string()));
+        aliases.push((format!("{}（{}）", jp_base, jsuf), cn_name.to_string()));
+    }
+
+    aliases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    aliases
+}
+
+/// Returns true if `ch` is a Japanese Katakana character or prolonged sound mark (`ー`).
+/// Used to enforce word-boundary checks so short katakana names/terms (e.g. `ヴァン`, `カルデア`)
+/// never corrupt unrelated katakana words (`サーヴァント`, `カルデアン`).
+fn is_katakana_word_char(ch: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&ch) || ch == 'ー'
+}
+
+/// Replace occurrences of `needle` with `replacement` while preventing mid-word katakana splits
+/// when `needle` starts or ends with a katakana character.
+fn replace_katakana_bounded(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !input.contains(needle) {
+        return input.to_string();
+    }
+    let check_left = needle.chars().next().map(is_katakana_word_char).unwrap_or(false);
+    let check_right = needle.chars().last().map(is_katakana_word_char).unwrap_or(false);
+    if !check_left && !check_right {
+        return input.replace(needle, replacement);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        let left_blocked = check_left
+            && input[..start]
+                .chars()
+                .next_back()
+                .map(is_katakana_word_char)
+                .unwrap_or(false);
+        let right_blocked = check_right
+            && input[end..]
+                .chars()
+                .next()
+                .map(is_katakana_word_char)
+                .unwrap_or(false);
+        out.push_str(&input[cursor..start]);
+        if left_blocked || right_blocked {
+            out.push_str(needle);
+        } else {
+            out.push_str(replacement);
+        }
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Layer 3b: Built-in FGO high-frequency event/gacha template phrases (ordered longest-first).
+fn apply_gacha_template_phrases(input: &str) -> String {
+    const TEMPLATES: &[(&str, &str)] = &[
+        ("ピックアップ召喚(日替り)", "推荐召唤(每日替换)"),
+        ("ピックアップ召喚（日替り）", "推荐召唤(每日替换)"),
+        ("ピックアップ召喚(日替わり)", "推荐召唤(每日替换)"),
+        ("ピックアップ召喚（日替わり）", "推荐召唤(每日替换)"),
+        ("ピックアップ2召喚", "推荐召唤2"),
+        ("ピックアップ3召喚", "推荐召唤3"),
+        ("ピックアップ4召喚", "推荐召唤4"),
+        ("ピックアップ5召喚", "推荐召唤5"),
+        ("ピックアップ召喚", "推荐召唤"),
+        ("ピックアップ2", "推荐2"),
+        ("ピックアップ3", "推荐3"),
+        ("ピックアップ4", "推荐4"),
+        ("ピックアップ5", "推荐5"),
+        ("ピックアップ", "推荐"),
+        ("デスティニーオーダー召喚", "命运召唤"),
+        ("デスティニーオーダー", "命运召唤"),
+        ("スタートダッシュ召喚", "新手启程召唤"),
+        ("スタートダッシュ", "新手启程"),
+        ("ステップアップ召喚", "阶梯召唤"),
+        ("ステップアップ", "阶梯"),
+        ("フレンドポイント召喚", "友情点召唤"),
+        ("ストーリー召喚", "剧情召唤"),
+        ("クラス別召喚", "职阶别召唤"),
+        ("クラス別", "职阶别"),
+        ("福袋召喚", "福袋召唤"),
+        ("期間限定", "期间限定"),
+        ("開幕直前", "开幕前夕"),
+        ("開幕記念", "开幕纪念"),
+        ("配信開始記念", "配信纪念"),
+        ("リリース記念", "实装纪念"),
+        ("開催記念", "举办纪念"),
+        ("放送記念", "播出纪念"),
+        ("公演記念", "公演纪念"),
+        ("公開記念", "上映纪念"),
+        ("復刻版", "复刻版"),
+        ("復刻", "复刻"),
+        ("記念", "纪念"),
+        ("開催", "举办"),
+        ("日替わり", "每日替换"),
+        ("日替り", "每日替换"),
+        ("コラボレーションイベント", "联动活动"),
+        ("コラボレーション", "联动"),
+        ("コラボ", "联动"),
+        ("ボーイズコレクション", "男性精选"),
+        ("アドバンスドクエスト", "进阶关卡"),
+        ("メインクエスト", "主线关卡"),
+        ("フリークエスト", "自由关卡"),
+        ("強化クエスト", "强化关卡"),
+        ("幕間の物語", "幕间物语"),
+        ("聖杯戦線", "圣杯战线"),
+        ("ログインボーナス", "登录奖励"),
+        ("キャンペーン", "活动"),
+        ("イベント", "活动"),
+        ("スペシャル", "特别"),
+        ("アニバーサリー", "周年"),
+        ("サーヴァント", "从者"),
+        ("コマンドコード", "指令纹章"),
+        ("クエスト", "关卡"),
+        ("カルデア", "迦勒底"),
+        ("マスター", "御主"),
+        ("ミッション", "任务"),
+        ("ショップ", "商店"),
+        ("ガチャ", "卡池"),
+        ("クリア", "通关"),
+        ("ブロック", "赛区"),
+        ("アニメーション", "动画"),
+        ("アニメ", "动画"),
+        ("お正月", "新年"),
+        ("はじめまして", "初次见面"),
+        ("セイバークラス", "Saber职阶"),
+        ("アーチャークラス", "Archer职阶"),
+        ("ランサークラス", "Lancer职阶"),
+        ("ライダークラス", "Rider职阶"),
+        ("キャスタークラス", "Caster职阶"),
+        ("アサシンクラス", "Assassin职阶"),
+        ("バーサーカークラス", "Berserker职阶"),
+        ("ルーラークラス", "Ruler职阶"),
+        ("アヴェンジャークラス", "Avenger职阶"),
+        ("アルターエゴクラス", "AlterEgo职阶"),
+        ("ムーンキャンサークラス", "MoonCancer职阶"),
+        ("フォーリナークラス", "Foreigner职阶"),
+        ("プリテンダークラス", "Pretender职阶"),
+        ("ビーストクラス", "Beast职阶"),
+        ("シールダークラス", "Shielder职阶"),
+        ("セイバー", "Saber"),
+        ("アーチャー", "Archer"),
+        ("ランサー", "Lancer"),
+        ("ライダー", "Rider"),
+        ("キャスター", "Caster"),
+        ("アサシン", "Assassin"),
+        ("バーサーカー", "Berserker"),
+        ("ルーラー", "Ruler"),
+        ("アヴェンジャー", "Avenger"),
+        ("アルターエゴ", "AlterEgo"),
+        ("ムーンキャンサー", "MoonCancer"),
+        ("フォーリナー", "Foreigner"),
+        ("プリテンダー", "Pretender"),
+        ("ビースト", "Beast"),
+        ("シールダー", "Shielder"),
+        ("バレンタイン", "情人节"),
+        ("ホワイトデー", "白色情人节"),
+        ("ニューイヤー", "新春"),
+        ("クリスマス", "圣诞节"),
+        ("ハロウィン", "万圣节"),
+        ("サマー", "泳装"),
+        ("水着", "泳装"),
+        ("オルタ", "Alter"),
+        ("リリィ", "Lily"),
+        ("サンタ", "圣诞"),
+        ("エクストラ", "Extra"),
+        ("三騎士", "上三骑"),
+        ("四騎士", "下四骑"),
+        ("男女別", "男女别"),
+        ("前編", "前篇"),
+        ("後編", "后篇"),
+        ("先行登場", "先行登场"),
+        ("新登場", "新登场"),
+        ("聖晶石", "圣晶石"),
+        ("確定", "保底"),
+        ("有償", "付费"),
+        ("無料", "免费"),
+        ("召喚", "召唤"),
+    ];
+
+    let mut out = input.to_string();
+    for (jp, cn) in TEMPLATES {
+        if out.contains(jp) {
+            out = replace_katakana_bounded(&out, jp, cn);
+        }
+    }
+    out
+}
+
+fn normalize_fullwidth_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '０'..='９' | '＝' | '－' => {
+                char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
+            }
+            // Atlas JP gacha banners frequently use halfwidth katakana middle dot (U+FF65)
+            // whereas JP basic_servant names use fullwidth middle dot (U+30FB)
+            '\u{FF65}' => '・',
+            '\u{3000}' => ' ',
+            _ => ch,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn collapse_extra_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.trim().chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+struct GachaBannerTranslator {
+    /// svtId -> (jp_name, cn_name)
+    svt_names: HashMap<u32, (String, String)>,
+    /// Global exact JP servant name -> CN name, sorted longest JP name first
+    exact_servant_pairs: Vec<(String, String)>,
+    /// Collision-free global short JP servant name (len >= 3) -> CN short name, longest first
+    short_servant_pairs: Vec<(String, String)>,
+    /// gacha_terms from jp_names.json (+ cloud overlay), longest first
+    gacha_terms: Vec<(String, String)>,
+}
+
+impl GachaBannerTranslator {
+    fn from_sources(
+        jp_servants: &[(u32, String)],
+        cn_servants: &[(u32, String)],
+        true_names: &HashMap<String, String>,
+        jp_names: &JpNamesCatalog,
+    ) -> Self {
+        let mut cn_by_id: HashMap<u32, String> = HashMap::new();
+        for (id, name) in cn_servants {
+            if *id > 0 && !name.trim().is_empty() {
+                cn_by_id.insert(*id, name.trim().to_string());
+            }
+        }
+        for (id_str, name) in true_names {
+            if let Ok(id) = id_str.parse::<u32>() {
+                if !name.trim().is_empty() {
+                    cn_by_id.insert(id, name.trim().to_string());
+                }
+            }
+        }
+        for (id_str, name) in &jp_names.servants {
+            if let Ok(id) = id_str.parse::<u32>() {
+                if !name.trim().is_empty() {
+                    cn_by_id.insert(id, name.trim().to_string());
+                }
+            }
+        }
+
+        let mut svt_names: HashMap<u32, (String, String)> = HashMap::new();
+        let mut exact_map: HashMap<String, String> = HashMap::new();
+        let mut short_candidates: HashMap<String, Option<String>> = HashMap::new();
+
+        for (id, raw_jp) in jp_servants {
+            let jp_norm = normalize_fullwidth_ascii(raw_jp.trim());
+            let jp = jp_norm.as_str();
+            if *id == 0 || jp.is_empty() {
+                continue;
+            }
+            let Some(cn) = cn_by_id.get(id) else {
+                continue;
+            };
+            if cn.is_empty() {
+                continue;
+            }
+            svt_names.insert(*id, (jp.to_string(), cn.clone()));
+            exact_map.entry(jp.to_string()).or_insert_with(|| cn.clone());
+
+            // Derive bracketed short forms (e.g. アルトリア〔オルタ〕) and collision-free first-token aliases
+            let (jp_base, jp_suffix) = split_bracket_suffix(jp);
+            let (cn_base, cn_suffix) = split_bracket_suffix(cn);
+            if let Some(jp_first) = jp_base.split('・').next().map(str::trim) {
+                if jp_first != jp_base && !jp_first.is_empty() {
+                    let cn_first = cn_base
+                        .split(['·', '・'])
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(cn_base);
+                    if let Some(jsuf) = jp_suffix {
+                        let rendered = cn_suffix
+                            .map(|cs| format!("{}〔{}〕", cn_first, cs))
+                            .unwrap_or_else(|| cn.clone());
+                        exact_map
+                            .entry(format!("{}〔{}〕", jp_first, jsuf))
+                            .or_insert(rendered);
+                    }
+                    if jp_first.chars().count() >= 3 && jp_first != cn_first {
+                        short_candidates
+                            .entry(jp_first.to_string())
+                            .and_modify(|slot| {
+                                if slot.as_deref() != Some(cn_first) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(cn_first.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut exact_servant_pairs: Vec<(String, String)> = exact_map
+            .into_iter()
+            .filter(|(j, c)| !j.is_empty() && !c.is_empty() && j != c)
+            .collect();
+        exact_servant_pairs.sort_by(|a, b| {
+            b.0.chars()
+                .count()
+                .cmp(&a.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let exact_keys: HashSet<&str> = exact_servant_pairs
+            .iter()
+            .map(|(j, _)| j.as_str())
+            .collect();
+        let mut short_servant_pairs: Vec<(String, String)> = short_candidates
+            .into_iter()
+            .filter_map(|(j, c_opt)| {
+                let c = c_opt?;
+                if exact_keys.contains(j.as_str()) || j == c {
+                    None
+                } else {
+                    Some((j, c))
+                }
+            })
+            .collect();
+        short_servant_pairs.sort_by(|a, b| {
+            b.0.chars()
+                .count()
+                .cmp(&a.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut gacha_terms: Vec<(String, String)> = jp_names
+            .gacha_terms
+            .iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+            .map(|(k, v)| (normalize_fullwidth_ascii(k), v.clone()))
+            .collect();
+        gacha_terms.sort_by(|a, b| {
+            b.0.chars()
+                .count()
+                .cmp(&a.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        Self {
+            svt_names,
+            exact_servant_pairs,
+            short_servant_pairs,
+            gacha_terms,
+        }
+    }
+
+    fn translate(&self, raw_jp: &str, featured_svt_ids: &[u32]) -> String {
+        if raw_jp.trim().is_empty() {
+            return raw_jp.to_string();
+        }
+        let mut out = normalize_fullwidth_ascii(raw_jp);
+
+        // Layer 1a: Exact replacement for featured servants first (longest JP name first)
+        let mut featured_matched: HashSet<u32> = HashSet::new();
+        let mut featured_pairs: Vec<(u32, &str, &str)> = featured_svt_ids
+            .iter()
+            .filter_map(|id| {
+                self.svt_names
+                    .get(id)
+                    .map(|(jp, cn)| (*id, jp.as_str(), cn.as_str()))
+            })
+            .collect();
+        featured_pairs.sort_by(|a, b| b.1.chars().count().cmp(&a.1.chars().count()));
+        for (svt_id, jp_name, cn_name) in &featured_pairs {
+            if !jp_name.is_empty() && out.contains(*jp_name) {
+                let next = replace_katakana_bounded(&out, jp_name, cn_name);
+                if next != out {
+                    out = next;
+                    featured_matched.insert(*svt_id);
+                }
+            }
+        }
+
+        // Layer 1b: Global exact JP servant name replacement (longest first, katakana boundary safe)
+        for (jp_name, cn_name) in &self.exact_servant_pairs {
+            if out.contains(jp_name.as_str()) {
+                out = replace_katakana_bounded(&out, jp_name.as_str(), cn_name.as_str());
+            }
+        }
+
+        // Protect common FGO katakana nouns before short-alias fallbacks so short names (e.g. `ヴァン`)
+        // can never split words like `サーヴァント` into `サー梵高ト`.
+        out = replace_katakana_bounded(&out, "サーヴァント", "从者");
+
+        // Layer 1c: Featured / single-main-rateup alias & short-name fallback (katakana boundary safe)
+        for (svt_id, jp_name, cn_name) in &featured_pairs {
+            if featured_matched.contains(svt_id) {
+                continue;
+            }
+            for (jp_alias, cn_alias) in derive_servant_short_aliases(jp_name, cn_name) {
+                if jp_alias.chars().count() >= 2 && out.contains(&jp_alias) {
+                    let next = replace_katakana_bounded(&out, &jp_alias, &cn_alias);
+                    if next != out {
+                        out = next;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Layer 1d: Collision-free global short servant name fallback (len >= 3, longest first, katakana boundary safe)
+        for (jp_short, cn_short) in &self.short_servant_pairs {
+            if out.contains(jp_short.as_str()) {
+                out = replace_katakana_bounded(&out, jp_short.as_str(), cn_short.as_str());
+            }
+        }
+
+        // Layer 2: Standardize all 15 class parentheticals to CN English class names
+        out = standardize_class_parentheticals(&out);
+
+        // Layer 3a: Longest-match gacha_terms dictionary from jp_names.json (+ cloud overlay, katakana boundary safe)
+        for (jp_term, cn_term) in &self.gacha_terms {
+            if out.contains(jp_term.as_str()) {
+                out = replace_katakana_bounded(&out, jp_term.as_str(), cn_term.as_str());
+            }
+        }
+
+        // Layer 3b: High-frequency FGO event/gacha template phrases
+        out = apply_gacha_template_phrases(&out);
+
+        // Layer 3c: Kyujitai / Japanese kanji -> Simplified Chinese normalization
+        out = normalize_jp_kanji_to_sc(&out);
+
+        collapse_extra_spaces(&out)
+    }
+}
+
+fn extract_basic_servant_names(raw: &[Value]) -> Vec<(u32, String)> {
+    raw.iter()
+        .filter_map(|v| {
+            let id = val_u32(v.get("id"));
+            let name = val_str(v.get("name"));
+            if id > 0 && !name.trim().is_empty() {
+                Some((id, name))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub async fn fetch_gacha_banners(region: &str) -> Result<GachaBannerBundle> {
+    let norm_region = if region.eq_ignore_ascii_case("jp") {
+        "JP"
+    } else {
+        "CN"
+    };
+    let url = if norm_region == "JP" {
+        ATLAS_JP_GACHA_URL
+    } else {
+        ATLAS_CN_GACHA_URL
+    };
+    let client = reqwest::Client::builder()
+        .user_agent("FGOBondTool/0.8")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(90))
+        .build()?;
+
+    let (raw_banners, translator_opt) = if norm_region == "JP" {
+        let gacha_fut = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            url,
+            "JP/nice_gacha",
+            "拉取或解析卡池名称表失败",
+        );
+        let jp_basic_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_JP_BASIC_SERVANTS_URL,
+            "JP/basic_servant",
+            2,
+        );
+        let cn_basic_fut = fetch_optional_json_with_retry::<Vec<Value>>(
+            &client,
+            ATLAS_CN_BASIC_SERVANTS_URL,
+            "CN/basic_servant",
+            2,
+        );
+        let remote_jp_names_fut = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fetch_optional_json_with_retry::<JpNamesCatalog>(
+                    &client,
+                    REMOTE_JP_NAMES_URL,
+                    "Cloud/jp_names",
+                    1,
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let (gacha_res, jp_basic_opt, cn_basic_opt, remote_jp_names_opt) =
+            tokio::join!(gacha_fut, jp_basic_fut, cn_basic_fut, remote_jp_names_fut);
+        let raw_banners = gacha_res?;
+
+        let mut jp_names = load_jp_names();
+        if let Some(remote) = remote_jp_names_opt {
+            jp_names.merge_from(remote);
+        }
+        let true_names = load_true_names();
+
+        let jp_svts = jp_basic_opt
+            .as_deref()
+            .map(extract_basic_servant_names)
+            .unwrap_or_default();
+
+        // Seed CN names from embedded offline bundle first (offloaded to blocking pool so gzip
+        // decompression + JSON parsing never stall a Tokio async worker), then overlay fresh CN/basic_servant.json
+        let mut cn_svts: Vec<(u32, String)> = tokio::task::spawn_blocking(|| {
+            load_embedded_master_seed()
+                .map(|(m, _)| m.servants.into_iter().map(|s| (s.id, s.name)).collect())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        if let Some(cn_raw) = cn_basic_opt.as_deref() {
+            cn_svts.extend(extract_basic_servant_names(cn_raw));
+        }
+
+        let translator =
+            GachaBannerTranslator::from_sources(&jp_svts, &cn_svts, &true_names, &jp_names);
+        (raw_banners, Some(translator))
+    } else {
+        let raw_banners = fetch_required_json_with_retry::<Vec<Value>>(
+            &client,
+            url,
+            "CN/nice_gacha",
+            "拉取或解析卡池名称表失败",
+        )
+        .await?;
+        (raw_banners, None)
+    };
+
+    let mut banners: Vec<GachaBannerInfo> = Vec::with_capacity(raw_banners.len());
+    for g in raw_banners {
+        let id = val_u32(g.get("id"));
+        if id == 0 {
+            continue;
+        }
+        let orig_name = val_str(g.get("name"));
+        let gacha_type = val_str(g.get("type"));
+        let opened_at = g.get("openedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+        let closed_at = g.get("closedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+        let featured_svt_ids: Vec<u32> = g
+            .get("featuredSvtIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .filter(|&n| n > 0 && n < 9_000_000)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (name, raw_name) = if let Some(ref translator) = translator_opt {
+            let translated = translator.translate(&orig_name, &featured_svt_ids);
+            (translated, orig_name)
+        } else {
+            (orig_name, String::new())
+        };
+        banners.push(GachaBannerInfo {
+            id,
+            name,
+            raw_name,
+            gacha_type,
+            opened_at,
+            closed_at,
+            featured_svt_ids,
+        });
+    }
+
+    Ok(GachaBannerBundle {
+        region: norm_region.to_string(),
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        banners,
+    })
 }
 
 pub async fn fetch_and_build_cn_master(
@@ -4927,6 +6624,9 @@ mod tests {
             noble_phantasms: vec![],
             class_passives: vec![],
             append_passives: vec![],
+            skill_materials: vec![],
+            append_skill_materials: vec![],
+            ascension_materials: vec![],
         };
 
         // 1. Initial good commit rev-1 (atk_max = 11221)
@@ -5826,20 +7526,85 @@ mod tests {
             "update EMBEDDED_MASTER_SEED_UPDATED_AT whenever refreshing master_bundle_seed.fgomaster.gz"
         );
 
-        // Upgrade policy checks: older or CN-only cache upgrades; same/newer CN+JP cache stays untouched
+        // Upgrade policy checks (R11):
+        // - older cache upgrades
+        // - same-timestamp CN-only cache upgrades to CN+JP seed
+        // - strictly newer CN-only cache MUST NOT be downgraded to older seed!
         let mut older = master.clone();
         older.updated_at = "2026-11-01 00:00:00".to_string();
         assert!(should_upgrade_from_embedded_seed(&older));
 
-        let mut cn_only = master.clone();
-        cn_only.updated_at = "2027-01-15 12:00:00".to_string();
-        cn_only.has_jp_data = false;
-        assert!(should_upgrade_from_embedded_seed(&cn_only));
+        let mut same_ts_cn_only = master.clone();
+        same_ts_cn_only.has_jp_data = false;
+        assert!(should_upgrade_from_embedded_seed(&same_ts_cn_only));
+
+        let mut newer_cn_only = master.clone();
+        newer_cn_only.updated_at = "2027-01-15 12:00:00".to_string();
+        newer_cn_only.has_jp_data = false;
+        assert!(
+            !should_upgrade_from_embedded_seed(&newer_cn_only),
+            "newer CN-only cache must never be downgraded to an older embedded seed"
+        );
 
         assert!(!should_upgrade_from_embedded_seed(&master));
         let mut newer = master.clone();
         newer.updated_at = "2027-01-15 12:00:00".to_string();
         assert!(!should_upgrade_from_embedded_seed(&newer));
+
+        // End-to-end offline restart guard (R11): commit a newer CN-only master with a CN-new servant
+        // and strengthened skill detail, then verify reload does NOT replace it with the older seed.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fgo_master_r11_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = crate::db::Database::open(&tmp_dir.join("test.db")).unwrap();
+
+        let mut cn_newer_master = master.clone();
+        cn_newer_master.revision = "cn_newer_20270115".to_string();
+        cn_newer_master.updated_at = "2027-01-15 12:00:00".to_string();
+        cn_newer_master.has_jp_data = false;
+        let mut new_svt = cn_newer_master.servants[0].clone();
+        new_svt.id = 9998880;
+        new_svt.name = "新版国服实装从者".to_string();
+        cn_newer_master.servants.push(new_svt);
+
+        let mut cn_newer_details = details.clone();
+        let mut new_detail = cn_newer_details[0].clone();
+        new_detail.id = 9998880;
+        if let Some(first_sk) = new_detail.skills.first_mut() {
+            first_sk.is_strengthened = true;
+            first_sk.name = "国服最新强化技能".to_string();
+        }
+        cn_newer_details.push(new_detail);
+
+        commit_master_update(&db, &tmp_dir, &cn_newer_master, &cn_newer_details).unwrap();
+
+        // Simulate offline app restart checking local revision + upgrade policy
+        let active_rev = db.get_servant_details_revision().unwrap().unwrap();
+        assert_eq!(active_rev, "cn_newer_20270115");
+        let reloaded = load_cached_master_for_revision(&tmp_dir, &active_rev)
+            .unwrap()
+            .expect("reloaded newer CN master");
+        assert!(
+            !should_upgrade_from_embedded_seed(&reloaded),
+            "offline restart must keep newer CN-only cache"
+        );
+        assert!(
+            reloaded.servants.iter().any(|s| s.id == 9998880 && s.name == "新版国服实装从者"),
+            "newer CN servant must survive offline restart"
+        );
+        let reloaded_detail = db
+            .get_servant_detail(9998880, Some(&active_rev))
+            .unwrap()
+            .expect("newer CN servant detail must survive offline restart");
+        assert!(reloaded_detail
+            .skills
+            .iter()
+            .any(|sk| sk.is_strengthened && sk.name == "国服最新强化技能"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -5859,6 +7624,241 @@ mod tests {
         // Reject invalid payloads cleanly
         assert!(parse_offline_master_bundle(b"").is_err());
         assert!(parse_offline_master_bundle(b"not valid json").is_err());
+    }
+
+    #[test]
+    fn test_jp_gacha_banner_translation_three_layers_and_hot_reload() {
+        let mut jp_names = load_jp_names();
+        let mut overlay = JpNamesCatalog::default();
+        overlay
+            .gacha_terms
+            .insert("特別テスト企画".to_string(), "特别测试企划".to_string());
+        jp_names.merge_from(overlay);
+        assert_eq!(
+            jp_names.gacha_terms.get("特別テスト企画").map(String::as_str),
+            Some("特别测试企划")
+        );
+
+        let jp_servants = vec![
+            (100100, "アルトリア・ペンドラゴン".to_string()),
+            (100200, "アルトリア・ペンドラゴン〔オルタ〕".to_string()),
+            (200200, "ギルガメッシュ".to_string()),
+            (106500, "ロード・ログレス".to_string()),
+            (405900, "リリス".to_string()),
+            (1100300, "ジャンヌ・ダルク〔オルタ〕".to_string()),
+        ];
+        let cn_servants = vec![
+            (100100, "阿尔托莉雅·潘德拉贡".to_string()),
+            (100200, "阿尔托莉雅·潘德拉贡〔Alter〕".to_string()),
+            (200200, "吉尔伽美什".to_string()),
+            (1100300, "贞德〔Alter〕".to_string()),
+        ];
+        let true_names = load_true_names();
+        let translator =
+            GachaBannerTranslator::from_sources(&jp_servants, &cn_servants, &true_names, &jp_names);
+
+        // 1. Exact JP servant name + jp_names.json servant + template phrases
+        let raw1 = "期間限定「ロード・ログレス ピックアップ召喚」";
+        let tr1 = translator.translate(raw1, &[106500]);
+        assert_eq!(tr1, "期间限定「洛格雷斯之主 推荐召唤」");
+        assert_ne!(tr1, raw1);
+
+        // 2. Single-main-rateup short-name fallback + class parentheticals + gacha_terms + 日替り
+        let raw2 = "【期間限定】「冠位戴冠戦：Saber」アルトリア(セイバー)＆ギルガメッシュ（アーチャー） ピックアップ召喚(日替り)";
+        let tr2 = translator.translate(raw2, &[100100]);
+        assert_eq!(
+            tr2,
+            "【期间限定】「冠位戴冠战：Saber」阿尔托莉雅(Saber)＆吉尔伽美什(Archer) 推荐召唤(每日替换)"
+        );
+
+        // 3. Featured servant short bracket alias (ジャンヌ〔オルタ〕) + Avenger class paren
+        let raw3 = "ジャンヌ〔オルタ〕(アヴェンジャー) 復刻ピックアップ2召喚";
+        let tr3 = translator.translate(raw3, &[1100300]);
+        assert_eq!(tr3, "贞德〔Alter〕(Avenger) 复刻推荐召唤2");
+
+        // 4. All 15 class parentheticals standardized to English CN conventions
+        let all_15 = concat!(
+            "(セイバー)(アーチャー)(ランサー)(ライダー)(キャスター)",
+            "(アサシン)(バーサーカー)(ルーラー)(アヴェンジャー)(アルターエゴ)",
+            "(ムーンキャンサー)(フォーリナー)(プリテンダー)(ビースト)(シールダー)"
+        );
+        assert_eq!(
+            standardize_class_parentheticals(all_15),
+            "(Saber)(Archer)(Lancer)(Rider)(Caster)(Assassin)(Berserker)(Ruler)(Avenger)(AlterEgo)(MoonCancer)(Foreigner)(Pretender)(Beast)(Shielder)"
+        );
+
+        // 5. gacha_terms longest-match + cloud overlay term + kyujitai kanji normalization
+        let raw5 = "『奏章Ⅳ 人類裁決法廷 トリニティ・メタトロニオス』開幕記念 リリス 特別テスト企画 開催";
+        let tr5 = translator.translate(raw5, &[405900]);
+        assert_eq!(
+            tr5,
+            "『奏章Ⅳ 人类裁决法庭 圣洁三位一体』开幕纪念 莉莉丝 特别测试企划 举办"
+        );
+
+        // 5b. Halfwidth middle-dot normalization + katakana boundary protection (no mid-word splits) + lucky-bag classes
+        let raw_halfwidth = "「第2部 終章」開幕！サーヴァント全騎ピックアップ召喚 アルトリア･ペンドラゴン(セイバー) ヴァン･ゴッホ";
+        let tr_halfwidth = translator.translate(raw_halfwidth, &[100100]);
+        assert!(tr_halfwidth.contains("从者全骑推荐召唤"), "got: {}", tr_halfwidth);
+        assert!(tr_halfwidth.contains("阿尔托莉雅·潘德拉贡(Saber)"), "got: {}", tr_halfwidth);
+        assert!(tr_halfwidth.contains("梵高"), "got: {}", tr_halfwidth);
+        assert!(!tr_halfwidth.contains("ペンドラゴン"), "got: {}", tr_halfwidth);
+        assert!(!tr_halfwidth.contains("サー梵高ト"), "got: {}", tr_halfwidth);
+
+        let raw_lucky = "福袋召喚2026(紅･セイバー【壱】) カルデアン･フロラリア";
+        let tr_lucky = translator.translate(raw_lucky, &[]);
+        assert!(tr_lucky.contains("福袋召唤2026(红・Saber【壱】)"), "got: {}", tr_lucky);
+        assert!(tr_lucky.contains("迦勒底花卉园"), "got: {}", tr_lucky);
+        assert!(!tr_lucky.contains("迦勒底ン"), "got: {}", tr_lucky);
+
+        // 6. GachaBannerInfo serialization preserves camelCase rawName with backwards-compatible default
+        let banner = GachaBannerInfo {
+            id: 999001,
+            name: tr1.clone(),
+            raw_name: raw1.to_string(),
+            gacha_type: "pay".to_string(),
+            opened_at: 1_750_000_000,
+            closed_at: 1_751_000_000,
+            featured_svt_ids: vec![106500],
+        };
+        let serialized = serde_json::to_value(&banner).unwrap();
+        assert_eq!(serialized["name"], tr1);
+        assert_eq!(serialized["rawName"], raw1);
+        let legacy_json = json!({
+            "id": 123,
+            "name": "旧版缓存卡池",
+            "gachaType": "pay",
+            "openedAt": 1,
+            "closedAt": 2
+        });
+        let parsed_legacy: GachaBannerInfo = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.raw_name, "");
+
+        // 7. Normalized ASCII '=' names in derive_servant_short_aliases generate both left & right short aliases
+        let ascii_eq_aliases = derive_servant_short_aliases("ロムルス=クィリヌス", "罗慕路斯·奎里努斯");
+        assert!(
+            ascii_eq_aliases.iter().any(|(jp, cn)| jp == "ロムルス" && cn == "罗慕路斯"),
+            "missing left alias from ASCII '=' name: {:?}",
+            ascii_eq_aliases
+        );
+        assert!(
+            ascii_eq_aliases.iter().any(|(jp, cn)| jp == "クィリヌス" && cn == "奎里努斯"),
+            "missing right alias from ASCII '=' name: {:?}",
+            ascii_eq_aliases
+        );
+        let fullwidth_eq_aliases = derive_servant_short_aliases("ロムルス＝クィリヌス", "罗慕路斯＝奎里努斯");
+        assert!(
+            fullwidth_eq_aliases.iter().any(|(jp, cn)| jp == "クィリヌス" && cn == "奎里努斯"),
+            "missing right alias from fullwidth '＝' name: {:?}",
+            fullwidth_eq_aliases
+        );
+    }
+
+    #[test]
+    fn test_servant_upgrade_materials_parsing_and_jp_only_item_collection() {
+        let cn_items = vec![json!({
+            "id": 6001,
+            "name": "剑之辉石",
+            "type": "skillLvUp",
+            "background": "blue",
+            "icon": "https://static.atlasacademy.io/CN/Items/6001.png"
+        })];
+        let cn_svt = json!({
+            "id": 100100,
+            "collectionNo": 2,
+            "type": "normal",
+            "name": "阿尔托莉雅·潘德拉贡",
+            "className": "saber",
+            "rarity": 5,
+            "cost": 16,
+            "ascensionMaterials": {
+                "0": { "qp": 100000, "items": [{ "item": { "id": 7001, "name": "剑阶银棋", "type": "tdLvUp", "background": "silver", "icon": "https://static.atlasacademy.io/CN/Items/7001.png" }, "amount": 5 }] },
+                "1": { "qp": 300000, "items": [{ "item": { "id": 7001, "name": "剑阶银棋", "type": "tdLvUp", "background": "silver", "icon": "https://static.atlasacademy.io/CN/Items/7001.png" }, "amount": 12 }] },
+                "2": { "qp": 1000000, "items": [{ "item": { "id": 7101, "name": "剑阶金像", "type": "tdLvUp", "background": "gold", "icon": "https://static.atlasacademy.io/CN/Items/7101.png" }, "amount": 5 }] },
+                "3": { "qp": 3000000, "items": [{ "item": { "id": 7101, "name": "剑阶金像", "type": "tdLvUp", "background": "gold", "icon": "https://static.atlasacademy.io/CN/Items/7101.png" }, "amount": 12 }] }
+            },
+            "skillMaterials": {
+                "1": { "qp": 200000, "items": [{ "item": { "id": 6001, "name": "剑之辉石", "type": "skillLvUp", "background": "blue", "icon": "https://static.atlasacademy.io/CN/Items/6001.png" }, "amount": 5 }] },
+                "2": { "qp": 400000, "items": [{ "item": { "id": 6001, "name": "剑之辉石", "type": "skillLvUp", "background": "blue", "icon": "https://static.atlasacademy.io/CN/Items/6001.png" }, "amount": 12 }] }
+            },
+            "appendSkillMaterials": {
+                "1": { "qp": 200000, "items": [{ "item": { "id": 6001, "name": "剑之辉石", "type": "skillLvUp", "background": "blue", "icon": "https://static.atlasacademy.io/CN/Items/6001.png" }, "amount": 5 }] }
+            },
+            "skills": [],
+            "noblePhantasms": [],
+            "traits": []
+        });
+        let jp_only_svt = json!({
+            "id": 106500,
+            "collectionNo": 461,
+            "type": "normal",
+            "name": "ロード・ログレス",
+            "className": "saber",
+            "rarity": 5,
+            "cost": 16,
+            "ascensionMaterials": {
+                "0": { "qp": 100000, "items": [{ "item": { "id": 6560, "name": "遺霊箱", "type": "skillLvUp", "background": "silver", "icon": "https://static.atlasacademy.io/JP/Items/6560.png" }, "amount": 6 }] }
+            },
+            "skillMaterials": {
+                "1": { "qp": 200000, "items": [{ "item": { "id": 6561, "name": "星光の砂", "type": "skillLvUp", "background": "gold", "icon": "https://static.atlasacademy.io/JP/Items/6561.png" }, "amount": 4 }] },
+                "9": { "qp": 20000000, "items": [{ "item": { "id": 6999, "name": "伝承結晶", "type": "skillLvUp", "background": "gold", "icon": "https://static.atlasacademy.io/JP/Items/6999.png" }, "amount": 1 }] }
+            },
+            "appendSkillMaterials": {
+                "1": { "qp": 200000, "items": [{ "item": { "id": 6560, "name": "遺霊箱", "type": "skillLvUp", "background": "silver", "icon": "https://static.atlasacademy.io/JP/Items/6560.png" }, "amount": 3 }] }
+            },
+            "skills": [],
+            "noblePhantasms": [],
+            "traits": []
+        });
+
+        let mut jp_names = load_jp_names();
+        jp_names
+            .items
+            .insert("6561".to_string(), "星光之砂".to_string());
+
+        let (master, details) = build_master_from_raw_with_jp_names(
+            1_798_310_000,
+            &[cn_svt],
+            &[],
+            &cn_items,
+            &[],
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&[jp_only_svt]),
+            Some(&[]),
+            &jp_names,
+        );
+
+        let cn_det = details.iter().find(|d| d.id == 100100).unwrap();
+        assert_eq!(cn_det.ascension_materials.len(), 4);
+        assert_eq!(cn_det.ascension_materials[0].qp, 100000);
+        assert_eq!(cn_det.ascension_materials[0].items[0].id, 7001);
+        assert_eq!(cn_det.ascension_materials[0].items[0].amount, 5);
+        assert_eq!(cn_det.skill_materials.len(), 2);
+        assert_eq!(cn_det.append_skill_materials.len(), 1);
+
+        let jp_det = details.iter().find(|d| d.id == 106500).unwrap();
+        assert_eq!(jp_det.ascension_materials.len(), 1);
+        assert_eq!(jp_det.skill_materials.len(), 2);
+        assert_eq!(jp_det.skill_materials[0].items[0].id, 6561);
+        assert_eq!(jp_det.skill_materials[1].items[0].id, 6999);
+
+        // JP-only items missing from CN nice_item.json must be appended & deduplicated
+        let item_6560 = master.items.iter().find(|i| i.id == 6560).expect("JP silver mat 6560");
+        assert_eq!(item_6560.name, "遗灵箱");
+        assert_eq!(item_6560.category, "mat_silver");
+        assert_eq!(master.items.iter().filter(|i| i.id == 6560).count(), 1);
+
+        let item_6561 = master.items.iter().find(|i| i.id == 6561).expect("JP gold mat 6561");
+        assert_eq!(item_6561.name, "星光之砂");
+        assert_eq!(item_6561.category, "mat_gold");
+
+        let item_6999 = master.items.iter().find(|i| i.id == 6999).expect("Lore 6999");
+        assert_eq!(item_6999.category, "rare");
+
+        // Event items with gold/silver background must stay "other", never pollute mat_gold/mat_silver
+        assert_eq!(classify_discovered_material_category(94001, "eventItem", "gold"), "other");
+        assert_eq!(classify_discovered_material_category(94002, "eventPoint", "silver"), "other");
     }
 
     #[tokio::test]

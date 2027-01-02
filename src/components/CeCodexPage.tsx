@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowDownWideNarrow,
@@ -344,6 +344,23 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
     y: number;
     equip: MasterEquip;
   } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
+
+  useLayoutEffect(() => {
+    if (!ctxMenu || !ctxMenuRef.current) return;
+    const rect = ctxMenuRef.current.getBoundingClientRect();
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+    setCtxMenuPos({
+      left: Math.max(pad, Math.min(ctxMenu.x, maxX)),
+      top: Math.max(pad, Math.min(ctxMenu.y, maxY)),
+    });
+  }, [ctxMenu]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const favSet = useMemo(() => new Set(favoriteCeIds), [favoriteCeIds]);
@@ -451,10 +468,34 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
   ]);
 
   useEffect(() => {
-    const close = () => setCtxMenu(null);
-    window.addEventListener("click", close);
-    return () => window.removeEventListener("click", close);
-  }, []);
+    if (!ctxMenu) return;
+    const onDismiss = () => setCtxMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setCtxMenu(null);
+      }
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      if (ctxMenuRef.current?.contains(e.target as Node)) return;
+      setCtxMenu(null);
+    };
+    window.addEventListener("click", onDismiss);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onDismiss, true);
+    window.addEventListener("resize", onDismiss);
+    window.addEventListener("blur", onDismiss);
+    window.addEventListener("contextmenu", onContextMenu, true);
+    return () => {
+      window.removeEventListener("click", onDismiss);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onDismiss, true);
+      window.removeEventListener("resize", onDismiss);
+      window.removeEventListener("blur", onDismiss);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+    };
+  }, [ctxMenu]);
 
   useEffect(() => {
     if (optionalEffects.length > 0 && optionalMin > optionalEffects.length) {
@@ -755,7 +796,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             style={{ background: "var(--bg-panel-solid)" }}
           >
             <aside
-              className="w-full md:w-[21.25rem] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
+              className="w-full md:w-[var(--sidebar-w)] md:max-w-[38vw] shrink-0 h-full border-r chaldea-divider flex flex-col overflow-clip"
               style={{ background: "var(--bg-panel-solid)" }}
             >
           {/* Sidebar Header + Search */}
@@ -763,9 +804,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
             className="p-2.5 border-b chaldea-divider space-y-2 shrink-0"
             style={{ background: "var(--bg-header)" }}
           >
-            <div className="flex items-center justify-between gap-1.5">
+            <div className="h-7 flex items-center justify-between gap-1.5">
               <div
-                className="flex items-center gap-1.5 text-[0.8125rem] font-bold"
+                className="icon-anim-layers flex items-center gap-1.5 text-[0.8125rem] font-bold"
                 style={{ color: "var(--accent-gold)" }}
               >
                 <Layers className="w-4 h-4" />
@@ -776,7 +817,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)]"
+                    className="icon-anim-spin active:scale-[0.96] inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-xs cursor-pointer hover:bg-[var(--bg-subtle)] transition-transform"
                     style={{
                       background: "var(--bg-control)",
                       borderColor: "var(--border-subtle)",
@@ -791,7 +832,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                   type="button"
                   onClick={() => setSidebarOpen(false)}
                   title="收起礼装侧栏"
-                  className="p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="icon-anim-pop active:scale-[0.95] p-1 rounded-md border hover:bg-[var(--bg-subtle)] cursor-pointer transition-transform"
                   style={{
                     background: "var(--bg-control)",
                     borderColor: "var(--border-subtle)",
@@ -897,7 +938,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                       key={k}
                       type="button"
                       onClick={() => setMode(k)}
-                      className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors"
+                      className="chaldea-lift-sm icon-anim-pop active:scale-[0.98] flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
                       style={
                         active
                           ? {
@@ -945,7 +986,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           key={k}
                           type="button"
                           onClick={() => setEventSourceFilter(k)}
-                          className="py-1 px-1.5 rounded-md border text-xs cursor-pointer transition-colors"
+                          className="chaldea-lift-sm active:scale-[0.97] py-1 px-1.5 rounded-md border text-xs cursor-pointer"
                           style={
                             active
                               ? {
@@ -993,7 +1034,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           key={k}
                           type="button"
                           onClick={() => setEventDupFilter(k)}
-                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                           style={
                             active
                               ? {
@@ -1043,7 +1084,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         key={k}
                         type="button"
                         onClick={() => setBond10Filter(k)}
-                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                         style={
                           active
                             ? {
@@ -1092,7 +1133,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           key={k}
                           type="button"
                           onClick={() => setCampaignFilter(k)}
-                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                           style={
                             active
                               ? {
@@ -1139,7 +1180,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           key={k}
                           type="button"
                           onClick={() => setCampaignKindFilter(k)}
-                          className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                          className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                           style={
                             active
                               ? {
@@ -1189,7 +1230,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         key={k}
                         type="button"
                         onClick={() => setExpFilter(k)}
-                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                         style={
                           active
                             ? {
@@ -1238,7 +1279,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         key={k}
                         type="button"
                         onClick={() => setValFilter(k)}
-                        className="py-1 px-2 rounded-md border text-xs cursor-pointer transition-colors"
+                        className="chaldea-lift-sm active:scale-[0.97] py-1 px-2 rounded-md border text-xs cursor-pointer"
                         style={
                           active
                             ? {
@@ -1370,7 +1411,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                         onClick={() =>
                           toggleArr(selectedRarities, r, setSelectedRarities)
                         }
-                        className="py-1 border-r chaldea-divider last:border-r-0 cursor-pointer"
+                        className="py-1 border-r chaldea-divider last:border-r-0 cursor-pointer transition-[color,background-color,transform] duration-150 hover:bg-[var(--bg-subtle)] active:scale-[0.95]"
                         style={
                           selectedRarities.includes(r)
                             ? {
@@ -1389,7 +1430,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
 
                 {/* Effect Combinations */}
                 <div className="space-y-2 pt-2.5 border-t chaldea-divider">
-                  <div className="flex items-center justify-between">
+                  <div className="h-5 flex items-center justify-between">
                     <span
                       className="text-xs font-semibold"
                       style={{ color: "var(--accent-gold)" }}
@@ -1403,7 +1444,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           setLockedEffects([]);
                           setOptionalEffects([]);
                         }}
-                        className="text-[0.6875rem] hover:underline cursor-pointer"
+                        className="text-[0.6875rem] leading-none hover:underline cursor-pointer"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         清空 ({totalEffectSelected})
@@ -1462,7 +1503,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                           }}
                           role="button"
                           tabIndex={0}
-                          className="flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg border text-xs cursor-pointer select-none"
+                          className="chaldea-lift-sm active:scale-[0.98] flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-lg border text-xs cursor-pointer select-none"
                           style={
                             isLocked
                               ? {
@@ -1493,7 +1534,7 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                               e.stopPropagation();
                               toggleEffectLocked(key);
                             }}
-                            className="p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+                            className="chaldea-lock-btn p-0.5 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
                             style={{
                               color: isLocked
                                 ? "var(--accent-gold)"
@@ -1502,7 +1543,9 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                             }}
                           >
                             {isLocked ? (
-                              <Lock className="w-3 h-3" />
+                              <span key="locked" className="chaldea-lock-snap">
+                                <Lock className="w-3 h-3" />
+                              </span>
                             ) : (
                               <Unlock className="w-3 h-3" />
                             )}
@@ -2086,16 +2129,21 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      const pad = 8;
+                      setCtxMenuPos({
+                        left: Math.max(pad, Math.min(e.clientX, window.innerWidth - 200)),
+                        top: Math.max(pad, Math.min(e.clientY, window.innerHeight - 96)),
+                      });
                       setCtxMenu({ x: e.clientX, y: e.clientY, equip: ce });
                     }}
-                    className="perf-card rounded-xl chaldea-card p-2.5 flex gap-2.5 transition-colors duration-150 select-none cursor-pointer"
+                    className="perf-card rounded-xl chaldea-card chaldea-lift p-2.5 flex gap-2.5 select-none cursor-pointer"
                     style={{
                       borderColor: pinned
                         ? "var(--accent-gold-border)"
                         : rarityBorderVar(ce.rarity),
                     }}
                   >
-                    <div className="relative shrink-0">
+                    <div className="relative shrink-0 self-start">
                       <img
                         src={resolveFgoImageUrl(ce.face)}
                         alt={ce.name}
@@ -3018,9 +3066,11 @@ export const CeCodexPage: React.FC<CeCodexPageProps> = ({
       {/* Right-click context menu */}
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
+          onContextMenu={(e) => e.preventDefault()}
           style={{
-            left: ctxMenu.x,
-            top: ctxMenu.y,
+            left: ctxMenuPos.left,
+            top: ctxMenuPos.top,
             background: "var(--bg-panel-solid)",
             borderColor: "var(--border-strong)",
           }}

@@ -5,7 +5,9 @@ import {
   Archive,
   Box,
   Coins,
+  Compass,
   Copy,
+  Crown,
   Download,
   Gem,
   Gift,
@@ -23,12 +25,15 @@ import {
   MasterEquip,
   MasterItem,
   ParsedAccount,
+  ServerProgressMode,
 } from "../types";
 import {
   CLASS_CN_FULL_MAP,
   OFFICIAL_CLASS_ORDER,
   getClassFilterKey,
+  sqRewardForNextRank,
 } from "../utils/bondCalc";
+import { ClassScorePanel } from "./ClassScorePanel";
 import { translateFgoJpEffect } from "../utils/fgoJpTranslate";
 import { resolveFgoImageUrl } from "../utils/imageUrl";
 import { FgoClassIcon } from "./FgoIcons";
@@ -47,11 +52,13 @@ interface InventoryStatsPageProps {
   equips: MasterEquip[];
   items: MasterItem[];
   commandCodes: MasterCommandCode[];
+  serverMode?: ServerProgressMode;
   onOpenImport: () => void;
+  onOpenServantDetail?: (svtId: number) => void;
   onResetScroll?: () => void;
 }
 
-type StatsSubTab = "warehouse" | "materials" | "coins" | "cc";
+type StatsSubTab = "warehouse" | "materials" | "coins" | "cc" | "class_score";
 
 const PERMANENT_ITEM_TS = 2_000_000_000;
 
@@ -117,7 +124,9 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   equips,
   items,
   commandCodes,
+  serverMode = "cn",
   onOpenImport,
+  onOpenServantDetail,
   onResetScroll,
 }) => {
   const [subTab, setSubTab] = useState<StatsSubTab>("warehouse");
@@ -144,6 +153,82 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
   const [coinLimit, setCoinLimit] = useState(120);
   const [ccLimit, setCcLimit] = useState(120);
   const { openContextMenu, showMenuToast } = useContextMenu();
+
+  // Bond SQ Mine Dashboard + Realistic Dreamfire-Capped SQ + Bond 15 Hall of Fame + Histogram (#10, #B11, #B12)
+  const bondAnalytics = useMemo(() => {
+    const ownedList = Array.from(servantMap.values()).filter((s) => s.owned);
+    const rankCounts = Array.from({ length: 16 }, () => 0);
+    let remainingSqTotal = 0;
+    let remainingSqPre10 = 0;
+    let openedUnminedDreamfireSlots = 0;
+    let unopenedDreamfireSlotsTotal = 0;
+    let harvestedSq10to15 = 0;
+    const max15List: EnrichedServant[] = [];
+    const near30SqList: EnrichedServant[] = [];
+
+    for (const s of ownedList) {
+      const rk = Math.max(0, Math.min(15, s.bondRank));
+      const cap = Math.max(10, Math.min(15, s.bondCap));
+      rankCounts[rk] += 1;
+      if (rk >= 15) {
+        max15List.push(s);
+      }
+      if (rk > 10) {
+        harvestedSq10to15 += (rk - 10) * 30;
+      }
+      if (cap > Math.max(10, rk)) {
+        openedUnminedDreamfireSlots += cap - Math.max(10, rk);
+      }
+      if (cap < 15) {
+        unopenedDreamfireSlotsTotal += 15 - cap;
+      }
+      for (let next = rk + 1; next <= 15; next++) {
+        const reward = sqRewardForNextRank(s.master.rarity, next - 1);
+        remainingSqTotal += reward;
+        if (next <= 10) remainingSqPre10 += reward;
+      }
+      if (rk >= 10 && rk < 15 && s.needNextLv > 0) {
+        near30SqList.push(s);
+      }
+    }
+
+    // Inventory Dreamfire count (itemId 1000: warehouse + storage + presentBox)
+    const dfItem = account?.items?.find((it) => it.id === 1000);
+    const inventoryDreamfire = dfItem
+      ? (dfItem.warehouse ?? 0) + (dfItem.storage ?? 0) + (dfItem.presentBox ?? 0)
+      : 0;
+    const usableInventoryDreamfire = Math.min(
+      inventoryDreamfire,
+      unopenedDreamfireSlotsTotal
+    );
+    const openedUnminedSq = openedUnminedDreamfireSlots * 30;
+    const inventoryDreamfireSq = usableInventoryDreamfire * 30;
+    const realisticMineableSq =
+      remainingSqPre10 + openedUnminedSq + inventoryDreamfireSq;
+
+    max15List.sort(
+      (a, b) =>
+        b.master.rarity - a.master.rarity ||
+        a.master.collectionNo - b.master.collectionNo
+    );
+    near30SqList.sort((a, b) => a.needNextLv - b.needNextLv);
+
+    return {
+      ownedCount: ownedList.length,
+      rankCounts,
+      maxRankCount: Math.max(1, ...rankCounts),
+      remainingSqTotal,
+      remainingSqPre10,
+      openedUnminedDreamfireSlots,
+      openedUnminedSq,
+      inventoryDreamfire,
+      inventoryDreamfireSq,
+      realisticMineableSq,
+      harvestedSq10to15,
+      max15List,
+      near30SqTop: near30SqList.slice(0, 8),
+    };
+  }, [servantMap, account?.items]);
 
   useEffect(() => {
     setCoinLimit(120);
@@ -711,7 +796,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         {keyResources.map((r) => (
           <div
             key={r.label}
-            className="rounded-2xl chaldea-panel px-4 py-3 flex items-center justify-between gap-2.5"
+            className="rounded-2xl chaldea-panel chaldea-lift px-4 py-3 flex items-center justify-between gap-2.5"
           >
             <div className="min-w-0 flex-1 flex flex-col justify-between">
               <span
@@ -830,6 +915,22 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             <Shield className="w-4 h-4" />
             指令纹章 ({ccStats.totalOwnedKinds}/{commandCodes.length})
           </button>
+          <button
+            onClick={() => handleSelectSubTab("class_score")}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium transition-colors duration-150 cursor-pointer"
+            style={
+              subTab === "class_score"
+                ? {
+                    background: "var(--accent-cyan-bg)",
+                    color: "var(--accent-cyan)",
+                    fontWeight: 600,
+                  }
+                : { color: "var(--text-secondary)" }
+            }
+          >
+            <Compass className="w-4 h-4" />
+            星图进度
+          </button>
         </div>
 
         <span className="text-xs" style={{ color: "var(--text-muted)" }}>
@@ -840,6 +941,264 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
       {/* TAB 1: Warehouse / Second Archive / Present Box Overview */}
       {subTab === "warehouse" && (
         <div className="space-y-4">
+          {/* Bond SQ Mine Dashboard + Bond 0..15 SVG Histogram + Hall of Fame (#10) */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            {/* Left 7 cols: Bond SQ Mine + SVG Bond 0..15 Histogram */}
+            <section className="xl:col-span-7 rounded-2xl chaldea-panel p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3
+                  className="text-[15px] font-bold flex items-center gap-2"
+                  style={{ color: "var(--accent-gold)" }}
+                >
+                  <Sparkles className="w-4 h-4" />
+                  羁绊圣晶石矿藏 & 羁绊金字塔
+                </h3>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                  <span
+                    title={`按当前进度与现有梦火实际可挖圣晶石：\n• 10绊前免费矿：${bondAnalytics.remainingSqPre10.toLocaleString()} 石\n• 已喂梦火未挖满（${bondAnalytics.openedUnminedDreamfireSlots} 格）：${bondAnalytics.openedUnminedSq.toLocaleString()} 石\n• 背包/礼物箱库存梦火（${bondAnalytics.inventoryDreamfire} 个）：${bondAnalytics.inventoryDreamfireSq.toLocaleString()} 石`}
+                    className="px-2.5 py-1 rounded-lg font-bold cursor-help border"
+                    style={{
+                      background: "var(--accent-gold-bg)",
+                      borderColor: "var(--accent-gold-border)",
+                      color: "var(--accent-gold)",
+                    }}
+                  >
+                    当前实可挖 {bondAnalytics.realisticMineableSq.toLocaleString()} 石
+                  </span>
+                  <span
+                    title="假设当前持有全部从者未来都喂满至 15 绊的理论上限"
+                    className="px-2 py-1 rounded-lg"
+                    style={{
+                      background: "var(--bg-control)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    理论满15绊 {bondAnalytics.remainingSqTotal.toLocaleString()} 石
+                  </span>
+                  <span
+                    className="px-2 py-1 rounded-lg"
+                    style={{
+                      background: "var(--bg-control)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    梦火区已收割 {bondAnalytics.harvestedSq10to15.toLocaleString()} 石
+                  </span>
+                </div>
+              </div>
+
+              {/* Responsive 16-Column Bond 0..15 Distribution Bar Chart */}
+              <div className="rounded-xl border p-3.5 sm:p-4" style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-3" style={{ color: "var(--text-muted)" }}>
+                  <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                    持有从者羁绊等级分布（共 {bondAnalytics.ownedCount} 位）
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--text-muted)" }} />0-5</span>
+                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--accent-cyan)" }} />6-9</span>
+                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--status-bond)" }} />10-14</span>
+                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--accent-gold)" }} />15满</span>
+                  </div>
+                </div>
+                <div className="w-full grid grid-cols-[repeat(16,minmax(0,1fr))] gap-1 sm:gap-1.5 items-end pt-1">
+                  {bondAnalytics.rankCounts.map((cnt, rk) => {
+                    const pct =
+                      bondAnalytics.ownedCount > 0
+                        ? (cnt / bondAnalytics.ownedCount) * 100
+                        : 0;
+                    const barHeightPct =
+                      cnt > 0
+                        ? Math.max(6, Math.round((cnt / bondAnalytics.maxRankCount) * 100))
+                        : 0;
+                    const fill =
+                      rk === 15
+                        ? "var(--accent-gold)"
+                        : rk >= 10
+                        ? "var(--status-bond)"
+                        : rk >= 6
+                        ? "var(--accent-cyan)"
+                        : "var(--text-muted)";
+                    const tierLabel =
+                      rk === 15
+                        ? "满绊殿堂"
+                        : rk >= 10
+                        ? "梦火推进区 (10-14绊)"
+                        : rk >= 6
+                        ? "圣晶石成长区 (6-9绊)"
+                        : "基础羁绊区 (0-5绊)";
+                    const tooltipText = `羁绊 Lv.${rk} · ${tierLabel}\n从者数量：${cnt} 位\n占持有比例：${pct.toFixed(1)}%（${cnt} / ${bondAnalytics.ownedCount}）`;
+
+                    return (
+                      <div
+                        key={rk}
+                        data-tooltip={tooltipText}
+                        className="group flex flex-col items-center justify-end min-w-0 rounded-lg py-1 transition-colors hover:bg-[var(--bg-subtle)] cursor-default select-none"
+                      >
+                        <div className="w-full h-40 sm:h-48 flex flex-col items-center justify-end px-0.5">
+                          <span
+                            className="text-[11px] sm:text-xs font-semibold tabular-nums leading-none mb-1 transition-transform duration-150 group-hover:-translate-y-0.5 shrink-0"
+                            style={{
+                              color:
+                                cnt > 0
+                                  ? rk === 15
+                                    ? "var(--accent-gold)"
+                                    : "var(--text-secondary)"
+                                  : "transparent",
+                            }}
+                          >
+                            {cnt > 0 ? cnt : "0"}
+                          </span>
+                          <div
+                            className="w-full max-w-[36px] rounded-t-md transition-all duration-200 group-hover:brightness-115 shrink-0"
+                            style={{
+                              height:
+                                cnt > 0
+                                  ? `${Math.max(5, Math.round(barHeightPct * 0.85))}%`
+                                  : "4px",
+                              minHeight: cnt > 0 ? "8px" : "4px",
+                              background: fill,
+                              opacity: cnt > 0 ? 0.92 : 0.22,
+                              boxShadow:
+                                cnt > 0 && rk === 15
+                                  ? "0 0 10px -2px var(--accent-gold)"
+                                  : undefined,
+                            }}
+                          />
+                        </div>
+                        <div
+                          className="w-full border-t pt-1.5 mt-0.5 text-center text-[11px] sm:text-xs tabular-nums leading-none"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            color: rk === 15 ? "var(--accent-gold)" : "var(--text-secondary)",
+                            fontWeight: rk === 15 ? 700 : 500,
+                          }}
+                        >
+                          {rk}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Bond 15 Hall of Fame Wall */}
+              {bondAnalytics.max15List.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold flex items-center gap-1.5" style={{ color: "var(--accent-gold)" }}>
+                      <Crown className="w-3.5 h-3.5" />
+                      满 15 绊真爱殿堂 ({bondAnalytics.max15List.length} 位)
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      点击头像查看从者详情
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                    {bondAnalytics.max15List.map((s) => (
+                      <button
+                        key={s.master.id}
+                        type="button"
+                        onClick={() => onOpenServantDetail?.(s.master.id)}
+                        title={`${s.master.name}（绊15 满 · 点击查看详情）`}
+                        className="group w-full flex items-center gap-2.5 p-2 rounded-xl border chaldea-lift cursor-pointer hover:brightness-105"
+                        style={{
+                          background: "var(--bg-card-in-team)",
+                          borderColor: "var(--accent-gold-border)",
+                        }}
+                      >
+                        <img
+                          src={resolveFgoImageUrl(s.master.face)}
+                          alt={s.master.name}
+                          className="w-11 h-11 rounded-lg object-cover border shrink-0"
+                          style={{ borderColor: "var(--accent-gold)" }}
+                        />
+                        <div className="text-left min-w-0 flex-1">
+                          <div className="text-xs font-bold truncate" style={{ color: "var(--text-primary)" }}>
+                            {s.master.name}
+                          </div>
+                          <div className="text-[11px] font-semibold mt-0.5 flex items-center gap-1" style={{ color: "var(--accent-gold)" }}>
+                            <span>绊 15</span>
+                            <span>★{s.master.rarity}</span>
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Right 5 cols: Nearest +30 SQ Harvest Leaderboard */}
+            <section className="xl:col-span-5 rounded-2xl chaldea-panel p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[15px] font-bold flex items-center gap-2" style={{ color: "var(--status-bond)" }}>
+                  <Gem className="w-4 h-4" />
+                  临门一脚 · 即将出 30 石
+                </h3>
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  绊 10~14 距下级最近 TOP 8
+                </span>
+              </div>
+              {bondAnalytics.near30SqTop.length === 0 ? (
+                <div className="text-xs py-8 text-center" style={{ color: "var(--text-muted)" }}>
+                  当前暂无处于绊 10~14 推进中的从者
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {bondAnalytics.near30SqTop.map((s) => {
+                    const pct = Math.round(s.rankProgress * 100);
+                    return (
+                      <button
+                        key={s.master.id}
+                        type="button"
+                        onClick={() => onOpenServantDetail?.(s.master.id)}
+                        className="w-full flex items-center gap-2.5 p-2 rounded-xl border chaldea-lift text-left cursor-pointer hover:bg-[var(--bg-subtle)]"
+                        style={{
+                          background: "var(--bg-control)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <img
+                          src={resolveFgoImageUrl(s.master.face)}
+                          alt={s.master.name}
+                          className="w-9 h-9 rounded-lg object-cover border shrink-0"
+                          style={{ borderColor: "var(--rarity-5)" }}
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+                              {s.master.name}
+                            </span>
+                            <span className="font-bold tabular-nums shrink-0" style={{ color: "var(--accent-gold)" }}>
+                              差 {s.needNextLv.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 h-1.5 rounded-full overflow-hidden" style={{ background: "var(--bg-card)" }}>
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${pct}%`,
+                                  background:
+                                    s.bondCategory === "capped"
+                                      ? "var(--status-danger)"
+                                      : "var(--status-bond)",
+                                }}
+                              />
+                            </div>
+                            <span className="text-[10px] tabular-nums shrink-0" style={{ color: "var(--text-secondary)" }}>
+                              绊{s.bondRank}→{s.bondRank + 1} ({pct}%)
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+
           {/* 4-Category Summary Table */}
           <section className="rounded-2xl chaldea-panel overflow-x-auto">
             <table className="w-full text-left border-collapse text-sm">
@@ -924,6 +1283,59 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                 <Swords className="w-4.5 h-4.5" />
                 从者分布 · 按稀有度与职阶
               </h3>
+              {/* Lightweight SVG Donut Chart for Servant Rarity Breakdown */}
+              {(() => {
+                const palette: Record<number, string> = {
+                  5: "#f0c264",
+                  4: "#d99b38",
+                  3: "#7ca2d6",
+                  2: "#b47246",
+                  1: "#8a6d56",
+                  0: "#64748b",
+                };
+                const segs = [5, 4, 3, 2, 1, 0]
+                  .map((r) => ({ r, count: servantStats.byRarity[r]?.unique.size ?? 0, color: palette[r] }))
+                  .filter((x) => x.count > 0);
+                const total = segs.reduce((s, x) => s + x.count, 0) || 1;
+                const radius = 26;
+                const circ = 2 * Math.PI * radius;
+                let offset = 0;
+                return (
+                  <div className="flex items-center gap-4 p-2.5 rounded-xl border" style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}>
+                    <svg width="68" height="68" viewBox="0 0 68 68" className="shrink-0 -rotate-90">
+                      {segs.map((seg) => {
+                        const len = (seg.count / total) * circ;
+                        const el = (
+                          <circle
+                            key={seg.r}
+                            cx="34"
+                            cy="34"
+                            r={radius}
+                            fill="none"
+                            stroke={seg.color}
+                            strokeWidth="9"
+                            strokeDasharray={`${len} ${circ}`}
+                            strokeDashoffset={-offset}
+                          >
+                            <title>★{seg.r}：{seg.count} 位 ({Math.round((seg.count / total) * 100)}%)</title>
+                          </circle>
+                        );
+                        offset += len;
+                        return el;
+                      })}
+                    </svg>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
+                      {segs.map((seg) => (
+                        <span key={seg.r} className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: seg.color }} />
+                          <span style={{ color: "var(--text-secondary)" }}>★{seg.r}</span>
+                          <strong style={{ color: "var(--text-primary)" }}>{seg.count}</strong>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
               <table className="w-full text-sm border-collapse tabular-nums">
                 <thead>
                   <tr className="border-b chaldea-divider text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -972,7 +1384,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                   return (
                     <div
                       key={cls}
-                      className="rounded-xl border px-3 py-2.5 tabular-nums"
+                      className="rounded-xl border chaldea-lift px-3 py-2.5 tabular-nums"
                       style={{
                         background: "var(--bg-control)",
                         borderColor: "var(--border-subtle)",
@@ -1195,6 +1607,16 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
         </div>
       )}
 
+      {/* TAB 5: Class Score & Grand Score Interactive Star Chart (#8 & #8.1) */}
+      {subTab === "class_score" && (
+        <ClassScorePanel
+          account={account}
+          servantMap={servantMap}
+          serverMode={serverMode}
+          onOpenServantDetail={onOpenServantDetail}
+        />
+      )}
+
       {/* TAB 2: Materials & Items Inventory */}
       {subTab === "materials" && (
         <div className="space-y-4">
@@ -1278,7 +1700,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
               return (
                 <div
                   key={item.id}
-                  className={`rounded-xl chaldea-card p-2.5 flex items-center gap-2.5 border ${
+                  className={`rounded-xl chaldea-card chaldea-lift p-2.5 flex items-center gap-2.5 border ${
                     total === 0 ? "opacity-50" : ""
                   }`}
                   style={{ borderColor: borderVar }}
@@ -1385,7 +1807,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
             {coinRows.slice(0, coinLimit).map(({ sid, num, svt }) => (
               <div
                 key={sid}
-                className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm"
+                className="rounded-xl border chaldea-lift px-3 py-2 flex items-center justify-between gap-2 text-sm"
                 style={{ background: "var(--bg-control)", borderColor: "var(--border-subtle)" }}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -1518,7 +1940,7 @@ export const InventoryStatsPage: React.FC<InventoryStatsPageProps> = ({
                           .join("、")}`
                       : ""
                   }`}
-                  className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-sm cursor-pointer transition-colors hover:border-[var(--accent-cyan-border)] hover:bg-[var(--bg-control-hover)] ${
+                  className={`rounded-xl border chaldea-lift px-3 py-2 flex items-center justify-between gap-2 text-sm cursor-pointer hover:border-[var(--accent-cyan-border)] hover:bg-[var(--bg-control-hover)] ${
                     count === 0 ? "opacity-45" : ""
                   }`}
                   style={{

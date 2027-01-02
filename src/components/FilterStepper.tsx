@@ -37,7 +37,7 @@ export const FilterStepper: React.FC<FilterStepperProps> = ({
         disabled={!canDec}
         onClick={() => canDec && onChange(clamped - 1)}
         aria-label="减少至少命中数"
-        className="w-5 h-5 rounded border flex items-center justify-center transition-colors duration-150 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:border-[var(--accent-gold-border)] hover:text-[var(--accent-gold)]"
+        className="w-5 h-5 rounded border flex items-center justify-center transition-[color,background-color,border-color,transform] duration-150 active:scale-90 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:border-[var(--accent-gold-border)] hover:text-[var(--accent-gold)]"
         style={{
           background: "var(--bg-panel-solid)",
           borderColor: canDec ? "var(--border-strong)" : "var(--border-subtle)",
@@ -57,7 +57,7 @@ export const FilterStepper: React.FC<FilterStepperProps> = ({
         disabled={!canInc}
         onClick={() => canInc && onChange(clamped + 1)}
         aria-label="增加至少命中数"
-        className="w-5 h-5 rounded border flex items-center justify-center transition-colors duration-150 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:border-[var(--accent-gold-border)] hover:text-[var(--accent-gold)]"
+        className="w-5 h-5 rounded border flex items-center justify-center transition-[color,background-color,border-color,transform] duration-150 active:scale-90 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:border-[var(--accent-gold-border)] hover:text-[var(--accent-gold)]"
         style={{
           background: "var(--bg-panel-solid)",
           borderColor: canInc ? "var(--border-strong)" : "var(--border-subtle)",

@@ -48,10 +48,12 @@ const QUICK_BEHAVIOR_OPTIONS: CloseBehaviorOption[] = [
 
 interface LightweightButtonProps {
   className?: string;
+  compact?: boolean;
 }
 
 export const LightweightButton: React.FC<LightweightButtonProps> = ({
   className = "",
+  compact = false,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -147,17 +149,28 @@ export const LightweightButton: React.FC<LightweightButtonProps> = ({
         onClick={handleEnterLightweight}
         onContextMenu={handleContextMenu}
         title="点击立即进入轻量模式（销毁界面释放 WebView2 内存，后台继续抓包）；右键可快捷切换关闭窗口默认行为"
-        className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer disabled:opacity-50 hover:bg-[var(--bg-control-hover)]"
-        style={{
-          background: "var(--bg-control)",
-          borderColor: menuOpen
-            ? "var(--accent-cyan-border)"
-            : "var(--border-subtle)",
-          color: "var(--text-secondary)",
-        }}
+        className={
+          compact
+            ? "inline-flex items-center justify-center gap-[5px] h-[30px] rounded-[6px] px-[9px] text-[13.5px] leading-none font-medium transition-colors duration-150 cursor-pointer disabled:opacity-50 hover:bg-[var(--bg-subtle)] whitespace-nowrap"
+            : "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer disabled:opacity-50 hover:bg-[var(--bg-control-hover)]"
+        }
+        style={
+          compact
+            ? {
+                background: menuOpen ? "var(--accent-cyan-bg)" : "transparent",
+                color: menuOpen ? "var(--accent-cyan)" : "var(--text-secondary)",
+              }
+            : {
+                background: "var(--bg-control)",
+                borderColor: menuOpen
+                  ? "var(--accent-cyan-border)"
+                  : "var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }
+        }
       >
         <Feather
-          className="w-3.5 h-3.5 shrink-0"
+          className={compact ? "w-[15px] h-[15px] shrink-0" : "w-3.5 h-3.5 shrink-0"}
           style={{ color: "var(--accent-cyan)" }}
         />
         <span>轻量</span>

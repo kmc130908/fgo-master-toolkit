@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Plus,
   Sparkles,
@@ -68,6 +68,7 @@ interface ServantCardProps {
   bondSource?: PerRunBondSource;
   plannedRuns: number;
   inTeam: boolean;
+  teamSlotNumber?: number | null;
   teamDrawerOpen: boolean;
   viewMode: "minimal" | "card" | "table";
   isHidden?: boolean;
@@ -212,6 +213,78 @@ function collectUniqueSpecialLabels(forms: NpFormSummary[]): string[] {
   return out;
 }
 
+function sortBuffTags(buffs: BuffTag[]): BuffTag[] {
+  return [...buffs].sort((a, b) => {
+    const score = (x: BuffTag) =>
+      (x.source === "skill"
+        ? 0
+        : x.source === "passive"
+        ? 1
+        : x.source === "np"
+        ? 2
+        : 3) *
+        10 +
+      (x.target === "self" ? 5 : 0);
+    return score(a) - score(b);
+  });
+}
+
+function buffTargetShort(target: BuffTag["target"]): string {
+  if (target === "pt_all") return "全";
+  if (target === "pt_one") return "单";
+  if (target === "pt_other") return "他";
+  if (target === "enemy_all") return "敌全";
+  if (target === "enemy_one") return "敌单";
+  return "自";
+}
+
+function formatBuffConditionShort(conditionText: string): string {
+  return conditionText.startsWith("需") || conditionText.includes("自带")
+    ? conditionText
+    : `限${conditionText}`;
+}
+
+function formatBuffDetailedLine(b: BuffTag): string {
+  const src = BUFF_SOURCE_LABELS[b.source] ?? b.source;
+  const skillPart = b.skillName ? `「${b.skillName}」` : "";
+  const tgt = BUFF_TARGET_LABELS[b.target] ?? b.target;
+  const cond = b.conditionText ? `〔限定：${b.conditionText}〕` : "";
+  const val = b.valueText ? ` ${b.valueText}` : "";
+  return `${src}${skillPart} · ${tgt}${cond} ${b.label}${val}`;
+}
+
+function formatBuffNameTooltipLine(b: BuffTag): string {
+  const srcPrefix =
+    b.source === "np"
+      ? "[宝具] "
+      : b.source === "bond_ce"
+      ? "[绊礼装] "
+      : b.source === "passive"
+      ? "[被动] "
+      : "";
+  const tgt = BUFF_TARGET_LABELS[b.target] ?? b.target;
+  const cond = b.conditionText ? `〔${b.conditionText}〕` : "";
+  const val = b.valueText ? ` ${b.valueText}` : "";
+  return `${srcPrefix}${tgt}${cond} · ${b.label}${val}`;
+}
+
+function formatBuffCompactEntry(b: BuffTag): string {
+  const srcPrefix =
+    b.source === "np"
+      ? "[宝]"
+      : b.source === "bond_ce"
+      ? "[绊]"
+      : b.source === "passive"
+      ? "[被]"
+      : "";
+  const cond = b.conditionText
+    ? `[${formatBuffConditionShort(b.conditionText)}]`
+    : "";
+  return `${srcPrefix}${buffTargetShort(b.target)}${cond}·${b.label}${
+    b.valueText ?? ""
+  }`;
+}
+
 export const ServantCard: React.FC<ServantCardProps> = ({
   servant,
   matchedBuffs,
@@ -228,6 +301,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
   bondSource = "quest_base",
   plannedRuns,
   inTeam,
+  teamSlotNumber = null,
   teamDrawerOpen,
   viewMode,
   isHidden = false,
@@ -239,6 +313,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
 }) => {
   const { beginPointerDrag } = useAppDrag();
   const { openContextMenu, showMenuToast } = useContextMenu();
+  const [buffsExpanded, setBuffsExpanded] = useState(false);
   const bondSourceTag =
     bondSource === "team_slot"
       ? "槽位实算"
@@ -497,17 +572,36 @@ export const ServantCard: React.FC<ServantCardProps> = ({
     );
   };
 
-  const renderCeIcons = (iconPx: string) => {
+  const sortedBuffs = sortBuffTags(matchedBuffs);
+  const servantNameHeader = hasCensoredDiff
+    ? `${master.name} (${master.cnName})`
+    : master.name;
+  const servantNameTooltip =
+    sortedBuffs.length > 0
+      ? [servantNameHeader, ...sortedBuffs.map(formatBuffNameTooltipLine)].join(
+          "\n"
+        )
+      : servantNameHeader;
+
+  const renderCeIcons = (iconPx: string, compactTable = false) => {
     if (matched20Ces.length === 0) {
       return (
-        <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-          无匹配20%礼装
+        <span
+          className="text-[10px] whitespace-nowrap"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {compactTable ? "无20%礼装" : "无匹配20%礼装"}
         </span>
       );
     }
     const ownedCount = matched20Ces.filter((x) => x.owned).length;
+    const singleRowTable = compactTable && matched20Ces.length <= 4;
     return (
-      <div className="flex items-center gap-1 flex-wrap">
+      <div
+        className={`flex items-center ${
+          compactTable ? "gap-0.5" : "gap-1"
+        } ${singleRowTable ? "flex-nowrap" : "flex-wrap"}`}
+      >
         {matched20Ces.map((item) => {
           const dimmed = hasAccount && !item.owned;
           return (
@@ -556,7 +650,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           );
         })}
         <span
-          className="text-[10px] font-semibold ml-0.5 tabular-nums"
+          className="text-[10px] font-semibold ml-0.5 tabular-nums whitespace-nowrap shrink-0"
           style={{ color: "var(--status-safe)" }}
           title={
             hasAccount
@@ -573,21 +667,19 @@ export const ServantCard: React.FC<ServantCardProps> = ({
     );
   };
 
-  const renderBuffBadges = (limit: number) => {
-    const sorted = [...matchedBuffs].sort((a, b) => {
-      const score = (x: BuffTag) =>
-        (x.source === "skill"
-          ? 0
-          : x.source === "passive"
-          ? 1
-          : x.source === "np"
-          ? 2
-          : 3) *
-          10 +
-        (x.target === "self" ? 5 : 0);
-      return score(a) - score(b);
-    });
-    const slice = sorted.slice(0, limit);
+  const renderBuffBadges = (limit: number, expandable = false) => {
+    const hiddenBuffs = sortedBuffs.slice(limit);
+    const isExpanded = expandable && buffsExpanded && hiddenBuffs.length > 0;
+    const slice = isExpanded ? sortedBuffs : sortedBuffs.slice(0, limit);
+    const hiddenTooltip =
+      hiddenBuffs.length > 0
+        ? [
+            `其余 ${hiddenBuffs.length} 项效果${
+              expandable ? "（点击展开全部）" : ""
+            }`,
+            ...hiddenBuffs.map(formatBuffDetailedLine),
+          ].join("\n")
+        : "";
     return (
       <div className="flex flex-wrap gap-1">
         {slice.map((b, idx) => {
@@ -595,53 +687,85 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           return (
             <span
               key={`${b.category}-${b.source}-${b.target}-${b.conditionText || ""}-${idx}`}
-              title={`${BUFF_SOURCE_LABELS[b.source] ?? b.source}「${b.skillName}」· ${BUFF_TARGET_LABELS[b.target] ?? b.target}${
-                hasCond ? `〔限定：${b.conditionText}〕` : ""
-              } ${b.label} ${b.valueText}`}
+              title={formatBuffDetailedLine(b)}
               style={{
                 ...buffStyleVars(b),
                 borderStyle: hasCond ? "dashed" : "solid",
               }}
               className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] border leading-none"
             >
-              {b.source === "np" && <span className="font-bold">[宝具]</span>}
-              {b.source === "bond_ce" && <span className="font-bold">[绊礼装]</span>}
-              {b.source === "passive" && <span className="font-bold">[被动]</span>}
-              <span>
-                {b.target === "pt_all"
-                  ? "全"
-                  : b.target === "pt_one"
-                  ? "单"
-                  : b.target === "pt_other"
-                  ? "他"
-                  : b.target === "enemy_all"
-                  ? "敌全"
-                  : b.target === "enemy_one"
-                  ? "敌单"
-                  : "自"}
+              {b.source === "np" && <span className="font-bold shrink-0 whitespace-nowrap">[宝具]</span>}
+              {b.source === "bond_ce" && <span className="font-bold shrink-0 whitespace-nowrap">[绊礼装]</span>}
+              {b.source === "passive" && <span className="font-bold shrink-0 whitespace-nowrap">[被动]</span>}
+              <span className="min-w-0">
+                {buffTargetShort(b.target)}
                 {hasCond && (
                   <span style={{ color: "var(--status-warn)" }}>
-                    [
-                    {(b.conditionText ?? "").startsWith("需") ||
-                    (b.conditionText ?? "").includes("自带")
-                      ? b.conditionText
-                      : `限${b.conditionText}`}
-                    ]
+                    [{formatBuffConditionShort(b.conditionText ?? "")}]
                   </span>
                 )}
                 ·{b.label}
               </span>
               {b.valueText && (
-                <span className="font-semibold opacity-90">{b.valueText}</span>
+                <span className="font-semibold opacity-90 shrink-0 whitespace-nowrap">{b.valueText}</span>
               )}
             </span>
           );
         })}
-        {sorted.length > limit && (
-          <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-            +{sorted.length - limit}
-          </span>
-        )}
+        {hiddenBuffs.length > 0 &&
+          (expandable ? (
+            isExpanded ? (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBuffsExpanded(false);
+                }}
+                title="收起展开的增伤标签"
+                className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border leading-none cursor-pointer transition-colors hover:opacity-90"
+                style={{
+                  background: "var(--bg-control)",
+                  color: "var(--text-secondary)",
+                  borderColor: "var(--border-strong)",
+                }}
+              >
+                收起
+              </button>
+            ) : (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBuffsExpanded(true);
+                }}
+                title={hiddenTooltip}
+                data-tooltip-compact={hiddenBuffs.length > 6 ? "true" : undefined}
+                className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border leading-none cursor-pointer transition-colors hover:opacity-90 tabular-nums"
+                style={{
+                  background: "var(--accent-cyan-bg)",
+                  color: "var(--accent-cyan)",
+                  borderColor: "var(--accent-cyan-border)",
+                }}
+              >
+                +{hiddenBuffs.length}
+              </button>
+            )
+          ) : (
+            <span
+              title={hiddenTooltip}
+              data-tooltip-compact={hiddenBuffs.length > 6 ? "true" : undefined}
+              className="inline-flex items-center px-1 py-0.5 rounded text-[10px] font-medium border leading-none tabular-nums"
+              style={{
+                background: "var(--bg-control)",
+                color: "var(--text-secondary)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              +{hiddenBuffs.length}
+            </span>
+          ))}
       </div>
     );
   };
@@ -668,11 +792,22 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             .join("、")}`
         : "可吃 20% 礼装: 无";
 
+    const buffSummaryLine =
+      sortedBuffs.length > 0
+        ? `增伤: ${sortedBuffs
+            .slice(0, 4)
+            .map(formatBuffCompactEntry)
+            .join(" / ")}${
+            sortedBuffs.length > 4 ? ` 等${sortedBuffs.length}项` : ""
+          }`
+        : "";
+
     const tooltipLines = [
       `${master.name}${hasCensoredDiff ? ` (国服: ${master.cnName})` : ""} · ${classLabel} ${rarityDisplay} ${costDisplay}`,
       npSummaryText,
       `羁绊: 绊${servant.bondRank}/${servant.bondCap} (累计 ${servant.bondPoints.toLocaleString()})`,
       ceLines,
+      buffSummaryLine,
       servant.bondCategory === "max15"
         ? "15绊终极满绊（全队+25%羁绊）"
         : servant.bondCategory === "capped"
@@ -684,7 +819,6 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               ? `｜还能蹭 ${safeRuns} 次`
               : ""
           }`,
-      "点击卡片查看图鉴详情 · 按住可拖入编队 · 点右上角按钮入队",
     ]
       .filter(Boolean)
       .join("\n");
@@ -713,13 +847,18 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           }
         }}
         title={tooltipLines}
+        data-tooltip-compact="true"
         style={{
           borderColor: inTeam
-            ? "var(--accent-gold-border)"
+            ? "var(--accent-gold)"
             : rarityBorderVar(effectiveRarity),
-          boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
+          boxShadow: inTeam
+            ? "inset 0 3px 0 0 var(--accent-gold), 0 0 0 1px var(--accent-gold-border)"
+            : undefined,
         }}
-        className="perf-card group relative rounded-lg chaldea-card p-1.5 flex flex-col gap-1 text-left cursor-pointer select-none transition-[transform,background-color] duration-150 hover:-translate-y-0.5"
+        className={`perf-card group relative rounded-lg ${
+          inTeam ? "chaldea-card-in-team" : "chaldea-card"
+        } chaldea-lift p-1.5 flex flex-col gap-1 text-left cursor-pointer select-none`}
       >
         <div className="relative w-full aspect-square rounded-md overflow-hidden bg-black/40">
           <img
@@ -774,24 +913,32 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 e.stopPropagation();
                 onAddToTeam(master.id);
               }}
-              title={inTeam ? "移出当前配队" : "加入当前配队"}
-              className="w-5 h-5 rounded-md flex items-center justify-center border transition-transform duration-150 hover:scale-110 cursor-pointer"
+              title={
+                inTeam
+                  ? `已在 ${teamSlotNumber ?? "?"} 号位（点击移出配队）`
+                  : "加入当前配队"
+              }
+              className="w-5 h-5 rounded-md flex items-center justify-center border text-[11px] font-bold tabular-nums transition-transform duration-150 hover:scale-110 cursor-pointer"
               style={
                 inTeam
                   ? {
-                      background: "rgba(240, 194, 100, 0.95)",
-                      color: "#090f1d",
-                      borderColor: "rgba(255, 232, 160, 0.95)",
+                      background: "var(--accent-gold)",
+                      color: "var(--accent-gold-ink)",
+                      borderColor: "var(--accent-gold-strong)",
                     }
                   : {
-                      background: "rgba(9, 16, 31, 0.82)",
+                      background: "rgba(9, 16, 31, 0.78)",
                       color: "#eef4fc",
                       borderColor: "rgba(148, 179, 224, 0.45)",
                     }
               }
             >
               {inTeam ? (
-                <CheckCircle2 className="w-3.5 h-3.5" />
+                teamSlotNumber != null ? (
+                  <span>{teamSlotNumber}</span>
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )
               ) : (
                 <Plus className="w-3.5 h-3.5" />
               )}
@@ -925,18 +1072,45 @@ export const ServantCard: React.FC<ServantCardProps> = ({
           )}
         </div>
 
-        {showBuffTags && matchedBuffs.length > 0 && (
-          <div className="pt-0.5 flex flex-wrap gap-0.5">
-            {matchedBuffs.slice(0, 2).map((b, i) => (
+        {showBuffTags && sortedBuffs.length > 0 && (
+          <div className="pt-0.5 flex flex-wrap items-center gap-0.5">
+            {sortedBuffs.slice(0, 2).map((b, i) => (
               <span
-                key={i}
-                style={buffStyleVars(b)}
+                key={`${b.category}-${b.source}-${b.target}-${b.conditionText || ""}-${i}`}
+                title={formatBuffDetailedLine(b)}
+                style={{
+                  ...buffStyleVars(b),
+                  borderStyle: b.conditionText ? "dashed" : "solid",
+                }}
                 className="px-1 py-0.2 rounded text-[0.625rem] border leading-tight truncate max-w-full"
               >
-                {b.source === "np" ? "[宝]" : ""}
+                {b.source === "np"
+                  ? "[宝]"
+                  : b.source === "bond_ce"
+                  ? "[绊]"
+                  : b.source === "passive"
+                  ? "[被]"
+                  : ""}
                 {b.label}
               </span>
             ))}
+            {sortedBuffs.length > 2 && (
+              <span
+                title={[
+                  `其余 ${sortedBuffs.length - 2} 项效果`,
+                  ...sortedBuffs.slice(2).map(formatBuffDetailedLine),
+                ].join("\n")}
+                data-tooltip-compact={sortedBuffs.length - 2 > 6 ? "true" : undefined}
+                style={{
+                  background: "var(--bg-control)",
+                  color: "var(--text-secondary)",
+                  borderColor: "var(--border-subtle)",
+                }}
+                className="px-1 py-0.2 rounded text-[0.625rem] border leading-tight shrink-0 tabular-nums"
+              >
+                +{sortedBuffs.length - 2}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -951,34 +1125,41 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         onContextMenu={handleServantContextMenu}
         onPointerDown={handleServantPointerDown}
         onDragStart={(e) => e.preventDefault()}
-        className="border-b chaldea-divider transition-colors duration-150 hover:bg-[var(--bg-subtle)] cursor-pointer select-none"
-        style={{ background: inTeam ? "var(--accent-gold-bg)" : undefined }}
+        className={`group/row border-b chaldea-divider transition-colors duration-150 cursor-pointer select-none ${
+          inTeam
+            ? "bg-[var(--bg-card-in-team)] hover:bg-[var(--bg-card-in-team-hover)]"
+            : "bg-[var(--bg-panel-solid)] hover:bg-[var(--bg-card-hover)]"
+        }`}
+        style={
+          inTeam
+            ? {
+                boxShadow: "inset 3px 0 0 0 var(--accent-gold)",
+              }
+            : undefined
+        }
       >
-        <td className="py-2 pl-2.5 pr-2 w-[215px] xl:w-[260px]">
-          <div className="flex items-center gap-2 min-w-0 max-w-[205px] xl:max-w-[250px]">
+        <td className="py-1.5 pl-2.5 pr-1.5 min-w-[175px]">
+          <div className="flex items-center gap-1.5 min-w-0">
             <img
               src={resolveFgoImageUrl(master.face)}
               alt={master.name}
               loading="lazy"
               draggable={false}
               style={{ borderColor: rarityBorderVar(effectiveRarity) }}
-              className="w-9 h-9 rounded-md border object-cover shrink-0"
+              className="w-[36px] h-[36px] rounded-md border object-cover shrink-0"
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1 min-w-0">
                 <FgoClassIcon
                   classNameName={master.className}
-                  size="w-4 h-4"
+                  size="w-[15px] h-[15px]"
                   alt={classLabel}
                 />
                 <span
                   className="font-medium text-[13px] truncate"
                   style={{ color: "var(--text-primary)" }}
-                  title={
-                    hasCensoredDiff
-                      ? `${master.name} (${master.cnName})`
-                      : master.name
-                  }
+                  title={servantNameTooltip}
+                  data-tooltip-compact={sortedBuffs.length > 8 ? "true" : undefined}
                 >
                   {master.name}
                 </span>
@@ -1024,47 +1205,52 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 )}
               </div>
               <div
-                className="text-[11px] flex items-center gap-1.5 mt-0.5 whitespace-nowrap"
+                className="text-[11px] flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5 leading-tight"
                 style={{ color: "var(--text-secondary)" }}
               >
-                <span title={mashDualHint}>{rarityDisplay}</span>
-                <span title={mashDualHint}>{costDisplay}</span>
-                {isMashPaladinDual && onToggleMashPaladin && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleMashPaladin();
-                    }}
-                    title="点击切换玛修形态（常规 ★4·0C ↔ 帕拉丁 ★5·16C），实时同步配队 Cost"
-                    className="px-1 py-0.2 rounded border text-[10px] font-semibold leading-none cursor-pointer transition-colors"
-                    style={
-                      mashPaladinMode
-                        ? {
-                            background: "var(--accent-gold-bg)",
-                            borderColor: "var(--accent-gold-border)",
-                            color: "var(--accent-gold)",
-                          }
-                        : {
-                            background: "var(--bg-control)",
-                            borderColor: "var(--border-subtle)",
-                            color: "var(--text-secondary)",
-                          }
-                    }
-                  >
-                    {mashPaladinMode ? "帕拉丁" : "常规"}
-                  </button>
-                )}
-                {npLv > 0 && (
-                  <span
-                    style={npLvInlineStyle(npLv)}
-                    className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
-                  >
-                    {npLv}宝
-                  </span>
-                )}
+                <span className="inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                  <span title={mashDualHint}>{rarityDisplay}</span>
+                  <span title={mashDualHint}>{costDisplay}</span>
+                  {isMashPaladinDual && onToggleMashPaladin && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleMashPaladin();
+                      }}
+                      title="点击切换玛修形态（常规 ★4·0C ↔ 帕拉丁 ★5·16C），实时同步配队 Cost"
+                      className="px-1 py-0.2 rounded border text-[10px] font-semibold leading-none cursor-pointer transition-colors"
+                      style={
+                        mashPaladinMode
+                          ? {
+                              background: "var(--accent-gold-bg)",
+                              borderColor: "var(--accent-gold-border)",
+                              color: "var(--accent-gold)",
+                            }
+                          : {
+                              background: "var(--bg-control)",
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      {mashPaladinMode ? "帕拉丁" : "常规"}
+                    </button>
+                  )}
+                  {npLv > 0 && (
+                    <span
+                      style={npLvInlineStyle(npLv)}
+                      className="px-1 py-0.2 rounded border text-[10px] font-bold leading-none"
+                    >
+                      {npLv}宝
+                    </span>
+                  )}
+                </span>
                 {servant.bestOwned && (
-                  <span className="truncate" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="whitespace-nowrap shrink-0 tabular-nums"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     Lv.{servant.bestOwned.lv} · {servant.bestOwned.skillLv1}/
                     {servant.bestOwned.skillLv2}/{servant.bestOwned.skillLv3}
                   </span>
@@ -1073,8 +1259,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </div>
           </div>
         </td>
-        <td className="py-2 px-1.5 min-w-[92px] max-w-[148px]">{renderNpPills(true)}</td>
-        <td className="py-2 px-1.5 text-xs whitespace-nowrap w-[82px]">
+        <td className="py-1.5 px-1 min-w-[82px] max-w-[136px]">{renderNpPills(true)}</td>
+        <td className="py-1.5 px-1 text-xs whitespace-nowrap w-[74px]">
           <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
             绊 {servant.bondRank}{" "}
             <span
@@ -1085,7 +1271,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </span>
           </div>
           <div
-            className="w-16 h-1.5 rounded-full mt-1 overflow-hidden"
+            className="w-[56px] h-1.5 rounded-full mt-1 overflow-hidden"
             style={{ background: "var(--bg-control)" }}
           >
             <div
@@ -1097,7 +1283,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             />
           </div>
         </td>
-        <td className="py-2 px-1.5 text-xs whitespace-nowrap">
+        <td className="py-1.5 px-1 text-xs whitespace-nowrap">
           {servant.bondCategory === "max15" ? (
             <span style={{ color: "var(--accent-gold)" }}>15绊满绊</span>
           ) : servant.bondCategory === "capped" ? (
@@ -1128,7 +1314,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             </div>
           )}
         </td>
-        <td className="py-2 px-1.5 text-xs whitespace-nowrap">
+        <td className="py-1.5 px-1 text-xs whitespace-nowrap">
           {servant.bondCategory === "max15" ? (
             <span style={{ color: "var(--accent-gold)" }}>全队+25%</span>
           ) : servant.bondCategory === "capped" ? (
@@ -1170,11 +1356,19 @@ export const ServantCard: React.FC<ServantCardProps> = ({
             <span style={{ color: "var(--text-muted)" }}>-</span>
           )}
         </td>
-        <td className="py-2 px-1.5 min-w-[122px]">{renderCeIcons("w-[22px] h-[22px]")}</td>
+        <td className="py-1.5 px-1 min-w-[104px]">
+          {renderCeIcons("w-[20px] h-[20px]", true)}
+        </td>
         {showBuffTags && (
-          <td className="py-2 px-1.5 max-w-[220px]">{renderBuffBadges(4)}</td>
+          <td className="py-1.5 px-1 max-w-[210px]">{renderBuffBadges(4, false)}</td>
         )}
-        <td className="py-2 pl-1.5 pr-2.5 text-right whitespace-nowrap">
+        <td
+          className={`py-1.5 pl-1.5 pr-2 text-right whitespace-nowrap sticky right-0 z-10 border-l chaldea-divider transition-colors duration-150 ${
+            inTeam
+              ? "bg-[var(--bg-card-in-team)] group-hover/row:bg-[var(--bg-card-in-team-hover)]"
+              : "bg-[var(--bg-panel-solid)] group-hover/row:bg-[var(--bg-card-hover)]"
+          }`}
+        >
           <div className="inline-flex items-center gap-1">
             {onToggleHide && (
               <button
@@ -1184,7 +1378,7 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   onToggleHide(master.id);
                 }}
                 title={isHidden ? "取消屏蔽此从者" : "临时屏蔽此从者"}
-                className="p-1 rounded-lg border transition-colors duration-150 cursor-pointer hover:bg-[var(--bg-subtle)]"
+                className="w-[26px] h-[26px] rounded-lg border inline-flex items-center justify-center transition-colors duration-150 cursor-pointer hover:bg-[var(--bg-subtle)]"
                 style={{
                   background: "var(--bg-control)",
                   borderColor: "var(--border-subtle)",
@@ -1204,27 +1398,33 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 e.stopPropagation();
                 onAddToTeam(master.id);
               }}
-              className="px-2 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-0.5 transition-colors duration-150 cursor-pointer"
+              title={
+                inTeam
+                  ? `已在 ${teamSlotNumber ?? "?"} 号位（点击移出配队）`
+                  : "加入当前配队"
+              }
+              className={`w-[26px] h-[26px] rounded-lg text-xs inline-flex items-center justify-center tabular-nums transition-colors duration-150 cursor-pointer ${
+                inTeam ? "font-bold" : "font-medium chaldea-join-btn"
+              }`}
               style={
                 inTeam
                   ? {
-                      background: "var(--accent-gold-bg)",
-                      color: "var(--accent-gold)",
-                      border: "1px solid var(--accent-gold-border)",
+                      background: "var(--accent-gold)",
+                      color: "var(--accent-gold-ink)",
+                      border: "1px solid var(--accent-gold)",
                     }
-                  : {
-                      background: "var(--bg-control)",
-                      color: "var(--text-primary)",
-                      border: "1px solid var(--border-subtle)",
-                    }
+                  : undefined
               }
             >
               {inTeam ? (
-                <CheckCircle2 className="w-3.5 h-3.5" />
+                teamSlotNumber != null ? (
+                  <span>{teamSlotNumber}</span>
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )
               ) : (
                 <Plus className="w-3.5 h-3.5" />
               )}
-              {inTeam ? "在队" : "入队"}
             </button>
           </div>
         </td>
@@ -1251,9 +1451,13 @@ export const ServantCard: React.FC<ServantCardProps> = ({
         borderColor: inTeam
           ? "var(--accent-gold-border)"
           : rarityBorderVar(effectiveRarity),
-        boxShadow: inTeam ? "0 0 0 2px var(--accent-gold-border)" : undefined,
+        boxShadow: inTeam
+          ? "inset 4px 0 0 0 var(--accent-gold), 0 0 0 1px var(--accent-gold-border)"
+          : undefined,
       }}
-      className="perf-card group relative rounded-xl chaldea-card p-2 flex flex-col gap-1.5 cursor-pointer select-none transition-[border-color,background-color] duration-150"
+      className={`perf-card group relative rounded-xl ${
+        inTeam ? "chaldea-card-in-team" : "chaldea-card"
+      } chaldea-lift p-2 flex flex-col gap-1.5 cursor-pointer select-none`}
     >
       <div className="flex items-start gap-2.5">
         {/* Large FGO Portrait Avatar (68x68) */}
@@ -1302,11 +1506,8 @@ export const ServantCard: React.FC<ServantCardProps> = ({
               <h3
                 className="text-[13px] font-semibold truncate"
                 style={{ color: "var(--text-primary)" }}
-                title={
-                  hasCensoredDiff
-                    ? `${master.name}（国服名：${master.cnName}）`
-                    : master.name
-                }
+                title={servantNameTooltip}
+                data-tooltip-compact={sortedBuffs.length > 8 ? "true" : undefined}
               >
                 {master.name}
               </h3>
@@ -1408,24 +1609,24 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                   e.stopPropagation();
                   onAddToTeam(master.id);
                 }}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition-opacity duration-150 hover:opacity-90 cursor-pointer"
+                title={
+                  inTeam
+                    ? `已在 ${teamSlotNumber ?? "?"} 号位（点击移出配队）`
+                    : "加入当前配队"
+                }
+                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                  inTeam
+                    ? "font-semibold hover:opacity-90"
+                    : "font-medium chaldea-join-btn"
+                }`}
                 style={
                   inTeam
                     ? {
-                        background: "var(--accent-gold-bg)",
-                        color: "var(--accent-gold)",
-                        border: "1px solid var(--accent-gold-border)",
-                      }
-                    : teamDrawerOpen
-                    ? {
                         background: "var(--accent-gold)",
                         color: "var(--accent-gold-ink)",
+                        border: "1px solid var(--accent-gold)",
                       }
-                    : {
-                        background: "var(--bg-control)",
-                        color: "var(--text-secondary)",
-                        border: "1px solid var(--border-subtle)",
-                      }
+                    : undefined
                 }
               >
                 {inTeam ? (
@@ -1433,7 +1634,11 @@ export const ServantCard: React.FC<ServantCardProps> = ({
                 ) : (
                   <Plus className="w-3 h-3" />
                 )}
-                {inTeam ? "在队" : "入队"}
+                {inTeam
+                  ? teamSlotNumber != null
+                    ? `${teamSlotNumber}号位`
+                    : "在队"
+                  : "入队"}
               </button>
             </div>
           </div>
@@ -1583,9 +1788,9 @@ export const ServantCard: React.FC<ServantCardProps> = ({
       </div>
 
       {/* Buff Tags */}
-      {showBuffTags && matchedBuffs.length > 0 && (
+      {showBuffTags && sortedBuffs.length > 0 && (
         <div className="pt-1 border-t chaldea-divider">
-          {renderBuffBadges(5)}
+          {renderBuffBadges(8, true)}
         </div>
       )}
     </div>

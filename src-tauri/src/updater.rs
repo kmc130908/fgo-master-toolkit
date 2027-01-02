@@ -372,17 +372,33 @@ impl UpdateDownloader {
     }
 }
 
+const ALLOWED_GITHUB_REPO_URL: &str = "https://github.com/kmc130908/fgo-master-toolkit";
+
+fn is_allowed_github_page_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(ALLOWED_GITHUB_REPO_URL) else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return false;
+    }
+    !url.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`')
+    })
+}
+
 pub fn open_github_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://github.com/kmc130908/fgo-master-toolkit") {
+    if trimmed != url || !is_allowed_github_page_url(trimmed) {
         return Err(anyhow!("仅允许打开官方 GitHub 仓库链接"));
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
     }
@@ -423,5 +439,53 @@ mod tests {
         assert!(!is_allowed_download_url("https://evil.example.com/a.exe"));
         assert!(sanitize_filename("FGO御主工具箱_v0.7.4.exe").is_some());
         assert!(sanitize_filename("../evil.exe").is_none());
+    }
+
+    #[test]
+    fn test_open_github_url_validation_rejects_injection_and_evil_suffixes() {
+        assert!(is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit"
+        ));
+        assert!(is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases"
+        ));
+        assert!(is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases/tag/v0.9.0"
+        ));
+
+        // Command injection / metacharacters / evil repo suffix / whitespace / quotes
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit&calc"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit-evil"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases/tag/v1&calc"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases | calc"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases\"calc\""
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases'calc'"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases`calc`"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases\ncalc"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases\t"
+        ));
+        assert!(!is_allowed_github_page_url(
+            "https://github.com/kmc130908/fgo-master-toolkit/releases%20"
+        ));
+        assert!(open_github_url("https://github.com/kmc130908/fgo-master-toolkit&calc").is_err());
+        assert!(open_github_url("https://github.com/kmc130908/fgo-master-toolkit-evil").is_err());
+        assert!(open_github_url("https://github.com/kmc130908/fgo-master-toolkit/releases ").is_err());
     }
 }
